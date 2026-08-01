@@ -1,0 +1,15 @@
+FEATURE_GROUPS = {
+    "price_action": True,
+    "volume": True,
+    "trend": True,
+    "momentum": True,
+    "moving_average": True,
+    "ichimoku": True,
+    "support_resistance": True,
+    "volatility": True,
+    "market_context": True,
+    "candlestick": True,
+    "time_features": True,
+    "cross_sectional": True,
+    "regime": True,
+}
