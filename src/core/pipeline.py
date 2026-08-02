@@ -8,16 +8,16 @@ from .dependency import DependencyManager
 
 from .cache import CacheManager
 
-from config.paths import Paths
+from config.paths import DEFAULT_PATHS, Paths
 
 
 class Pipeline:
 
-    def __init__(self):
+    def __init__(self, paths: Paths = DEFAULT_PATHS):
 
-        self.logger = setup_logger()
+        self.logger = setup_logger(paths=paths)
 
-        self.cache = CacheManager(Paths.CACHE_DATA_DIR)
+        self.cache = CacheManager(paths.cache_data_dir)
 
         self.stages = []
 

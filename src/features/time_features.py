@@ -34,7 +34,7 @@ import jdatetime
 import numpy as np
 import pandas as pd
 
-from config.constants import DATE
+from config.constants import JALALI_DATE_COLUMN
 
 from .base import BaseFeatureGenerator
 
@@ -72,7 +72,7 @@ class TimeFeaturesConfig:
     # Date column
     ###########################################################################
 
-    date_column: str = DATE
+    date_column: str = JALALI_DATE_COLUMN
 
     ###########################################################################
     # Feature groups

@@ -12,7 +12,7 @@ RANDOM_STATE: int = 42
 # Prediction Horizon
 # ======================================
 
-FORECAST_HORIZON: int = 5
+FORECAST_HORIZONS: tuple[int, ...] = (5, 10)
 
 # ======================================
 # Walk-forward split
@@ -61,12 +61,16 @@ CSV_EXTENSION = ".csv"
 MODEL_EXTENSION = ".joblib"
 
 # ======================================
-# Date column
+# Date columns
 # ======================================
 
-DATE_COLUMN = "J-Date"
+DATE_COLUMN: str = "Date"
 
-SYMBOL_COLUMN = "Symbol"
+JALALI_DATE_COLUMN: str = "J-Date"
+
+WEEKDAY_COLUMN: str = "Weekday"
+
+SYMBOL_COLUMN: str = "Symbol"
 
 # ======================================
 # Price columns

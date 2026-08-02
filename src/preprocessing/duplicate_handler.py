@@ -1,3 +1,6 @@
+from config.constants import DATE_COLUMN
+
+
 class DuplicateHandler:
 
     def transform(self, df):
@@ -6,6 +9,6 @@ class DuplicateHandler:
         """
 
         return df.drop_duplicates(
-            subset=["Date"],
+            subset=[DATE_COLUMN],
             keep="last"
         )

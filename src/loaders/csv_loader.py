@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from config.constants import DATE_COLUMN
 from src.core.stock_data import StockData
 
 from .validator import DataValidator
@@ -20,7 +21,7 @@ class CSVLoader:
 
         DataValidator.validate(df)
 
-        df.sort_values("Date", inplace=True)
+        df.sort_values(DATE_COLUMN, inplace=True)
 
         df.reset_index(drop=True, inplace=True)
 

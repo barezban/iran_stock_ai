@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from config.paths import Paths
+from config.paths import DEFAULT_PATHS, Paths
 
 from .csv_loader import CSVLoader
 
@@ -11,9 +11,10 @@ class StockDirectoryLoader:
     from data/raw.
     """
 
-    def __init__(self):
+    def __init__(self, paths: Paths = DEFAULT_PATHS):
 
         self.loader = CSVLoader()
+        self.paths = paths
 
     def load(self):
 
@@ -23,7 +24,7 @@ class StockDirectoryLoader:
 
             Path(
 
-                Paths.RAW_DATA_DIR
+                self.paths.raw_data_dir
 
             ).glob("*.csv")
 

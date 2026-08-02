@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator
 
+from config.feature_registry import DEFAULT_FEATURE_SETTINGS, FeatureSettings
 from .base import BaseFeatureGenerator
 
 
@@ -12,16 +14,23 @@ class FeatureRegistry:
     Keeps insertion order.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        settings: FeatureSettings = DEFAULT_FEATURE_SETTINGS,
+    ) -> None:
 
-        self._registry = OrderedDict()
+        self.settings = settings
+        self._registry: OrderedDict[str, BaseFeatureGenerator] = OrderedDict()
 
     # ---------------------------------------
 
     def register(
         self,
         feature: BaseFeatureGenerator,
-    ):
+    ) -> bool:
+
+        if not self.settings.is_enabled(feature.category):
+            return False
 
         name = feature.name
 
@@ -32,28 +41,29 @@ class FeatureRegistry:
             )
 
         self._registry[name] = feature
+        return True
 
     # ---------------------------------------
 
-    def unregister(self, name):
+    def unregister(self, name: str) -> None:
 
         self._registry.pop(name)
 
     # ---------------------------------------
 
-    def get(self, name):
+    def get(self, name: str) -> BaseFeatureGenerator:
 
         return self._registry[name]
 
     # ---------------------------------------
 
-    def exists(self, name):
+    def exists(self, name: str) -> bool:
 
         return name in self._registry
 
     # ---------------------------------------
 
-    def list_features(self):
+    def list_features(self) -> list[str]:
 
         return list(self._registry.keys())
 
@@ -65,18 +75,18 @@ class FeatureRegistry:
 
     # ---------------------------------------
 
-    def clear(self):
+    def clear(self) -> None:
 
         self._registry.clear()
 
     # ---------------------------------------
 
-    def __len__(self):
+    def __len__(self) -> int:
 
         return len(self._registry)
 
     # ---------------------------------------
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[BaseFeatureGenerator]:
 
         return iter(self._registry.values())

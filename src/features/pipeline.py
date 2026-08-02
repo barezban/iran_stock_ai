@@ -6,6 +6,7 @@ from typing import Optional
 
 import pandas as pd
 
+from config.feature_registry import DEFAULT_FEATURE_SETTINGS, FeatureSettings
 from config.constants import (
     OPEN,
     HIGH,
@@ -50,9 +51,10 @@ class FeaturePipeline:
         self,
         context: Optional[FeatureContext] = None,
         logger: Optional[logging.Logger] = None,
+        feature_settings: FeatureSettings = DEFAULT_FEATURE_SETTINGS,
     ):
 
-        self.registry = FeatureRegistry()
+        self.registry = FeatureRegistry(settings=feature_settings)
 
         self.context = (
             context
@@ -122,7 +124,7 @@ class FeaturePipeline:
 
             elapsed = perf_counter() - start
 
-            new_columns = generator.generated_featurrs
+            new_columns = generator.generated_features
 
             feature_set.add_feature_group(
                 group_name=generator.category,
