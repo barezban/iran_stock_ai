@@ -1,48 +1,18 @@
+"""Raw stock-data validation at the loader boundary."""
+
+from __future__ import annotations
+
 import pandas as pd
 
-from config.constants import (
-    DATE_COLUMN,
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-    VOLUME
-)
+from src.core.stock_data import StockData
 
 
 class DataValidator:
+    """Validate raw frames before sorting and container construction."""
 
-    REQUIRED_COLUMNS = [
-
-        DATE_COLUMN,
-        OPEN,
-        HIGH,
-        LOW,
-        CLOSE,
-        VOLUME
-    ]
+    REQUIRED_COLUMNS = StockData.REQUIRED_COLUMNS
 
     @classmethod
-    def validate(cls, df: pd.DataFrame):
-
-        missing = [
-
-            c for c in cls.REQUIRED_COLUMNS
-
-            if c not in df.columns
-
-        ]
-
-        if missing:
-
-            raise ValueError(
-
-                f"Missing columns: {missing}"
-
-            )
-
-        if df.empty:
-
-            raise ValueError("Empty dataframe.")
-
+    def validate(cls, df: pd.DataFrame) -> bool:
+        StockData.validate_frame(df, require_sorted=False)
         return True

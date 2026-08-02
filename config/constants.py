@@ -70,6 +70,8 @@ JALALI_DATE_COLUMN: str = "J-Date"
 
 WEEKDAY_COLUMN: str = "Weekday"
 
+VALUE: str = "Value"
+
 SYMBOL_COLUMN: str = "Symbol"
 
 # ======================================

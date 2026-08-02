@@ -11,6 +11,7 @@ from config.feature_registry import (
     FeatureSettings,
 )
 from config.settings import Settings
+from src.core.exceptions import FeatureGenerationError
 from src.features.base import BaseFeatureGenerator, FeatureMetadata
 from src.features.pipeline import FeaturePipeline
 from src.features.registry import FeatureRegistry
@@ -32,6 +33,11 @@ class DummyFeature(BaseFeatureGenerator):
             pd.Series(1.0, index=result.index),
         )
         return result
+
+
+class FailingFeature(DummyFeature):
+    def transform(self, df: pd.DataFrame, context=None) -> pd.DataFrame:
+        raise ValueError("indicator failed")
 
 
 def test_all_declared_groups_are_enabled_by_default() -> None:
@@ -118,3 +124,16 @@ def test_pipeline_executes_only_enabled_groups() -> None:
     assert "price_action_dummy" in result.dataframe
     assert "volume_dummy" not in result.dataframe
     assert result.feature_groups == {"price_action": ["price_action_dummy"]}
+
+
+def test_pipeline_wraps_generator_failure_in_domain_error() -> None:
+    pipeline = FeaturePipeline()
+    pipeline.add(FailingFeature(category="price_action", name="failure"))
+    frame = pd.DataFrame(
+        {"Open": [1.0], "High": [2.0], "Low": [0.5], "Close": [1.5]}
+    )
+
+    with pytest.raises(FeatureGenerationError, match="'failure' failed") as captured:
+        pipeline.transform(frame)
+
+    assert isinstance(captured.value.__cause__, ValueError)

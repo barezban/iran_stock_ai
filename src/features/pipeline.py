@@ -7,6 +7,7 @@ from typing import Optional
 import pandas as pd
 
 from config.feature_registry import DEFAULT_FEATURE_SETTINGS, FeatureSettings
+from src.core.exceptions import FeatureGenerationError
 from config.constants import (
     OPEN,
     HIGH,
@@ -117,10 +118,17 @@ class FeaturePipeline:
                     generator.name,
                 )
 
-            feature_set.dataframe = generator.transform(
-                feature_set.dataframe,
-                self.context,
-            )
+            try:
+                feature_set.dataframe = generator.transform(
+                    feature_set.dataframe,
+                    self.context,
+                )
+            except FeatureGenerationError:
+                raise
+            except Exception as error:
+                raise FeatureGenerationError(
+                    f"Feature generator {generator.name!r} failed."
+                ) from error
 
             elapsed = perf_counter() - start
 
@@ -175,6 +183,6 @@ class FeaturePipeline:
         ]
 
         if missing:
-            raise ValueError(
+            raise FeatureGenerationError(
                 f"Missing required columns: {missing}"
             )

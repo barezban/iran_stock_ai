@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import pandas as pd
 
-from config.constants import DATE_COLUMN, JALALI_DATE_COLUMN, WEEKDAY_COLUMN
+from config.constants import (
+    DATE_COLUMN,
+    JALALI_DATE_COLUMN,
+    VALUE,
+    WEEKDAY_COLUMN,
+)
 from src.features.time_features import TimeFeaturesConfig
-from src.loaders.validator import DataValidator
+from src.loaders import DataValidator
 from src.preprocessing.duplicate_handler import DuplicateHandler
 
 
@@ -25,10 +30,14 @@ def test_validator_requires_gregorian_date() -> None:
     frame = pd.DataFrame(
         {
             DATE_COLUMN: ["2025-01-01"],
+            JALALI_DATE_COLUMN: ["1403-10-12"],
+            WEEKDAY_COLUMN: ["Wednesday"],
+            VALUE: [105_000],
             "Open": [100],
             "High": [110],
             "Low": [95],
             "Close": [105],
+            "Final": [104],
             "Volume": [1_000],
         }
     )
