@@ -54,6 +54,9 @@ class StockData:
     symbol: str
     data: pd.DataFrame
     provenance: SourceProvenance | None = None
+    enforce_price_bounds: bool = True
+    enforce_positive_prices: bool = True
+    allow_missing_prices: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.symbol, str) or not self.symbol.strip():
@@ -65,7 +68,13 @@ class StockData:
             raise DataValidationError(
                 "Stock provenance must be SourceProvenance when provided."
             )
-        self.validate_frame(self.data, require_sorted=True)
+        self.validate_frame(
+            self.data,
+            require_sorted=True,
+            enforce_price_bounds=self.enforce_price_bounds,
+            enforce_positive_prices=self.enforce_positive_prices,
+            allow_missing_prices=self.allow_missing_prices,
+        )
 
         normalized = self.data.copy()
         normalized[DATE_COLUMN] = pd.to_datetime(
@@ -80,6 +89,9 @@ class StockData:
         frame: pd.DataFrame,
         *,
         require_sorted: bool,
+        enforce_price_bounds: bool = True,
+        enforce_positive_prices: bool = True,
+        allow_missing_prices: bool = False,
     ) -> None:
         """Validate the canonical raw daily schema and price invariants."""
         if not isinstance(frame, pd.DataFrame):
@@ -108,16 +120,30 @@ class StockData:
             if not pd.api.types.is_numeric_dtype(frame[column]):
                 raise DataValidationError(f"Column {column!r} must be numeric.")
         prices = frame.loc[:, (OPEN, HIGH, LOW, CLOSE, FINAL)]
-        if not np.isfinite(prices.to_numpy(dtype=float)).all():
+        price_values = prices.to_numpy(dtype=float)
+        finite_rows = np.isfinite(price_values).all(axis=1)
+        missing_rows = np.isnan(price_values).all(axis=1)
+        if allow_missing_prices:
+            if not np.logical_or(finite_rows, missing_rows).all():
+                raise DataValidationError(
+                    "Aligned price rows must be entirely finite or entirely missing."
+                )
+        elif not finite_rows.all():
             raise DataValidationError("OHLC and Final prices must be finite.")
-        if (prices <= 0).to_numpy().any():
+        complete_prices = prices.loc[finite_rows]
+        if enforce_positive_prices and (complete_prices <= 0).to_numpy().any():
             raise DataValidationError("OHLC and Final prices must be positive.")
         if (frame[VOLUME].dropna() < 0).any() or (frame[VALUE].dropna() < 0).any():
             raise DataValidationError("Volume and Value cannot be negative.")
-        if (frame[HIGH] < prices.loc[:, (OPEN, CLOSE, FINAL)].max(axis=1)).any():
-            raise DataValidationError("High must be at least every observed price.")
-        if (frame[LOW] > prices.loc[:, (OPEN, HIGH, CLOSE, FINAL)].min(axis=1)).any():
-            raise DataValidationError("Low must be at most every observed price.")
+        # ``Final`` is the exchange's official settlement/weighted closing
+        # value, not an intraday trade tick. Historical rounding and corporate
+        # action adjustments can place it just outside the reported high/low.
+        if enforce_price_bounds:
+            trade_prices = complete_prices.loc[:, (OPEN, CLOSE)]
+            if (complete_prices[HIGH] < trade_prices.max(axis=1)).any():
+                raise DataValidationError("High must be at least Open and Close.")
+            if (complete_prices[LOW] > trade_prices.min(axis=1)).any():
+                raise DataValidationError("Low must be at most Open and Close.")
 
     @property
     def start_date(self) -> pd.Timestamp:
@@ -130,3 +156,18 @@ class StockData:
     @property
     def row_count(self) -> int:
         return len(self.data)
+
+    def __len__(self) -> int:
+        """Return the number of daily observations for pipeline reporting."""
+        return self.row_count
+
+    def with_data(self, data: pd.DataFrame) -> "StockData":
+        """Return a validated replacement while preserving source identity."""
+        return type(self)(
+            symbol=self.symbol,
+            data=data,
+            provenance=self.provenance,
+            enforce_price_bounds=self.enforce_price_bounds,
+            enforce_positive_prices=self.enforce_positive_prices,
+            allow_missing_prices=self.allow_missing_prices,
+        )

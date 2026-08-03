@@ -6,6 +6,19 @@ class DataValidationError(IranStockAIException, ValueError):
     """Raised when market data violates its required schema or invariants."""
 
 
+class DuplicateDateError(DataValidationError):
+    """Raised when duplicate trading dates cannot be resolved safely."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        duplicate_dates: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.duplicate_dates = duplicate_dates
+
+
 class FeatureGenerationError(IranStockAIException, RuntimeError):
     """Raised at the feature-pipeline boundary when generation fails."""
 

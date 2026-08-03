@@ -23,7 +23,11 @@ from config.constants import (
     VOLUME,
     WEEKDAY_COLUMN,
 )
-from src.core.exceptions import DataValidationError
+from src.core.exceptions import DataValidationError, DuplicateDateError
+from src.core.duplicates import (
+    DuplicateResolutionConfig,
+    resolve_duplicate_dates,
+)
 from src.core.stock_data import StockData
 from src.core.provenance import SourceProvenance
 from src.core.types import PathLikeValue
@@ -63,6 +67,12 @@ class CSVLoaderConfig:
     max_file_size_bytes: int = 512 * 1024 * 1024
     required_extension: str = CSV_EXTENSION
     dtypes: Mapping[str, str] = field(default_factory=_default_dtypes)
+    normalize_column_case: bool = True
+    enforce_price_bounds: bool = True
+    enforce_positive_prices: bool = True
+    duplicate_resolution: DuplicateResolutionConfig = field(
+        default_factory=DuplicateResolutionConfig
+    )
 
     def __post_init__(self) -> None:
         if not self.encoding.strip():
@@ -82,6 +92,10 @@ class CSVLoaderConfig:
             raise ValueError("required_extension must begin with a dot.")
         object.__setattr__(self, "required_extension", extension)
         object.__setattr__(self, "dtypes", MappingProxyType(dict(self.dtypes)))
+        if not isinstance(self.duplicate_resolution, DuplicateResolutionConfig):
+            raise TypeError(
+                "duplicate_resolution must be a DuplicateResolutionConfig."
+            )
 
 
 class CSVLoader(BaseLoader[PathLikeValue, StockData]):
@@ -101,6 +115,13 @@ class CSVLoader(BaseLoader[PathLikeValue, StockData]):
             dtype_mapping: dict[Hashable, str] = {
                 column: dtype for column, dtype in self.config.dtypes.items()
             }
+            if self.config.normalize_column_case:
+                dtype_mapping.update(
+                    {
+                        column.casefold(): dtype
+                        for column, dtype in self.config.dtypes.items()
+                    }
+                )
             frame = pd.read_csv(
                 filepath,
                 encoding=self.config.encoding,
@@ -126,14 +147,26 @@ class CSVLoader(BaseLoader[PathLikeValue, StockData]):
             raise SourceAccessError(f"Unable to read stock CSV {filepath}.") from error
 
         try:
-            DataValidator.validate(frame)
+            frame = self._normalize_columns(frame)
+            frame, _ = resolve_duplicate_dates(
+                frame,
+                self.config.duplicate_resolution,
+            )
+            DataValidator.validate(
+                frame,
+                enforce_price_bounds=self.config.enforce_price_bounds,
+                enforce_positive_prices=self.config.enforce_positive_prices,
+            )
+        except DuplicateDateError as error:
+            raise DuplicateDateError(
+                f"Invalid stock CSV {filepath}: {error}",
+                duplicate_dates=error.duplicate_dates,
+            ) from error
         except DataValidationError as error:
             raise DataValidationError(
                 f"Invalid stock CSV {filepath}: {error}"
             ) from error
 
-        frame.sort_values(DATE_COLUMN, inplace=True)
-        frame.reset_index(drop=True, inplace=True)
         provenance = SourceProvenance.capture(
             filepath,
             loader_name=type(self).__name__,
@@ -143,7 +176,36 @@ class CSVLoader(BaseLoader[PathLikeValue, StockData]):
             symbol=filepath.stem,
             data=frame,
             provenance=provenance,
+            enforce_price_bounds=self.config.enforce_price_bounds,
+            enforce_positive_prices=self.config.enforce_positive_prices,
         )
+
+    def _normalize_columns(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Normalize canonical stock headers without altering optional columns."""
+        stripped = [str(column).strip() for column in frame.columns]
+        if len(set(stripped)) != len(stripped):
+            raise DataValidationError(
+                "Stock CSV columns must be unique after whitespace normalization."
+            )
+
+        canonical_columns = StockData.REQUIRED_COLUMNS
+        canonical_by_case = {
+            column.casefold(): column for column in canonical_columns
+        }
+        normalized = [
+            canonical_by_case.get(column.casefold(), column)
+            if self.config.normalize_column_case
+            else column
+            for column in stripped
+        ]
+        if len(set(normalized)) != len(normalized):
+            raise DataValidationError(
+                "Stock CSV columns must be unique after canonical normalization."
+            )
+
+        result = frame.copy()
+        result.columns = normalized
+        return result
 
     def _validate_source(self, filepath: Path) -> None:
         if not filepath.exists():

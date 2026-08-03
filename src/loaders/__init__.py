@@ -11,6 +11,7 @@ from src.core.provenance import (
     SourceProvenance,
     configuration_fingerprint,
 )
+from src.core.duplicates import DuplicateResolutionConfig
 
 from .base_loader import BaseLoader
 from .csv_loader import CSVLoader, CSVLoaderConfig
@@ -47,6 +48,7 @@ __all__ = (
     "BaseLoader",
     "CSVLoader",
     "CSVLoaderConfig",
+    "DuplicateResolutionConfig",
     "MarketLoader",
     "MarketLoaderConfig",
     "MetadataLoader",

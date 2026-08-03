@@ -13,6 +13,7 @@ from config.constants import (
 from src.features.time_features import TimeFeaturesConfig
 from src.loaders import DataValidator
 from src.preprocessing.duplicate_handler import DuplicateHandler
+from src.core.duplicates import DuplicateResolutionConfig
 
 
 def test_date_constants_have_distinct_roles() -> None:
@@ -54,7 +55,9 @@ def test_duplicate_handler_uses_gregorian_date() -> None:
         }
     )
 
-    result = DuplicateHandler().transform(frame)
+    result = DuplicateHandler(
+        DuplicateResolutionConfig(policy="keep_last")
+    ).transform_frame(frame)
 
     assert len(result) == 1
     assert result.iloc[0]["Close"] == 101

@@ -59,6 +59,82 @@ def test_default_loader_parses_types_and_sorts_dates(tmp_path: Path) -> None:
     assert str(stock.data[JALALI_DATE_COLUMN].dtype) == "string"
 
 
+def test_loader_normalizes_real_world_lowercase_price_headers(tmp_path: Path) -> None:
+    path = tmp_path / "کگل.csv"
+    frame = _frame().rename(
+        columns={
+            VALUE: "value",
+            VOLUME: "volume",
+            OPEN: "open",
+            HIGH: "high",
+            LOW: "low",
+            CLOSE: "close",
+            FINAL: "final",
+        }
+    )
+    frame.to_csv(path, index=False, encoding="utf-8-sig")
+
+    stock = CSVLoader().load(path)
+
+    assert stock.symbol == "کگل"
+    assert list(stock.data.columns) == list(_frame().columns)
+    assert all(
+        str(stock.data[column].dtype) == "float64"
+        for column in (VALUE, VOLUME, OPEN, HIGH, LOW, CLOSE, FINAL)
+    )
+
+
+def test_loader_rejects_headers_that_collide_after_normalization(tmp_path: Path) -> None:
+    path = tmp_path / "FOLD.csv"
+    frame = _frame()
+    frame["open"] = frame[OPEN]
+    frame.to_csv(path, index=False)
+
+    with pytest.raises(DataValidationError, match="canonical normalization"):
+        CSVLoader().load(path)
+
+
+def test_price_bound_validation_can_be_explicitly_relaxed_for_raw_inspection(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "FOLD.csv"
+    frame = _frame()
+    frame.loc[0, HIGH] = frame.loc[0, CLOSE] - 1
+    frame.to_csv(path, index=False)
+
+    with pytest.raises(DataValidationError, match="High"):
+        CSVLoader().load(path)
+
+    stock = CSVLoader(
+        CSVLoaderConfig(enforce_price_bounds=False)
+    ).load(path)
+
+    assert not stock.enforce_price_bounds
+    assert stock.row_count == 2
+
+
+def test_positive_price_validation_can_be_explicitly_relaxed_for_raw_inspection(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "FOLD.csv"
+    frame = _frame()
+    frame.loc[0, [OPEN, HIGH, LOW, CLOSE, FINAL]] = 0
+    frame.to_csv(path, index=False)
+
+    with pytest.raises(DataValidationError, match="positive"):
+        CSVLoader().load(path)
+
+    stock = CSVLoader(
+        CSVLoaderConfig(
+            enforce_price_bounds=False,
+            enforce_positive_prices=False,
+        )
+    ).load(path)
+
+    assert not stock.enforce_positive_prices
+    assert stock.data.loc[1, OPEN] == 0
+
+
 def test_custom_delimiter_and_decimal_are_supported(tmp_path: Path) -> None:
     path = tmp_path / "FOLD.csv"
     _frame().to_csv(

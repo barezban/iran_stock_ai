@@ -80,6 +80,14 @@ def test_stock_data_rejects_blank_symbol() -> None:
         StockData(symbol=" ", data=_frame())
 
 
+def test_final_price_may_differ_from_intraday_high_low_bounds() -> None:
+    frame = _frame().assign(**{FINAL: [116.0, 94.0]})
+
+    stock = StockData(symbol="FOLD", data=frame)
+
+    assert stock.data[FINAL].tolist() == [116.0, 94.0]
+
+
 def test_loader_validator_allows_unsorted_raw_input_before_loader_sort() -> None:
     unsorted = _frame().iloc[::-1]
 

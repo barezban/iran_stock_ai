@@ -9,6 +9,7 @@ EXPECTED_PUBLIC_API = {
     "BaseLoader",
     "CSVLoader",
     "CSVLoaderConfig",
+    "DuplicateResolutionConfig",
     "MarketLoader",
     "MarketLoaderConfig",
     "MetadataLoader",

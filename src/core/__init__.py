@@ -31,12 +31,21 @@ from .dependency import DependencyManager
 from .metadata import PipelineRunMetadata, StageMetadata
 from .exceptions import (
     DataValidationError,
+    DuplicateDateError,
     DuplicateRegistrationError,
     FeatureGenerationError,
     ModelTrainingError,
     PredictionError,
     RegistrationNotFoundError,
     RegistryError,
+)
+from .duplicates import (
+    DUPLICATE_RESOLUTION_REPORT_ATTR,
+    DuplicateDatePolicy,
+    DuplicateResolutionConfig,
+    DuplicateResolutionReport,
+    OptionalColumnPolicy,
+    resolve_duplicate_dates,
 )
 from .context import Context
 from .base import BaseComponent, BaseModel
