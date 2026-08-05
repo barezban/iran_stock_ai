@@ -32,18 +32,19 @@ from .configuration import (
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
+
 @dataclass(frozen=True, slots=True)
 class RollingPositionConfig:
     """
-    Configuration for RollingPositionFeatures.
+    Configuration for Rolling-Position feature generatror.
     """
 
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
 
     ###########################################################################
@@ -56,22 +57,8 @@ class RollingPositionConfig:
     # Thresholds
     ###########################################################################
 
-    feature_prefix: str = "RollingPosition"
-
     def __post_init__(self) -> None:
         validate_common_config(self)
-
-        object.__setattr__(
-            self,
-            "position_windows",
-            validate_windows("position_windows", getattr(self, "position_windows"))
-        )
-
-        object.__setattr__(
-            self,
-            "feature_prefix",
-            validate_non_blank("feature_prefix", self.feature_prefix),
-        )
 
 ###############################################################################
 # Cache
@@ -84,11 +71,8 @@ class RollingPositionCache:
     """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
 
 ###############################################################################
@@ -113,25 +97,25 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             self,
             config: RollingPositionConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, RollingPositionConfig)
+        
         metadata = FeatureMetadata(
 
             name="RollingPositionFeatures",
-
             category="rolling-position ",
-
             version="1.0.0",
-
             description="Rolling position  feature generator.",
-
-            feature_prefix=self._config.feature_prefix,
-
+            feature_prefix="Roll",
             tags=[
                 "rolling-position",
             ],
         )
         
-        super().__init__(metadata, configuration=self._config)
+        super().__init__(
+            metadata=metadata, 
+            configuration=self._config
+        )
 
     ####################################################################
     # public API
@@ -147,7 +131,10 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self._config.copy else df
+
+        self._validate(df)
+        
+        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation iterations
@@ -159,6 +146,26 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             data = self._fill_missing(data)
 
         return self.finalize_frame(data, source_columns)
+
+    ###########################################################################
+    # Validation
+    ###########################################################################
+
+    @staticmethod
+    def _validate(
+        df: pd.DataFrame,
+    ) -> None:
+        required = (
+            OPEN,
+            HIGH,
+            LOW,
+            CLOSE,
+        )
+
+        missing = [c for c in required if c not in df.columns]
+
+        if missing:
+            raise ValueError(f"Missing required columns: {missing}")
 
     ###############################################################################
     # Cache Builder

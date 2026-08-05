@@ -63,29 +63,34 @@ EPS = 1e-12
 # Configuration
 ###############################################################################
 
-
 @dataclass(frozen=True, slots=True)
 class MovingAverageConfig:
     """
     Configuration for MovingAverageFeatures.
     """
-
-    ema_periods: tuple[int, ...] = (10, 20, 50, 100)
-    slope_window: int = 5
+    
     enabled: bool = True
     copy: bool = True
     fillna: bool = False
     dtype: str = "float32"
 
-    feature_prefix: str = "MovingAverage"
+    ###########################################################################
+    # Rolling windows
+    ###########################################################################
+
+    ema_periods: tuple[int, ...] = (10, 20, 50, 100)
+
+    slope_window: int = 5
 
     def __post_init__(self) -> None:
         validate_common_config(self)
+        
         object.__setattr__(
             self,
             "ema_periods",
             validate_windows("ema_periods", self.ema_periods, minimum_count=2),
         )
+        
         validate_positive_integer("slope_window", self.slope_window)
 
 
@@ -93,27 +98,23 @@ class MovingAverageConfig:
 # Cache
 ###############################################################################
 
-
 @dataclass(slots=True)
 class MovingAverageCache:
+    """
+    Frequently reused series in moving average feature generator.
+    """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
-
+    
     returns: pd.Series
-
     log_returns: pd.Series
-
 
 ###############################################################################
 # Rolling Regression Result
 ###############################################################################
-
 
 @dataclass(slots=True)
 class RollingRegressionResult:
@@ -122,42 +123,36 @@ class RollingRegressionResult:
     """
 
     slope: pd.Series
-
     normalized_slope: pd.Series
-
     intercept: pd.Series
-
     r2: pd.Series
-
 
 ###############################################################################
 # Feature Generator
 ###############################################################################
 
-
 class MovingAverageFeatures(BaseFeatureGenerator):
     """
     Production-quality moving-average feature generator.
     """
-
-    ###########################################################################
-    # Constructor
-    ###########################################################################
-
+    
     def __init__(
         self,
         config: MovingAverageConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, MovingAverageConfig)
-        self.config = self._config
+        
+        metadata = FeatureMetadata(
+            name="MovingAverageFeatures",
+            category="moving_average",
+            description="Moving-average trend feature generator.",
+            feature_prefix="MovAvg",
+            tags=("price", "trend", "moving_average"),
+        )
+
         super().__init__(
-            FeatureMetadata(
-                name="MovingAverageFeatures",
-                category="moving_average",
-                description="Moving-average trend feature generator.",
-                feature_prefix=self._config.feature_prefix,
-                tags=("price", "trend", "moving_average"),
-            ),
+            metadata=metadata,
             configuration=self._config,
         )
 
@@ -175,22 +170,29 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
+
         self._validate(df)
 
-        data = df.copy() if self.config.copy else df
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
         #######################################################################
-        # Future iterations
+        # Feature generation
         #######################################################################
 
         data = self._build_emas(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._trend_position(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._trend_alignment(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._trend_slopes(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._crossovers(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._distance_features(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._trend_intelligence(data)
 
         if self.config.fillna:
@@ -204,7 +206,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _validate(df: pd.DataFrame) -> None:
-
         required = (
             OPEN,
             HIGH,
@@ -225,7 +226,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _build_cache(
         df: pd.DataFrame,
     ) -> MovingAverageCache:
-
         close = df[CLOSE]
 
         return MovingAverageCache(
@@ -330,7 +330,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         series: pd.Series,
         window: int,
     ) -> pd.Series:
-
         mean = series.rolling(
             window,
             min_periods=window,
@@ -348,14 +347,12 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         numerator: pd.Series,
         denominator: pd.Series,
     ) -> pd.Series:
-
         return (numerator / (denominator + EPS)).astype(np.float32)
 
     @staticmethod
     def _fill_missing(
         df: pd.DataFrame,
     ) -> pd.DataFrame:
-
         return df.replace(
             [np.inf, -np.inf],
             np.nan,

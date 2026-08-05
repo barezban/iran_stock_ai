@@ -53,24 +53,20 @@ EPS = 1e-12
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 JALALI_MONTHS = 12
+
 JALALI_WEEKDAYS = 7
+
 ###############################################################################
 # Configuration
 ###############################################################################
 
-
 @dataclass(frozen=True, slots=True)
 class TimeFeaturesConfig:
-    """
-    Configuration for TimeFeatures.
-    """
+    """Configuration for TimeFeatures."""
 
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
 
     ###########################################################################
@@ -84,13 +80,9 @@ class TimeFeaturesConfig:
     ###########################################################################
 
     include_calendar: bool = True
-
     include_cyclical: bool = True
-
     include_history: bool = True
-
     include_seasonality: bool = True
-
     trading_days_per_year: int = 245
 
     ###############################################################################
@@ -109,19 +101,20 @@ class TimeFeaturesConfig:
         ):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be boolean.")
+
         object.__setattr__(
             self,
             "date_column",
             validate_non_blank("date_column", self.date_column),
         )
-        validate_positive_integer("trading_days_per_year", self.trading_days_per_year)
-        validate_positive_integer("boundary_window", self.boundary_window)
 
+        validate_positive_integer("trading_days_per_year", self.trading_days_per_year)
+
+        validate_positive_integer("boundary_window", self.boundary_window)
 
 ###############################################################################
 # Cache
 ###############################################################################
-
 
 @dataclass(slots=True)
 class TimeCache:
@@ -149,9 +142,7 @@ class TimeCache:
     ###########################################################################
 
     year: pd.Series
-
     month: pd.Series
-
     day: pd.Series
 
     ###########################################################################
@@ -159,11 +150,8 @@ class TimeCache:
     ###########################################################################
 
     weekday: pd.Series
-
     day_of_year: pd.Series
-
     week_of_year: pd.Series
-
     quarter: pd.Series
 
     ###########################################################################
@@ -171,11 +159,8 @@ class TimeCache:
     ###########################################################################
 
     is_month_start: pd.Series
-
     is_month_end: pd.Series
-
     is_quarter_start: pd.Series
-
     is_quarter_end: pd.Series
 
     ###########################################################################
@@ -183,16 +168,12 @@ class TimeCache:
     ###########################################################################
 
     trading_day_index: pd.Series
-
     days_in_month: pd.Series
-
     days_in_year: pd.Series
-
 
 ###############################################################################
 # Feature Generator
 ###############################################################################
-
 
 class TimeFeatures(BaseFeatureGenerator):
     """
@@ -207,19 +188,22 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         config: TimeFeaturesConfig | None = None,
     ) -> None:
-        self.config = resolve_feature_config(config, TimeFeaturesConfig)
-        super().__init__(
-            FeatureMetadata(
-                name="TimeFeatures",
-                category="time_features",
-                description="Jalali calendar and trading-history feature generator.",
-                feature_prefix="Time",
-                tags=("calendar", "jalali", "seasonality"),
-            ),
-            configuration=self.config,
+        
+        self._config = resolve_feature_config(config, TimeFeaturesConfig)
+        
+        feature_metadata = FeatureMetadata(
+            name="TimeFeatures",
+            category="time_features",
+            version="1.0.0",
+            description="Jalali calendar and trading-history feature generator.",
+            feature_prefix="Time",
+            tags=("calendar", "jalali", "seasonality"),
         )
-
-        self._feature_columns: list[str] = []
+        
+        super().__init__(
+            metadata=feature_metadata,
+            configuration=self._config,
+        )
 
     ###########################################################################
     # Public API
@@ -230,36 +214,43 @@ class TimeFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: FeatureContext | None = None,
     ) -> pd.DataFrame:
-
+        """Generate all Time features."""
+        
         if not self.enabled:
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
+        
         self._validate(df)
 
-        data = df.copy() if self.config.copy else df
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
         ###########################################################################
-        # Future iterations
+        # Feature generation iterations
         ###########################################################################
 
-        if self.config.include_calendar:
+        if self._config.include_calendar:
             data = self._calendar_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_cyclical:
+        if self._config.include_cyclical:
             data = self._cyclical_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_history:
+        if self._config.include_history:
             data = self._history_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_seasonality:
+        if self._config.include_seasonality:
             data = self._seasonality_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._time_intelligence(data, cache)
+        data = self.flush_feature_batch(data)
 
-        if self.config.fillna:
+        if self._config.fillna:
             data.replace(
                 [np.inf, -np.inf],
                 np.nan,
@@ -276,11 +267,8 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
     ) -> None:
-        """
-        Validate input DataFrame.
-        """
 
-        column = self.config.date_column
+        column = self._config.date_column
 
         if column not in df.columns:
             raise KeyError(f"Missing date column '{column}'.")
@@ -302,7 +290,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
     ) -> TimeCache:
-        column = self.config.date_column
+        column = self._config.date_column
 
         date = df[column].astype("string")
 
@@ -744,7 +732,7 @@ class TimeFeatures(BaseFeatureGenerator):
         # Iranian market has roughly 245 trading sessions per year.
         ###########################################################################
 
-        years = trading_index.astype(np.float32) / self.config.trading_days_per_year
+        years = trading_index.astype(np.float32) / self._config.trading_days_per_year
 
         self.add_feature(
             df=df,
@@ -820,7 +808,7 @@ class TimeFeatures(BaseFeatureGenerator):
 
         days_in_month = cache.days_in_month
 
-        window = self.config.boundary_window
+        window = self._config.boundary_window
 
         near_start = cache.day <= window
 
@@ -921,6 +909,8 @@ class TimeFeatures(BaseFeatureGenerator):
         ###########################################################################
         # 4. Trading Lifecycle
         ###########################################################################
+
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         lifecycle = 2.0 * df["TradingProgress"] - 1.0
 

@@ -32,6 +32,10 @@ from .configuration import (
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
+
 @dataclass(frozen=True, slots=True)
 class ConsecutiveConfig:
     """
@@ -39,31 +43,13 @@ class ConsecutiveConfig:
     """
 
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
 
-    ###########################################################################
-    # Rolling windows
-    ###########################################################################
-
-    ###########################################################################
-    # Thresholds
-    ###########################################################################
-
-    feature_prefix: str = "Consecutive"
 
     def __post_init__(self) -> None:
         validate_common_config(self)
-
-        object.__setattr__(
-            self,
-            "feature_prefix",
-            validate_non_blank("feature_prefix", self.feature_prefix),
-        )
 
 ###############################################################################
 # Cache
@@ -76,11 +62,8 @@ class ConsecutiveCache:
     """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
 
 ###############################################################################
@@ -90,38 +73,32 @@ class ConsecutiveCache:
 class ConsecutiveFeatures(BaseFeatureGenerator):
     """
     Production-quality consecutive feature generator.
-
     This class computes multiple groups of consecutive features, including:
 
     """
-
-    ###########################################################################
-    # Constructor
-    ###########################################################################
 
     def __init__(
             self,
             config: ConsecutiveConfig | None = None,
     ) -> None:
         self._config = resolve_feature_config(config, ConsecutiveConfig)
+
         metadata = FeatureMetadata(
 
             name="ConsecutiveFeatures",
-
             category="consecutive",
-
             version="1.0.0",
-
             description="Consecutive feature generator.",
-
-            feature_prefix=self._config.feature_prefix,
-
+            feature_prefix="Cons",
             tags=[
                 "consecutive",
             ],
         )
         
-        super().__init__(metadata, configuration=self._config)
+        super().__init__(
+            metadata=metadata,
+            configuration=self._config
+        )
 
     ####################################################################
     # public API
@@ -137,7 +114,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self._config.copy else df
+
+        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation iterations

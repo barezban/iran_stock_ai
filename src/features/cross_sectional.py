@@ -1033,7 +1033,6 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             ),
             configuration=self.config,
         )
-
         self._internal_columns: list[str] = []
 
     ###########################################################################
@@ -1060,8 +1059,6 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             Input data plus generated cross-sectional features.
         """
 
-        del context
-
         if not self.enabled:
             return self.disabled_frame(df)
 
@@ -1071,7 +1068,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         self._validate(df)
         self._reject_feature_collisions(df)
 
-        data = df.copy() if self.config.copy else df
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
@@ -1080,11 +1077,17 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._return_momentum_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._volume_liquidity_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._volatility_risk_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._technical_strength_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._sector_relative_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._composite_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._cross_sectional_intelligence(data, cache)
 
         if self.config.fillna:
@@ -1137,7 +1140,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             count = int(df[date_column].isna().sum())
 
             raise ValueError(
-                f"Date column {date_column!r} contains " f"{count} missing values."
+                f"Date column {date_column!r} contains {count} missing values."
             )
 
         normalized_dates = df[date_column].dt.normalize()
@@ -1151,7 +1154,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             count = int(df[symbol_column].isna().sum())
 
             raise ValueError(
-                f"Symbol column {symbol_column!r} contains " f"{count} missing values."
+                f"Symbol column {symbol_column!r} contains {count} missing values."
             )
 
         symbol_as_string = df[symbol_column].astype("string")
@@ -1183,8 +1186,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             )
 
             raise ValueError(
-                "Each date-symbol pair must be unique. "
-                f"Duplicate examples: {examples}"
+                f"Each date-symbol pair must be unique. Duplicate examples: {examples}"
             )
 
         symbol_counts = df.groupby(
@@ -2120,6 +2122,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         if self.config.include_group_scores and rank_columns:
+            df = self.flush_feature_batch(df, continue_batch=True)
             group_score_column = (
                 f"{self.config.feature_prefix}_{group_name}StrengthScore"
             )
@@ -3564,6 +3567,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         if self.config.include_cross_sectional_risk_score:
+            df = self.flush_feature_batch(df, continue_batch=True)
             risk_score_column = f"{self.config.feature_prefix}_RiskQualityScore"
 
             self.add_feature(
@@ -3649,6 +3653,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             context="Trend technical strength",
             group_name="Trend",
         )
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         ###########################################################################
         # Moving-average group
@@ -3661,6 +3666,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             context="Moving-average technical strength",
             group_name="MovingAverage",
         )
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         ###########################################################################
         # Support/resistance group
@@ -3673,6 +3679,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             context="Support/resistance technical strength",
             group_name="SupportResistance",
         )
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         ###########################################################################
         # Ichimoku group
@@ -3685,6 +3692,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
             context="Ichimoku technical strength",
             group_name="Ichimoku",
         )
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         ###########################################################################
         # Overall technical-strength composite

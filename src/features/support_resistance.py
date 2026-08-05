@@ -27,9 +27,11 @@ from .configuration import (
     validate_windows,
 )
 
-
 EPS = 1e-12
 
+###############################################################################
+# Configuration
+###############################################################################
 
 @dataclass(frozen=True, slots=True)
 class SupportResistanceConfig:
@@ -43,8 +45,6 @@ class SupportResistanceConfig:
     copy: bool = True
     fillna: bool = False
     dtype: str = "float32"
-
-    feature_prefix: str = "SupportResistance"
 
     sr_windows: tuple[int, ...] = (10, 20, 50)
     touch_tolerance: float = 0.005
@@ -110,48 +110,67 @@ class SupportResistanceCache:
     support: dict[int, pd.Series]
     resistance: dict[int, pd.Series]
 
-
 class SupportResistanceFeatures(BaseFeatureGenerator):
     """Generate lagged level, breakout, range, and level-quality signals."""
 
-    def __init__(self, config: SupportResistanceConfig | None = None) -> None:
+    def __init__(
+            self, 
+            config: SupportResistanceConfig | None = None
+    ) -> None:
+        
         self._config = resolve_feature_config(config, SupportResistanceConfig)
+        
         metadata = FeatureMetadata(
             name="SupportResistanceFeatures",
             category="support_resistance",
-            version="2.0.0",
+            version="1.0.0",
             description="Causal support and resistance feature generator.",
-            feature_prefix="SR",
+            feature_prefix="SupportResistance",
             tags=("support", "resistance"),
             dependencies=(
                 ("VolumeFeatures",) if self._config.require_volume_confirmation else ()
             ),
         )
-        super().__init__(metadata, configuration=self._config)
-        self._feature_columns: list[str] = []
+        
+        super().__init__(
+            metadata, 
+            configuration=self._config
+        )
+
+    ###########################################################################
+    # Public API
+    ###########################################################################
 
     def transform(
         self,
         df: pd.DataFrame,
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
-        """Return ``df`` with causal support/resistance features appended."""
-        del context
+        """Generate all support/resistance features."""
+
         if not self.enabled:
             return self.disabled_frame(df)
+
         self._validate_input(df)
+
         feature_names = self._expected_feature_names()
+
         collisions = sorted(set(feature_names).intersection(df.columns))
+
         if collisions:
             raise ValueError(
                 "Support/resistance feature columns already exist: " f"{collisions}."
             )
 
         source_columns = tuple(df.columns)
-        data = df.copy(deep=True) if self._config.copy else df
+
+        data = self.prepare_frame(df, context)
+
         cache = self._build_cache(data)
-        self._feature_columns = []
-        self.generated_features = []
+
+        ###################################################################
+        # Feature Generation iterations
+        ###################################################################
 
         self._distance_features(data, cache)
         self._breakout_features(data, cache)
@@ -164,9 +183,14 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         data.loc[:, feature_names] = data.loc[:, feature_names].replace(
             [np.inf, -np.inf], np.nan
         )
-        self.generated_features = list(feature_names)
+
         return self.finalize_frame(data, source_columns)
 
+    ###########################################################################
+    # Validation
+    ###########################################################################
+
+    @staticmethod
     def _validate_input(self, df: pd.DataFrame) -> None:
         self._validate_frame_contract(df)
         required = (OPEN, HIGH, LOW, CLOSE)

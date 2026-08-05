@@ -32,18 +32,17 @@ from .configuration import (
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
+
 @dataclass(frozen=True, slots=True)
 class TrendConfig:
-    """
-    Configuration for TrendFeatures.
-    """
+    """Configuration for the Trend feature engine."""
 
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
 
     ###########################################################################
@@ -56,8 +55,6 @@ class TrendConfig:
     # Thresholds
     ###########################################################################
 
-    feature_prefix: str = "T"
-
     def __post_init__(self) -> None:
         validate_common_config(self)
 
@@ -65,12 +62,6 @@ class TrendConfig:
             self,
             "regression_windows",
             validate_windows("regression_windows", self.regression_windows),
-        )
-
-        object.__setattr__(
-            self,
-            "feature_prefix",
-            validate_non_blank("feature_prefix", self.feature_prefix),
         )
 
 ###############################################################################
@@ -84,11 +75,8 @@ class TrendCache:
     """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
 
 ###############################################################################
@@ -122,25 +110,22 @@ class TrendFeatures(BaseFeatureGenerator):
             self,
             config: TrendConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, TrendConfig)
-        metadata = FeatureMetadata(
-
+        
+        feature_metadata = FeatureMetadata(
             name="TrendFeatures",
-
             category="trend",
-
             version="1.0.0",
-
             description="Trend feature generator.",
-
-            feature_prefix=self._config.feature_prefix,
-
-            tags=[
-                "trend",
-            ],
+            feature_prefix="Trend",
+            tags=("trend")
         )
         
-        super().__init__(metadata, configuration=self._config)
+        super().__init__(
+            metadata=feature_metadata, 
+            configuration=self._config
+        )
 
     ####################################################################
     # public API
@@ -151,12 +136,18 @@ class TrendFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
+        """Generate all trend features."""
 
         if not self.enabled:
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self._config.copy else df
+
+        self._validate(df)
+        
+        data = self.prepare_frame(df, context)
+
+        cache = self._build_cache(data)
 
         #######################################################################
         # Feature generation iterations
@@ -168,6 +159,26 @@ class TrendFeatures(BaseFeatureGenerator):
             data = self._fill_missing(data)
 
         return self.finalize_frame(data, source_columns)
+
+    ###########################################################################
+    # Validation
+    ###########################################################################
+
+    @staticmethod
+    def _validate(
+        df: pd.DataFrame,
+    ) -> None:
+        required = (
+            OPEN,
+            HIGH,
+            LOW,
+            CLOSE,
+        )
+
+        missing = [c for c in required if c not in df.columns]
+
+        if missing:
+            raise ValueError(f"Missing required columns: {missing}")
 
     ###############################################################################
     # Cache Builder

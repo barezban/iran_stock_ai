@@ -27,9 +27,16 @@ from .registry import FeatureRegistry
 
 @dataclass(frozen=True, slots=True)
 class FeaturePipelineConfig:
-    """Persistent-cache selection for a feature pipeline."""
+    """Persistent-cache selection for a feature pipeline.
+
+    DataFrame ownership is handled automatically: generators configured to copy
+    their input receive the current frame directly, while explicitly in-place
+    generators receive one pipeline-owned defensive copy.
+    """
 
     cached_generators: tuple[str, ...] = ()
+    copy_on_write: bool = True
+    batch_feature_assembly: bool = True
 
     def __post_init__(self) -> None:
         names = tuple(name.strip() for name in self.cached_generators)
@@ -37,6 +44,10 @@ class FeaturePipelineConfig:
             raise ValueError("cached_generators must contain non-blank names.")
         if len(set(names)) != len(names):
             raise ValueError("cached_generators cannot contain duplicates.")
+        if not isinstance(self.copy_on_write, bool):
+            raise TypeError("copy_on_write must be bool.")
+        if not isinstance(self.batch_feature_assembly, bool):
+            raise TypeError("batch_feature_assembly must be bool.")
         object.__setattr__(self, "cached_generators", names)
 
 
@@ -191,7 +202,14 @@ class FeaturePipeline(Pipeline):
         generators = tuple(self.registry)
         self._validate_setup(generators, df, source_columns, operation)
         self._generated_by_stage = {}
-        self._current_output = df.copy(deep=True)
+        if self.config.copy_on_write:
+            pd.options.mode.copy_on_write = True
+            working = df.copy(deep=False)
+        else:
+            working = df
+        self._current_output = working
+        previous_ownership = self.context._pipeline_owns_dataframe
+        self.context._pipeline_owns_dataframe = self.config.copy_on_write
         self._context_fingerprint = (
             fingerprint(self.context.identity)
             if any(generator.cache_enabled for generator in generators)
@@ -205,7 +223,7 @@ class FeaturePipeline(Pipeline):
         try:
             result = Pipeline._execute(
                 self,
-                df.copy(deep=True),
+                working,
                 fit_stages=fit_stages,
                 operation=operation,
             )
@@ -219,6 +237,7 @@ class FeaturePipeline(Pipeline):
             caught = error
             raise
         finally:
+            self.context._pipeline_owns_dataframe = previous_ownership
             self.last_report = self._build_report(
                 source_columns=source_columns,
                 operation=operation,
@@ -265,19 +284,38 @@ class FeaturePipeline(Pipeline):
     def _fit_stage(self, stage: PipelineStage, data: Any) -> None:
         generator = self._require_generator(stage)
         if not isinstance(data, pd.DataFrame):
-            raise FeatureGenerationError("A feature stage received non-DataFrame input.")
-        generator.fit(data.copy(deep=True), self.context)
+            raise FeatureGenerationError(
+                "A feature stage received non-DataFrame input."
+            )
+        generator.fit(data, self.context)
 
     def _invoke_transform(self, stage: PipelineStage, data: Any) -> pd.DataFrame:
         generator = self._require_generator(stage)
         if not isinstance(data, pd.DataFrame):
-            raise FeatureGenerationError("A feature stage received non-DataFrame input.")
+            raise FeatureGenerationError(
+                "A feature stage received non-DataFrame input."
+            )
         try:
-            output = generator.transform(data.copy(deep=True), self.context)
+            # Production generators with ``copy=True`` already take ownership
+            # by copying once inside ``transform``. A generator explicitly
+            # configured for in-place operation instead receives one defensive
+            # pipeline copy, preserving the caller and the previous stage for
+            # contract validation without duplicating every normal stage.
+            if self.config.copy_on_write:
+                generator_input = data.copy(deep=False)
+            else:
+                generator_input = data if generator.copy_input else data.copy(deep=True)
+            if self.config.batch_feature_assembly and generator.batch_feature_assembly:
+                generator.begin_feature_batch(generator_input)
+            output = generator.transform(generator_input, self.context)
+            if isinstance(output, pd.DataFrame):
+                output = generator.flush_feature_batch(output)
             return self._accept_output(generator, data, output)
         except FeatureGenerationError:
+            generator.discard_feature_batch(generator_input)
             raise
         except Exception as cause:
+            generator.discard_feature_batch(generator_input)
             raise FeatureGenerationError(
                 f"Feature generator {generator.name!r} failed: {cause}"
             ) from cause
@@ -289,7 +327,9 @@ class FeaturePipeline(Pipeline):
         metadata: StageMetadata,
     ) -> pd.DataFrame:
         if not isinstance(data, pd.DataFrame):
-            raise FeatureGenerationError("A feature stage received non-DataFrame input.")
+            raise FeatureGenerationError(
+                "A feature stage received non-DataFrame input."
+            )
         result = Pipeline._transform_stage(self, stage, data, metadata)
         if metadata.cached:
             result = self._accept_output(
@@ -326,11 +366,15 @@ class FeaturePipeline(Pipeline):
         accepted = cast(pd.DataFrame, output)
         accepted.attrs.update(before.attrs)
         if generator.output_dtype is not None:
-            for column in new_columns:
-                if is_float_dtype(accepted[column].dtype):
-                    accepted[column] = accepted[column].astype(
-                        np.dtype(generator.output_dtype)
-                    )
+            dtype = np.dtype(generator.output_dtype)
+            conversions = {
+                column: dtype
+                for column in new_columns
+                if is_float_dtype(accepted[column].dtype)
+                and accepted[column].dtype != dtype
+            }
+            if conversions:
+                accepted = accepted.astype(conversions, copy=False)
         generator.generated_features[:] = list(new_columns)
         self._generated_by_stage[generator.name] = new_columns
         self._current_output = accepted

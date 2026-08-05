@@ -45,21 +45,23 @@ from .configuration import resolve_feature_config, validate_common_config
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
 
 @dataclass(frozen=True, slots=True)
 class CandlestickConfig:
-    """Execution and output policy for candlestick features."""
+    """
+    Configuration for candlestick features feature generator.
+    """
 
     enabled: bool = True
     copy: bool = True
     fillna: bool = False
     dtype: str = "float32"
 
-    feature_prefix: str = "CandlestickPattern"
-
     def __post_init__(self) -> None:
         validate_common_config(self)
-
 
 ##############################################################################
 # Normalized Candle Cache
@@ -99,35 +101,31 @@ class CandleCache:
     prev_low: pd.Series
     prev_close: pd.Series
 
-
 ##############################################################################
 # Candlestick Feature Generator
 ##############################################################################
 
-
 class CandlestickFeatures(BaseFeatureGenerator):
     """
     Production-grade candlestick feature engine.
-
-    Public API
-    ----------
-    >>> engine = CandlestickFeatures()
-    >>> df = engine.transform(df)
     """
 
     ##########################################################################
 
     def __init__(self, config: CandlestickConfig | None = None) -> None:
+        
         self._config = resolve_feature_config(config, CandlestickConfig)
-        self.config = self._config
+        
+        metadata = FeatureMetadata(
+            name="CandlestickFeatures",
+            category="candlestick",
+            description="Candlestick pattern feature generator.",
+            feature_prefix="CandPatt",
+            tags=("price", "candlestick", "patterns"),
+        )
+
         super().__init__(
-            FeatureMetadata(
-                name="CandlestickFeatures",
-                category="candlestick",
-                description="Candlestick pattern feature generator.",
-                feature_prefix=self._config.feature_prefix,
-                tags=("price", "candlestick", "patterns"),
-            ),
+            metadata=metadata,
             configuration=self._config,
         )
 
@@ -145,22 +143,26 @@ class CandlestickFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self.config.copy else df
+
+        data = self.prepare_frame(df, context)
 
         self._validate_input(data)
 
         cache = self._build_cache(data)
 
-        #
-        # Future iterations
-        #
+        #######################################################################
+        # Feature generation
+        #######################################################################
 
         data = self._single_candle_patterns(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._double_candle_patterns(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._triple_candle_patterns(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._pattern_intelligence(data)
 
-        if self.config.fillna:
+        if self._config.fillna:
             data = data.replace([np.inf, -np.inf], np.nan)
 
         return self.finalize_frame(data, source_columns)
@@ -171,7 +173,6 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _validate_input(df: pd.DataFrame):
-
         required = [
             OPEN,
             HIGH,
@@ -182,7 +183,6 @@ class CandlestickFeatures(BaseFeatureGenerator):
         missing = [c for c in required if c not in df.columns]
 
         if missing:
-
             raise ValueError(f"Missing required columns: {missing}")
 
     ##########################################################################
@@ -191,7 +191,6 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _build_cache(df: pd.DataFrame) -> CandleCache:
-
         o = df[OPEN]
 
         h = df[HIGH]
@@ -305,14 +304,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _binary(score: pd.Series, threshold: float = 0.70) -> pd.Series:
-
         return (score >= threshold).astype(np.int8)
 
     ##########################################################################
 
     @staticmethod
     def _weighted_mean(*scores: pd.Series) -> pd.Series:
-
         stack = np.column_stack(scores)
 
         return np.nanmean(stack, axis=1)
@@ -321,7 +318,6 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _weighted_product(*scores: pd.Series) -> pd.Series:
-
         stack = np.column_stack(scores)
 
         return np.prod(stack, axis=1)
@@ -330,7 +326,6 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _safe_shift(series: pd.Series, periods: int) -> pd.Series:
-
         return series.shift(periods)
 
     ##########################################################################
@@ -340,7 +335,6 @@ class CandlestickFeatures(BaseFeatureGenerator):
         series: pd.Series,
         window: int,
     ) -> pd.Series:
-
         return series.rolling(window).rank(pct=True)
 
     ##########################################################################
@@ -704,6 +698,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Confidence
         ####################################################################
 
+        df = self.flush_feature_batch(df, continue_batch=True)
+
         self.add_feature(
             df=df,
             name="BullishSinglePatternScore",
@@ -1033,6 +1029,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ###############################################################
         # Composite Scores
         ###############################################################
+
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         bullish_scores = np.column_stack(
             [
@@ -1408,6 +1406,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Composite Scores
         ###################################################################
 
+        df = self.flush_feature_batch(df, continue_batch=True)
+
         bullish = np.column_stack(
             [
                 df["MorningStarScore"],
@@ -1575,6 +1575,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=pd.Series(bear.sum(axis=1).astype(np.float32), index=df.index),
         )
 
+        df = self.flush_feature_batch(df, continue_batch=True)
+
         ##################################################################
         # Net Sentiment
         ##################################################################
@@ -1662,6 +1664,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ##################################################################
         # Strongest Pattern Family
         ##################################################################
+
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         single_bull = df[
             [
@@ -1784,6 +1788,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
             ),
         )
 
+        df = self.flush_feature_batch(df, continue_batch=True)
+
         ##################################################################
         # Stability
         ##################################################################
@@ -1809,6 +1815,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
             name="PatternConfidence",
             values=pd.Series(confidence.astype(np.float32), index=df.index),
         )
+
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         ##################################################################
         # Final ML Feature

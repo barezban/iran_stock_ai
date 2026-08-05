@@ -80,6 +80,8 @@ class FeatureSelectorConfig:
     constant_variance_tolerance: float = 1e-12
     missing_ratio_threshold: float = 0.30
     correlation_threshold: float = 0.95
+    correlation_max_rows: int | None = 5_000
+    correlation_block_size: int = 128
     mutual_information_top_k: int | None = None
     mutual_information_min_score: float = 0.0
     prediction_task: PredictionTask = "regression"
@@ -134,6 +136,19 @@ class FeatureSelectorConfig:
             raise ValueError("missing_ratio_threshold must be in [0, 1].")
         if not 0.0 < self.correlation_threshold < 1.0:
             raise ValueError("correlation_threshold must be in (0, 1).")
+        object.__setattr__(
+            self,
+            "correlation_max_rows",
+            _positive_integer_or_none(
+                "correlation_max_rows", self.correlation_max_rows
+            ),
+        )
+        if (
+            not isinstance(self.correlation_block_size, int)
+            or isinstance(self.correlation_block_size, bool)
+            or self.correlation_block_size <= 0
+        ):
+            raise ValueError("correlation_block_size must be a positive integer.")
         object.__setattr__(self, "prediction_task", _validate_task(self.prediction_task))
         for name in (
             "mutual_information_top_k",
@@ -445,7 +460,11 @@ class FeatureSelectionPipeline:
                 config.constant_variance_tolerance
             ),
             "missing": lambda: MissingValueSelector(config.missing_ratio_threshold),
-            "correlation": lambda: CorrelationSelector(config.correlation_threshold),
+            "correlation": lambda: CorrelationSelector(
+                config.correlation_threshold,
+                max_rows=config.correlation_max_rows,
+                block_size=config.correlation_block_size,
+            ),
             "mutual_information": lambda: MutualInformationSelector(
                 task=config.prediction_task,
                 min_score=config.mutual_information_min_score,
@@ -522,12 +541,19 @@ class FeatureSelectionPipeline:
         for selector in self.selectors:
             if isinstance(selector, EnsembleFeatureSelector):
                 selector.bind_sources(selectors_by_key)
-            selector.fit(data, target)
-            mask = selector.get_support()
-            if not mask.index.equals(data.columns):
+            candidate_columns = data.columns[active]
+            if candidate_columns.empty:
+                raise ValueError("Feature selection removed every input feature.")
+            candidate_data = data.loc[:, candidate_columns]
+            selector.fit(candidate_data, target)
+            candidate_mask = selector.get_support()
+            if not candidate_mask.index.equals(candidate_columns):
                 raise ValueError(
-                    f"{type(selector).__name__} support mask does not match X columns."
+                    f"{type(selector).__name__} support mask does not match its "
+                    "candidate columns."
                 )
+            mask = pd.Series(False, index=data.columns, dtype=bool)
+            mask.loc[candidate_columns] = candidate_mask
             apply_mask = (
                 selector.selector_key not in ensemble_sources
                 or isinstance(selector, EnsembleFeatureSelector)
@@ -535,6 +561,8 @@ class FeatureSelectionPipeline:
             if apply_mask:
                 active &= mask
                 result.removal_reasons.update(selector.removal_reasons)
+                if not active.any():
+                    raise ValueError("Feature selection removed every input feature.")
             result.selection_history.append(type(selector).__name__)
             result.selector_scores[selector.selector_key] = selector.get_feature_scores()
             result.statistics[type(selector).__name__] = selector.get_statistics()
@@ -712,58 +740,139 @@ class MissingValueSelector(BaseFeatureSelector):
 
 
 class CorrelationSelector(BaseFeatureSelector):
-    """Greedily remove redundant numeric columns using Spearman correlation."""
+    """Remove redundant numeric columns using bounded Spearman correlation.
+
+    Spearman ranks are computed once on a deterministic, evenly spaced row
+    sample. Ranked values are mean-imputed per column, normalized, and compared
+    in bounded column blocks. This preserves exact Spearman coefficients for
+    complete columns and provides a stable approximation when values are
+    missing, without materializing a dense feature-by-feature matrix.
+    """
 
     selector_key = "correlation"
 
-    def __init__(self, threshold: float = 0.95) -> None:
+    def __init__(
+        self,
+        threshold: float = 0.95,
+        *,
+        max_rows: int | None = 5_000,
+        block_size: int = 128,
+    ) -> None:
         super().__init__()
         if not 0.0 < threshold < 1.0:
             raise ValueError("threshold must be in (0, 1).")
         self.threshold = float(threshold)
+        self.max_rows = _positive_integer_or_none("max_rows", max_rows)
+        if (
+            not isinstance(block_size, int)
+            or isinstance(block_size, bool)
+            or block_size <= 0
+        ):
+            raise ValueError("block_size must be a positive integer.")
+        self.block_size = block_size
+
+    def _sample(self, numeric: pd.DataFrame) -> pd.DataFrame:
+        """Return deterministic rows spanning the complete training fold."""
+        if self.max_rows is None or len(numeric) <= self.max_rows:
+            return numeric
+        positions = np.linspace(
+            0,
+            len(numeric) - 1,
+            num=self.max_rows,
+            dtype=np.int64,
+        )
+        return numeric.iloc[positions]
+
+    @staticmethod
+    def _normalized_ranks(sample: pd.DataFrame) -> np.ndarray:
+        """Return mean-imputed, unit-norm ranks for blockwise dot products."""
+        ranked = sample.rank(
+            axis=0,
+            method="average",
+            na_option="keep",
+        ).astype(np.float32)
+        ranked = ranked.fillna(ranked.mean(axis=0)).fillna(0.0)
+        values = ranked.to_numpy(dtype=np.float32, copy=True)
+        values -= values.mean(axis=0, keepdims=True)
+        norms = np.sqrt(np.square(values, dtype=np.float64).sum(axis=0))
+        valid = norms > 0.0
+        if bool(valid.any()):
+            values[:, valid] /= norms[valid].astype(np.float32)
+        if bool((~valid).any()):
+            values[:, ~valid] = 0.0
+        return values
 
     def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
         del y
         self._start_fit(X)
-        # Spearman ranking and variance-based tie-breaking both promote to
-        # float64 so large float32 volume features cannot overflow.
+        # Quality metrics promote to float64 so large float32 volume features
+        # cannot overflow during variance-based tie-breaking.
         numeric = X.select_dtypes(include=np.number).astype(np.float64)
         support = pd.Series(True, index=X.columns, dtype=bool)
         scores: dict[str, float] = {}
         reasons: dict[str, dict[str, Any]] = {}
         removed: set[str] = set()
+        evaluated_pairs = 0
+        sampled_rows = len(numeric)
         if numeric.shape[1] > 1:
-            corr = numeric.corr(method="spearman", min_periods=2).abs()
             missing = numeric.isna().mean()
-            variance_rank = numeric.var(ddof=0).rank(ascending=False, method="min")
-            quality = missing.rank(ascending=True, method="min") + variance_rank
             columns = [str(column) for column in numeric.columns]
-            for index, first in enumerate(columns):
-                if first in removed:
-                    continue
-                for second in columns[index + 1 :]:
-                    if second in removed:
-                        continue
-                    raw_value = corr.loc[first, second]
-                    value = float(cast(Any, raw_value)) if pd.notna(raw_value) else 0.0
-                    scores[f"{first}|{second}"] = value
-                    if pd.isna(raw_value) or value <= self.threshold:
-                        continue
-                    first_quality = float(quality.loc[first])
-                    second_quality = float(quality.loc[second])
-                    loser, winner = (
-                        (second, first)
-                        if first_quality <= second_quality
-                        else (first, second)
+            variances = numeric.var(ddof=0)
+            original_position = {column: index for index, column in enumerate(columns)}
+            ordered = sorted(
+                columns,
+                key=lambda column: (
+                    float(missing.loc[column]),
+                    -(
+                        float(variances.loc[column])
+                        if pd.notna(variances.loc[column])
+                        else float("-inf")
+                    ),
+                    original_position[column],
+                ),
+            )
+            sample = self._sample(numeric)
+            sampled_rows = len(sample)
+            normalized = self._normalized_ranks(sample)
+            position = {column: index for index, column in enumerate(columns)}
+            kept: list[str] = []
+            for candidate in ordered:
+                candidate_values = normalized[:, position[candidate]]
+                maximum = 0.0
+                winner: str | None = None
+                for start in range(0, len(kept), self.block_size):
+                    block = kept[start : start + self.block_size]
+                    block_positions = [position[column] for column in block]
+                    block_values = normalized[:, block_positions]
+                    correlations = np.abs(
+                        np.multiply(
+                            candidate_values[:, np.newaxis],
+                            block_values,
+                            dtype=np.float64,
+                        ).sum(axis=0, dtype=np.float64)
                     )
-                    removed.add(loser)
-                    support.loc[loser] = False
-                    reasons[loser] = {
-                        "selector": type(self).__name__,
-                        "reason": f"Highly correlated (rho={value:.3f}) with {winner!r}",
-                    }
-                    if loser == first:
+                    evaluated_pairs += len(block)
+                    if correlations.size:
+                        block_index = int(np.argmax(correlations))
+                        block_maximum = float(correlations[block_index])
+                        if block_maximum > maximum:
+                            maximum = block_maximum
+                            winner = block[block_index]
+                    if maximum > self.threshold:
                         break
+                scores[candidate] = maximum
+                if winner is not None and maximum > self.threshold:
+                    removed.add(candidate)
+                    support.loc[candidate] = False
+                    reasons[candidate] = {
+                        "selector": type(self).__name__,
+                        "reason": (
+                            f"Highly correlated (rho={maximum:.3f}) "
+                            f"with {winner!r}"
+                        ),
+                    }
+                else:
+                    kept.append(candidate)
         self._finish_fit(
             support,
             scores=scores,
@@ -774,6 +883,15 @@ class CorrelationSelector(BaseFeatureSelector):
                 "selected_features": int(support.sum()),
                 "removed_features": len(removed),
                 "threshold": self.threshold,
+                "available_training_rows": len(numeric),
+                "correlation_training_rows": sampled_rows,
+                "evaluated_pairs": evaluated_pairs,
+                "high_correlation_pairs": len(removed),
+                "sampling": (
+                    "all_rows" if sampled_rows == len(numeric) else "evenly_spaced"
+                ),
+                "approximate": sampled_rows < len(numeric) or bool(numeric.isna().any().any()),
+                "block_size": self.block_size,
             },
         )
         return self

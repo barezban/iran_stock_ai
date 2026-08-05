@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
+from pandas.errors import PerformanceWarning
 
 from config.constants import CLOSE, HIGH, LOW, OPEN
 from config.paths import Paths
@@ -71,6 +74,54 @@ class MutatingFeature(DirectFeature):
         return result
 
 
+class InPlaceFeature(DirectFeature):
+    def __init__(self, *, mutate_source: bool = False) -> None:
+        super().__init__(name="InPlaceFeature", output_name="InPlaceValue")
+        self.copy_input = False
+        self.mutate_source = mutate_source
+
+    def transform(self, df: pd.DataFrame, context=None) -> pd.DataFrame:
+        if self.mutate_source:
+            df[CLOSE] *= 2.0
+        df[self.output_name] = 1.0
+        return df
+
+
+class PreparedFeature(DirectFeature):
+    def transform(
+        self,
+        df: pd.DataFrame,
+        context: FeatureContext | None = None,
+    ) -> pd.DataFrame:
+        result = self.prepare_frame(df, context)
+        self.add_feature(
+            result,
+            self.output_name,
+            pd.Series(1.0, index=result.index),
+        )
+        return result
+
+
+class BatchedFeature(DirectFeature):
+    def __init__(self, feature_count: int = 150) -> None:
+        super().__init__(name="BatchedFeature", output_name="unused")
+        self.feature_count = feature_count
+
+    def transform(
+        self,
+        df: pd.DataFrame,
+        context: FeatureContext | None = None,
+    ) -> pd.DataFrame:
+        result = self.prepare_frame(df, context)
+        for number in range(self.feature_count):
+            self.add_feature(
+                result,
+                f"BatchedValue{number}",
+                pd.Series(float(number), index=result.index),
+            )
+        return self.finalize_frame(result, tuple(df.columns))
+
+
 class IndexChangingFeature(DirectFeature):
     def transform(self, df: pd.DataFrame, context=None) -> pd.DataFrame:
         result = super().transform(df, context)
@@ -119,6 +170,20 @@ class ContextIdentityFeature(DirectFeature):
         return result
 
 
+class ScaledFeature(BaseFeatureGenerator):
+    def __init__(self, scale: float) -> None:
+        self.scale = scale
+        super().__init__(
+            FeatureMetadata(name="ScaledFeature", category="price_action"),
+            configuration={"scale": scale},
+        )
+
+    def transform(self, df: pd.DataFrame, context=None) -> pd.DataFrame:
+        result = df.copy()
+        self.add_feature(result, "ScaledClose", result[CLOSE] * self.scale)
+        return result
+
+
 def test_pipeline_derives_identity_from_actual_schema_delta() -> None:
     frame = _frame()
     original = frame.copy(deep=True)
@@ -139,6 +204,107 @@ def test_pipeline_derives_identity_from_actual_schema_delta() -> None:
     assert pipeline.last_report is not None
     assert pipeline.last_report.success
     assert pipeline.last_report.stages[0].generated_features == ("DirectValue",)
+
+
+def test_pipeline_avoids_duplicate_deep_copy_for_copying_generator(
+    monkeypatch,
+) -> None:
+    frame = _frame()
+    copy_calls = 0
+    original_copy = pd.DataFrame.copy
+
+    def counted_copy(self, deep=True):
+        nonlocal copy_calls
+        if deep:
+            copy_calls += 1
+        return original_copy(self, deep=deep)
+
+    monkeypatch.setattr(pd.DataFrame, "copy", counted_copy)
+    result = FeaturePipeline().add_stage(DirectFeature()).transform(frame)
+
+    assert copy_calls == 1
+    assert "DirectValue" in result.dataframe
+
+
+def test_pipeline_managed_generators_share_copy_on_write_frame(monkeypatch) -> None:
+    frame = _frame()
+    original = frame.copy(deep=True)
+    generators = (
+        PreparedFeature(name="PreparedOne", output_name="PreparedValue1"),
+        PreparedFeature(name="PreparedTwo", output_name="PreparedValue2"),
+        PreparedFeature(name="PreparedThree", output_name="PreparedValue3"),
+    )
+    deep_copy_calls = 0
+    original_copy = pd.DataFrame.copy
+
+    def counted_copy(self, deep=True):
+        nonlocal deep_copy_calls
+        if deep:
+            deep_copy_calls += 1
+        return original_copy(self, deep=deep)
+
+    monkeypatch.setattr(pd.DataFrame, "copy", counted_copy)
+    pipeline = FeaturePipeline()
+    for generator in generators:
+        pipeline.add(generator)
+
+    result = pipeline.transform(frame)
+
+    assert deep_copy_calls == 0
+    assert result.feature_columns == [
+        "PreparedValue1",
+        "PreparedValue2",
+        "PreparedValue3",
+    ]
+    pd.testing.assert_frame_equal(frame, original)
+
+
+def test_pipeline_assembles_many_features_without_fragmentation_warning() -> None:
+    frame = _frame()
+    original = frame.copy(deep=True)
+    pipeline = FeaturePipeline().add_stage(BatchedFeature())
+
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always", PerformanceWarning)
+        result = pipeline.transform(frame)
+
+    assert not [item for item in captured if item.category is PerformanceWarning]
+    assert result.num_features == 150
+    assert result.dataframe.columns[-1] == "BatchedValue149"
+    assert result.dataframe._mgr.nblocks <= frame._mgr.nblocks + 1
+    pd.testing.assert_frame_equal(frame, original)
+
+    legacy = FeaturePipeline(
+        config=FeaturePipelineConfig(batch_feature_assembly=False)
+    ).add_stage(BatchedFeature())
+    with warnings.catch_warnings(record=True) as legacy_warnings:
+        warnings.simplefilter("always", PerformanceWarning)
+        legacy_result = legacy.transform(frame)
+
+    assert any(item.category is PerformanceWarning for item in legacy_warnings)
+    assert legacy_result.dataframe._mgr.nblocks > result.dataframe._mgr.nblocks
+
+
+def test_pipeline_defensively_copies_explicit_in_place_generator() -> None:
+    frame = _frame()
+    original = frame.copy(deep=True)
+    pipeline = FeaturePipeline().add_stage(InPlaceFeature())
+
+    result = pipeline.transform(frame)
+
+    pd.testing.assert_frame_equal(frame, original)
+    assert "InPlaceValue" in result.dataframe
+
+
+def test_in_place_generator_cannot_hide_source_column_mutation() -> None:
+    frame = _frame()
+    original = frame.copy(deep=True)
+    pipeline = FeaturePipeline().add_stage(InPlaceFeature(mutate_source=True))
+
+    with pytest.raises(FeatureGenerationError, match="modified existing columns"):
+        pipeline.transform(frame)
+
+    pd.testing.assert_frame_equal(frame, original)
 
 
 def test_pipeline_uses_core_cache_and_exposes_cache_metadata(tmp_path) -> None:
@@ -312,9 +478,78 @@ def test_universe_pipeline_is_bounded_ordered_and_symbol_isolated(tmp_path) -> N
     assert result.feature_sets["A"].dataframe["ContextValue"].eq(1.0).all()
     assert result.feature_sets["B"].dataframe["ContextValue"].eq(2.0).all()
     assert result.feature_sets["C"].dataframe["ContextValue"].eq(3.0).all()
+    assert result.report.cache_misses == 3
+    assert result.report.cache_regenerations == 0
 
     cached = pipeline.transform_with_report(universe)
     assert cached.report.cache_hits == 3
+    assert cached.report.symbol_cache_hits == 3
+    assert cached.report.cache_misses == 0
+    assert cached.report.stage_cache_hits == 0
+    assert cached.feature_sets["A"].metadata["symbol_cache_status"] == "hit"
+
+
+def test_symbol_cache_invalidates_only_changed_input(tmp_path) -> None:
+    settings = Settings(n_jobs=2, paths=Paths(project_root=tmp_path))
+    pipeline = UniverseFeaturePipeline((DirectFeature,), settings=settings)
+    universe = {"A": _frame(), "B": _frame()}
+
+    pipeline.transform_with_report(universe)
+    changed = {"A": _frame(), "B": _frame()}
+    changed["B"].loc[0, CLOSE] += 0.5
+    result = pipeline.transform_with_report(changed)
+
+    assert result.report.cache_hits == 1
+    assert result.report.cache_misses == 1
+    assert result.feature_sets["A"].metadata["symbol_cache_status"] == "hit"
+    assert result.feature_sets["B"].metadata["symbol_cache_status"] == "miss"
+
+
+def test_symbol_cache_identity_includes_generator_configuration(tmp_path) -> None:
+    settings = Settings(n_jobs=1, paths=Paths(project_root=tmp_path))
+    first = UniverseFeaturePipeline((lambda: ScaledFeature(1.0),), settings=settings)
+    second = UniverseFeaturePipeline((lambda: ScaledFeature(2.0),), settings=settings)
+
+    first_result = first.transform_with_report({"A": _frame()})
+    second_result = second.transform_with_report({"A": _frame()})
+
+    assert first_result.report.cache_misses == 1
+    assert second_result.report.cache_misses == 1
+    assert second_result.report.cache_hits == 0
+    assert (
+        second_result.feature_sets["A"]
+        .dataframe["ScaledClose"]
+        .equals(_frame()[CLOSE] * 2.0)
+    )
+
+
+def test_symbol_cache_can_be_disabled_or_refreshed(tmp_path) -> None:
+    settings = Settings(n_jobs=1, paths=Paths(project_root=tmp_path))
+    disabled = UniverseFeaturePipeline(
+        (DirectFeature,),
+        settings=settings,
+        config=UniverseFeatureConfig(max_workers=1, cache_enabled=False),
+    )
+    disabled_result = disabled.transform_with_report({"A": _frame()})
+
+    assert not disabled_result.report.cache_enabled
+    assert disabled_result.report.cache_hits == 0
+    assert disabled_result.report.cache_misses == 0
+    assert (
+        disabled_result.feature_sets["A"].metadata["symbol_cache_status"] == "disabled"
+    )
+
+    cached = UniverseFeaturePipeline((DirectFeature,), settings=settings)
+    cached.transform_with_report({"A": _frame()})
+    refreshing = UniverseFeaturePipeline(
+        (DirectFeature,),
+        settings=settings,
+        config=UniverseFeatureConfig(max_workers=1, refresh_cache=True),
+    )
+    refreshed = refreshing.transform_with_report({"A": _frame()})
+
+    assert refreshed.report.cache_regenerations == 1
+    assert refreshed.report.cache_hits == 0
 
 
 def test_universe_pipeline_reports_failures_and_honors_policy(tmp_path) -> None:

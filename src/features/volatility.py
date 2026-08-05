@@ -42,47 +42,35 @@ from config.constants import (
 from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
 from .configuration import resolve_feature_config, validate_common_config
 
-
 ###############################################################################
 # Constants
 ###############################################################################
 
 EPS = 1e-12
 
-ATR_LENGTH = 14
-
-HV_WINDOW = 20
-
-REGIME_WINDOW = 20
-
-
 ###############################################################################
 # Configuration
 ###############################################################################
 
-
 @dataclass(frozen=True, slots=True)
 class VolatilityConfig:
-    """
-    Configuration of the volatility feature engine.
-    """
+    """Configuration of the volatility feature engine."""
 
     enabled: bool = True
-
     dtype: str = "float32"
-
     copy: bool = True
-
     fillna: bool = False
+
+    atr_length = 14
+    hv_window = 20
+    regime_window = 20
 
     def __post_init__(self) -> None:
         validate_common_config(self)
 
-
 ###############################################################################
 # Cache
 ###############################################################################
-
 
 @dataclass(slots=True)
 class VolatilityCache:
@@ -91,50 +79,42 @@ class VolatilityCache:
     """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
-
     returns: pd.Series
-
     log_returns: pd.Series
-
     typical_price: pd.Series
-
     true_range: pd.Series
-
 
 ###############################################################################
 # Feature Generator
 ###############################################################################
-
 
 class VolatilityFeatures(BaseFeatureGenerator):
     """
     Production-quality volatility feature generator.
     """
 
-    ###########################################################################
-    # Constructor
-    ###########################################################################
-
     def __init__(
         self,
         config: VolatilityConfig | None = None,
     ) -> None:
-        self.config = resolve_feature_config(config, VolatilityConfig)
+
+        self._config = resolve_feature_config(config, VolatilityConfig)
+
+        feature_metadata = FeatureMetadata(
+            name="VolatilityFeatures",
+            category="volatility",
+            version="1.0.0",
+            description="Volatility and volatility-regime feature generator.",
+            feature_prefix="Volatility",
+            tags=("price", "volatility", "risk"),
+        )
+
         super().__init__(
-            FeatureMetadata(
-                name="VolatilityFeatures",
-                category="volatility",
-                description="Volatility and volatility-regime feature generator.",
-                feature_prefix="Volatility",
-                tags=("price", "volatility", "risk"),
-            ),
-            configuration=self.config,
+            metadata=feature_metadata,
+            configuration=self._config,
         )
 
     ###########################################################################
@@ -146,29 +126,32 @@ class VolatilityFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: FeatureContext | None = None,
     ) -> pd.DataFrame:
-        """
-        Generate all volatility features.
-        """
+        """Generate all volatility features."""
 
         if not self.enabled:
             return self.disabled_frame(df)
+
         source_columns = tuple(df.columns)
+
         self._validate(df)
 
-        data = df.copy() if self.config.copy else df
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
         ###################################################################
-        # Future iterations
+        # Feature generation
         ###################################################################
 
         data = self._atr_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._historical_volatility(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._volatility_regime(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
         data = self._volatility_intelligence(data)
 
-        if self.config.fillna:
+        if self._config.fillna:
             data = self._fill_missing(data)
 
         return self.finalize_frame(data, source_columns)
@@ -181,7 +164,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _validate(
         df: pd.DataFrame,
     ) -> None:
-
         required = (
             OPEN,
             HIGH,
@@ -202,7 +184,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _build_cache(
         df: pd.DataFrame,
     ) -> VolatilityCache:
-
         close = df[CLOSE]
 
         high = df[HIGH]
@@ -246,7 +227,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
         series: pd.Series,
         window: int,
     ) -> pd.Series:
-
         mean = series.rolling(
             window,
             min_periods=window,
@@ -264,9 +244,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         series: pd.Series,
         window: int,
     ) -> pd.Series:
-
         def func(x):
-
             return np.mean(x <= x[-1])
 
         return (
@@ -291,7 +269,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
         denom = np.sum(x_center**2)
 
         def calc(y):
-
             y = np.asarray(y, dtype=np.float64)
 
             yc = y - y.mean()
@@ -316,7 +293,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
         x = np.arange(window, dtype=np.float64)
 
         def calc(y):
-
             y = np.asarray(y, dtype=np.float64)
 
             if np.any(np.isnan(y)):
@@ -356,7 +332,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _fill_missing(
         df: pd.DataFrame,
     ) -> pd.DataFrame:
-
         return df.replace(
             [np.inf, -np.inf],
             np.nan,
@@ -392,7 +367,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             high=cache.high,
             low=cache.low,
             close=cache.close,
-            length=ATR_LENGTH,
+            length=self._config.atr_length,
         )
 
         if atr is None:
@@ -464,8 +439,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
         ####################################################################
 
         hv = cache.log_returns.rolling(
-            HV_WINDOW,
-            min_periods=HV_WINDOW,
+            self._config.hv_window,
+            min_periods= self._config.hv_window,
         ).std()
 
         self.add_feature(
@@ -483,8 +458,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
         atr_mean = (
             df["ATR14"]
             .rolling(
-                REGIME_WINDOW,
-                min_periods=REGIME_WINDOW,
+                self._config.regime_window,
+                min_periods=self._config.regime_window,
             )
             .mean()
         )
@@ -547,8 +522,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
         atr_long = (
             df["ATR14"]
             .rolling(
-                REGIME_WINDOW,
-                min_periods=REGIME_WINDOW,
+                self._config.regime_window,
+                min_periods=self._config.regime_window,
             )
             .mean()
         )

@@ -49,6 +49,8 @@ def test_configuration_constructs_and_controls_default_pipeline() -> None:
         selector_order=("constant", "missing", "correlation"),
         missing_ratio_threshold=0.40,
         correlation_threshold=0.90,
+        correlation_max_rows=2_000,
+        correlation_block_size=64,
     )
     pipeline = FeatureSelectionPipeline(config=config)
 
@@ -59,6 +61,8 @@ def test_configuration_constructs_and_controls_default_pipeline() -> None:
     ]
     assert pipeline.selectors[1].threshold == pytest.approx(0.40)
     assert pipeline.selectors[2].threshold == pytest.approx(0.90)
+    assert pipeline.selectors[2].max_rows == 2_000
+    assert pipeline.selectors[2].block_size == 64
 
 
 def test_pipeline_records_exact_training_fold_provenance() -> None:
@@ -230,6 +234,113 @@ def test_correlation_selector_deterministically_keeps_higher_quality_feature() -
     }
 
 
+def test_pipeline_physically_shrinks_candidates_before_correlation() -> None:
+    frame, target = _training_data()
+    pipeline = FeatureSelectionPipeline(
+        config=FeatureSelectorConfig(
+            verbose=False,
+            selector_order=("constant", "missing", "correlation"),
+            missing_ratio_threshold=0.40,
+            correlation_max_rows=None,
+        )
+    ).fit(frame, target, fit_context=SelectionFitContext("active-columns"))
+
+    statistics = pipeline.get_result().statistics
+
+    assert statistics["ConstantFeatureSelector"]["total_features"] == 5
+    assert statistics["MissingValueSelector"]["total_features"] == 4
+    assert statistics["CorrelationSelector"]["total_features"] == 3
+    assert statistics["CorrelationSelector"]["numeric_features"] == 3
+
+
+def test_correlation_sampling_is_bounded_deterministic_and_auditable() -> None:
+    rng = np.random.default_rng(7)
+    frame = pd.DataFrame(rng.normal(size=(2_000, 24)), columns=[f"f{i}" for i in range(24)])
+    frame["duplicate"] = frame["f0"]
+    first = CorrelationSelector(
+        threshold=0.95,
+        max_rows=250,
+        block_size=7,
+    ).fit(frame)
+    second = CorrelationSelector(
+        threshold=0.95,
+        max_rows=250,
+        block_size=7,
+    ).fit(frame)
+
+    pd.testing.assert_series_equal(first.get_support(), second.get_support())
+    assert first.get_feature_scores() == second.get_feature_scores()
+    assert first.statistics["available_training_rows"] == 2_000
+    assert first.statistics["correlation_training_rows"] == 250
+    assert first.statistics["sampling"] == "evenly_spaced"
+    assert first.statistics["approximate"] is True
+
+
+def test_rank_once_matches_spearman_for_complete_columns() -> None:
+    values = np.arange(100, dtype=np.float64)
+    frame = pd.DataFrame(
+        {
+            "lower_variance": values,
+            "higher_variance": values * 10.0,
+            "unrelated": np.random.default_rng(11).normal(size=len(values)),
+        }
+    )
+
+    selector = CorrelationSelector(
+        threshold=0.95,
+        max_rows=None,
+        block_size=2,
+    ).fit(frame)
+
+    assert not selector.get_support()["lower_variance"]
+    assert selector.get_support()["higher_variance"]
+    assert selector.get_feature_scores()["lower_variance"] == pytest.approx(
+        1.0, abs=1e-6
+    )
+
+
+def test_correlation_diagnostics_are_feature_bounded_not_pair_bounded() -> None:
+    frame = pd.DataFrame(
+        np.random.default_rng(13).normal(size=(200, 80)),
+        columns=[f"f{i}" for i in range(80)],
+    )
+
+    selector = CorrelationSelector(max_rows=100, block_size=16).fit(frame)
+
+    assert len(selector.get_feature_scores()) == frame.shape[1]
+    assert all("|" not in feature for feature in selector.get_feature_scores())
+    assert selector.statistics["evaluated_pairs"] <= 80 * 79 // 2
+
+
+def test_block_size_does_not_change_clear_correlation_decisions() -> None:
+    rng = np.random.default_rng(17)
+    base = rng.normal(size=(1_000, 12))
+    frame = pd.DataFrame(base, columns=[f"f{i}" for i in range(12)])
+    frame["f0_duplicate"] = frame["f0"]
+    frame["f1_inverse"] = -frame["f1"]
+
+    small = CorrelationSelector(max_rows=500, block_size=1).fit(frame)
+    large = CorrelationSelector(max_rows=500, block_size=64).fit(frame)
+
+    pd.testing.assert_series_equal(small.get_support(), large.get_support())
+
+
+def test_sampled_and_full_correlation_are_stable_for_clear_redundancy() -> None:
+    rng = np.random.default_rng(23)
+    frame = pd.DataFrame(
+        rng.normal(size=(5_000, 30)),
+        columns=[f"signal_{i}" for i in range(30)],
+    )
+    frame["duplicate_0"] = frame["signal_0"]
+    frame["duplicate_1"] = frame["signal_1"] * 2.0
+    frame["inverse_2"] = -frame["signal_2"]
+
+    full = CorrelationSelector(threshold=0.95, max_rows=None).fit(frame)
+    sampled = CorrelationSelector(threshold=0.95, max_rows=500).fit(frame)
+
+    pd.testing.assert_series_equal(full.get_support(), sampled.get_support())
+
+
 def test_shap_is_an_optional_fit_time_dependency(monkeypatch) -> None:
     frame, target = _training_data(20)
     original_import = importlib.import_module
@@ -251,6 +362,8 @@ def test_shap_is_an_optional_fit_time_dependency(monkeypatch) -> None:
         lambda: FeatureSelectorConfig(selector_order=("unknown",)),
         lambda: FeatureSelectorConfig(missing_ratio_threshold=1.1),
         lambda: FeatureSelectorConfig(correlation_threshold=1.0),
+        lambda: FeatureSelectorConfig(correlation_max_rows=0),
+        lambda: FeatureSelectorConfig(correlation_block_size=0),
         lambda: FeatureSelectorConfig(selector_order=("ensemble", "constant")),
         lambda: FeatureSelectorConfig(
             selector_order=("mutual_information", "ensemble"),

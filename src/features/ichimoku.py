@@ -55,28 +55,19 @@ from .configuration import (
 # Configuration
 ###############################################################################
 
-
 @dataclass(frozen=True, slots=True)
 class IchimokuConfig:
-
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
-
-    feature_prefix: str = "Ichimoku"
 
     ###########################################################################
     # Ichimoku Parameters
     ###########################################################################
 
     tenkan: int = 9
-
     kijun: int = 26
-
     senkou: int = 52
 
     ###########################################################################
@@ -84,15 +75,10 @@ class IchimokuConfig:
     ###########################################################################
 
     include_line: bool = True
-
     include_cloud: bool = True
-
     include_signal: bool = True
-
     include_trend: bool = True
-
     include_strength: bool = True
-
     include_time: bool = True
 
     def __post_init__(self) -> None:
@@ -105,20 +91,21 @@ class IchimokuConfig:
             "include_strength",
             "include_time",
         ):
+            
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be boolean.")
+            
         periods = tuple(
             validate_positive_integer(name, getattr(self, name))
             for name in ("tenkan", "kijun", "senkou")
         )
+        
         if periods != tuple(sorted(set(periods))):
             raise ValueError("tenkan, kijun, and senkou must be strictly increasing.")
-
 
 ###############################################################################
 # Cache
 ###############################################################################
-
 
 @dataclass(slots=True)
 class IchimokuCache:
@@ -127,13 +114,9 @@ class IchimokuCache:
     ###########################################################################
 
     tenkan: pd.Series
-
     kijun: pd.Series
-
     senkou_a: pd.Series
-
     senkou_b: pd.Series
-
     chikou: pd.Series
 
     ###########################################################################
@@ -141,9 +124,7 @@ class IchimokuCache:
     ###########################################################################
 
     cloud_top: pd.Series
-
     cloud_bottom: pd.Series
-
     cloud_thickness: pd.Series
 
     ###########################################################################
@@ -151,42 +132,36 @@ class IchimokuCache:
     ###########################################################################
 
     tenkan_distance: pd.Series
-
     kijun_distance: pd.Series
-
     cloud_distance: pd.Series
-
     cloud_mid: pd.Series
-
     cloud_bias: pd.Series
-
     trend_alignment: pd.Series
-
 
 ###############################################################################
 # Generator
 ###############################################################################
-
 
 class IchimokuFeatures(BaseFeatureGenerator):
     def __init__(
         self,
         config: IchimokuConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, IchimokuConfig)
-        self.config = self._config
-        super().__init__(
-            FeatureMetadata(
-                name="IchimokuFeatures",
-                category="ichimoku",
-                description="Causal Ichimoku feature generator.",
-                feature_prefix=self._config.feature_prefix,
-                tags=("price", "trend", "ichimoku"),
-            ),
-            configuration=self._config,
+        
+        feature_metadata = FeatureMetadata(
+            name="IchimokuFeatures",
+            category="ichimoku",
+            description="Causal Ichimoku feature generator.",
+            feature_prefix="Ichimoku",
+            tags=("price", "trend", "ichimoku"),
         )
 
-        self._feature_columns: list[str] = []
+        super().__init__(
+            metadata=feature_metadata,
+            configuration=self._config,
+        )
 
     ###############################################################################
     # Public API
@@ -197,40 +172,50 @@ class IchimokuFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: FeatureContext | None = None,
     ) -> pd.DataFrame:
+        """Generate all Ichimoku features."""
+
         if not self.enabled:
             return self.disabled_frame(df)
+        
         source_columns = tuple(df.columns)
+        
         self._validate(df)
 
-        data = df.copy() if self.config.copy else df
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
         ###########################################################################
-        # Future Iterations
+        # Feature Generation Iterations
         ###########################################################################
 
-        if self.config.include_line:
+        if self._config.include_line:
             data = self._line_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_cloud:
+        if self._config.include_cloud:
             data = self._cloud_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_signal:
+        if self._config.include_signal:
             data = self._signal_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_trend:
+        if self._config.include_trend:
             data = self._trend_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_strength:
+        if self._config.include_strength:
             data = self._strength_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
-        if self.config.include_time:
+        if self._config.include_time:
             data = self._time_features(data, cache)
+            data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._ichimoku_intelligence(data, cache)
 
-        if self.config.fillna:
+        if self._config.fillna:
             data = self._fill_missing(data)
 
         return self.finalize_frame(data, source_columns)
@@ -270,16 +255,16 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # shifting those plotted values back is both unnecessary and fragile.
         tenkan = (
             (
-                high.rolling(self.config.tenkan, min_periods=self.config.tenkan).max()
-                + low.rolling(self.config.tenkan, min_periods=self.config.tenkan).min()
+                high.rolling(self._config.tenkan, min_periods=self._config.tenkan).max()
+                + low.rolling(self._config.tenkan, min_periods=self._config.tenkan).min()
             )
             .div(2.0)
             .astype(np.float32)
         )
         kijun = (
             (
-                high.rolling(self.config.kijun, min_periods=self.config.kijun).max()
-                + low.rolling(self.config.kijun, min_periods=self.config.kijun).min()
+                high.rolling(self._config.kijun, min_periods=self._config.kijun).max()
+                + low.rolling(self._config.kijun, min_periods=self._config.kijun).min()
             )
             .div(2.0)
             .astype(np.float32)
@@ -287,8 +272,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
         senkou_a = ((tenkan + kijun) / 2.0).astype(np.float32)
         senkou_b = (
             (
-                high.rolling(self.config.senkou, min_periods=self.config.senkou).max()
-                + low.rolling(self.config.senkou, min_periods=self.config.senkou).min()
+                high.rolling(self._config.senkou, min_periods=self._config.senkou).max()
+                + low.rolling(self._config.senkou, min_periods=self._config.senkou).min()
             )
             .div(2.0)
             .astype(np.float32)
@@ -296,7 +281,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         # A plotted Chikou span uses today's close on a historical row. For a
         # causal feature, retain the historical close as the comparison level.
-        chikou = price.shift(self.config.kijun).astype(np.float32)
+        chikou = price.shift(self._config.kijun).astype(np.float32)
 
         ###########################################################################
         # Derived
@@ -720,7 +705,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
         last_event: int | None = None
 
         for i, event in enumerate(condition):
-
             if event:
                 last_event = i
                 result[i] = 0.0
@@ -824,10 +808,13 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         tk_cross = (cache.tenkan - cache.kijun) / (df[CLOSE] + 1e-12)
 
+        tk_cross_strength = pd.Series(
+            self._tanh_clip(tk_cross, scale=0.01), index=df.index
+        )
         self.add_feature(
             df=df,
             name="TKCrossStrength",
-            values=pd.Series(self._tanh_clip(tk_cross, scale=0.01), index=df.index),
+            values=tk_cross_strength,
         )
 
         ###########################################################################
@@ -838,10 +825,13 @@ class IchimokuFeatures(BaseFeatureGenerator):
             cache.cloud_thickness.abs() / (df[CLOSE] + 1e-12) + 1e-12
         )
 
+        price_cloud_strength = pd.Series(
+            self._tanh_clip(price_cloud, scale=1.0), index=df.index
+        )
         self.add_feature(
             df=df,
             name="PriceCloudStrength",
-            values=pd.Series(self._tanh_clip(price_cloud, scale=1.0), index=df.index),
+            values=price_cloud_strength,
         )
 
         ###########################################################################
@@ -860,12 +850,13 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 4. Future Cloud Bias
         ###########################################################################
 
+        future_cloud_bias = pd.Series(
+            self._tanh_clip(cache.cloud_bias, scale=0.5), index=df.index
+        )
         self.add_feature(
             df=df,
             name="FutureCloudBias",
-            values=pd.Series(
-                self._tanh_clip(cache.cloud_bias, scale=0.5), index=df.index
-            ),
+            values=future_cloud_bias,
         )
 
         ###########################################################################
@@ -886,9 +877,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 6. Signal Agreement
         ###########################################################################
 
-        agreement = (
-            df["TKCrossStrength"] + df["PriceCloudStrength"] + df["FutureCloudBias"]
-        ) / 3.0
+        agreement = (tk_cross_strength + price_cloud_strength + future_cloud_bias) / 3.0
 
         self.add_feature(
             df=df,
@@ -943,10 +932,13 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 1. Trend Alignment
         ###########################################################################
 
+        trend_alignment = pd.Series(
+            cache.trend_alignment.astype(np.float32), index=df.index
+        )
         self.add_feature(
             df=df,
             name="TrendAlignment",
-            values=pd.Series(cache.trend_alignment.astype(np.float32), index=df.index),
+            values=trend_alignment,
         )
 
         ###########################################################################
@@ -989,7 +981,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 4. Trend Consistency
         ###########################################################################
 
-        consistency = np.abs(df["SignalAgreement"]) * (np.abs(df["TrendAlignment"]))
+        consistency = np.abs(df["SignalAgreement"]) * np.abs(trend_alignment)
 
         self.add_feature(
             df=df,

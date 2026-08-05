@@ -32,6 +32,9 @@ from .configuration import (
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
 
 @dataclass(frozen=True, slots=True)
 class ExpansionContractionConfig:
@@ -40,11 +43,8 @@ class ExpansionContractionConfig:
     """
 
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
 
     ###########################################################################
@@ -57,8 +57,6 @@ class ExpansionContractionConfig:
     # Thresholds
     ###########################################################################
 
-    feature_prefix: str = "Expansion"
-
     def __post_init__(self) -> None:
         validate_common_config(self)
 
@@ -68,32 +66,20 @@ class ExpansionContractionConfig:
             validate_windows("expansion_windows", getattr(self, "expansion_windows")),
         )
 
-        object.__setattr__(
-            self,
-            "feature_prefix",
-            validate_non_blank("feature_prefix", self.feature_prefix),
-        )
-
-
 ###############################################################################
 # Cache
 ###############################################################################
 
-
 @dataclass(slots=True)
 class ExpansionContractionCache:
     """
-    Frequently reused series in ExpansionContractionFeatures.
+    Frequently reused series in Expansion/Contraction features generator.
     """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
-
 
 ###############################################################################
 # Feature Generator
@@ -109,28 +95,29 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
     - expansion features
     """
-
-    ###########################################################################
-    # Constructor
-    ###########################################################################
-
+    
     def __init__(
         self,
         config: ExpansionContractionConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, ExpansionContractionConfig)
+        
         metadata = FeatureMetadata(
             name="ExpansionContractionFeatures",
             category="expansion-contraction",
             version="1.0.0",
             description="Expansion-Contraction feature generator.",
-            feature_prefix=self._config.feature_prefix,
+            feature_prefix="ExpCont",
             tags=[
                 "expansion-contraction",
             ],
         )
 
-        super().__init__(metadata, configuration=self._config)
+        super().__init__(
+            metadata=metadata, 
+            configuration=self._config
+        )
 
     ####################################################################
     # public API
@@ -146,12 +133,15 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self._config.copy else df
+
+        self._validate(df)
+        
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
         #######################################################################
-        # Feature generation iterations
+        # Feature generation
         #######################################################################
 
         data = self._expansion_features(data)
@@ -160,6 +150,24 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
             data = self._fill_missing(data)
 
         return self.finalize_frame(data, source_columns)
+
+    ###########################################################################
+    # Validation
+    ###########################################################################
+
+    @staticmethod
+    def _validate(df: pd.DataFrame) -> None:
+        required = (
+            OPEN,
+            HIGH,
+            LOW,
+            CLOSE,
+        )
+
+        missing = [c for c in required if c not in df.columns]
+
+        if missing:
+            raise ValueError(f"Missing required columns: {missing}")
 
     ###############################################################################
     # Cache Builder

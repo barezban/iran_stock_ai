@@ -31,23 +31,19 @@ from .configuration import (
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
+
 @dataclass(frozen=True, slots=True)
 class PriceActionConfig:
     """
     Configuration for PriceActionFeatures.
     """
-
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
-
-    ###########################################################################
-    # Rolling windows
-    ###########################################################################
 
     ###########################################################################
     # Thresholds
@@ -55,19 +51,12 @@ class PriceActionConfig:
 
     dojiLike_bodyToRange_ratio: float = 0.1
 
-    feature_prefix: str = "PriceAction"
-
     def __post_init__(self) -> None:
         validate_common_config(self)
 
         if not 0.0 < self.dojiLike_bodyToRange_ratio < 1.0:
             raise ValueError("dojiLike_bodyToRange_ratio must be between zero and one.")
 
-        object.__setattr__(
-            self,
-            "feature_prefix",
-            validate_non_blank("feature_prefix", self.feature_prefix),
-        )
 
 ###############################################################################
 # Cache
@@ -80,11 +69,8 @@ class PriceActionCache:
     """
 
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
 
 ###############################################################################
@@ -99,21 +85,20 @@ class PriceActionFeatures(BaseFeatureGenerator):
     features, including:
 
     """
-    ###########################################################################
-    # Constructor
-    ###########################################################################
 
     def __init__(
             self,
             config: PriceActionConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, PriceActionConfig)
+        
         metadata = FeatureMetadata(
             name="PriceActionFeatures",
             category="price_action",
             version="1.0.0",
             description="Price action feature generator.",
-            feature_prefix=self._config.feature_prefix,
+            feature_prefix="Price",
             tags=[
                 "price",
                 "candlestick",
@@ -121,7 +106,10 @@ class PriceActionFeatures(BaseFeatureGenerator):
             ],
         )
         
-        super().__init__(metadata, configuration=self._config)
+        super().__init__(
+            metadata=metadata, 
+            configuration=self._config
+        )
 
     ####################################################################
     # public API
@@ -137,10 +125,15 @@ class PriceActionFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self._config.copy else df
+
+        self._validate(df)
+        
+        data = self.prepare_frame(df, context)
+
+        cache = self._build_cache(data)
 
         #######################################################################
-        # Feature generation iterations
+        # Feature generation
         #######################################################################
 
         data = self._candle_geometry(data)
@@ -149,6 +142,26 @@ class PriceActionFeatures(BaseFeatureGenerator):
             data = self._fill_missing(data)
 
         return self.finalize_frame(data, source_columns)
+
+    ###########################################################################
+    # Validation
+    ###########################################################################
+
+    @staticmethod
+    def _validate(
+        df: pd.DataFrame,
+    ) -> None:
+        required = (
+            OPEN,
+            HIGH,
+            LOW,
+            CLOSE,
+        )
+
+        missing = [c for c in required if c not in df.columns]
+
+        if missing:
+            raise ValueError(f"Missing required columns: {missing}")
 
     ###############################################################################
     # Cache Builder

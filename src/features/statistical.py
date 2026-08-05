@@ -32,19 +32,19 @@ from .configuration import (
 
 EPS = 1e-10
 
+###############################################################################
+# Configuration
+###############################################################################
 
 @dataclass(frozen=True, slots=True)
 class StatisticalConfig:
     """
-    Configuration for StatisticalFeatures.
+    Configuration for statistical feature generator.
     """
 
     enabled: bool = True
-
     copy: bool = True
-
     fillna: bool = False
-
     dtype: str = "float32"
 
     ###########################################################################
@@ -53,23 +53,12 @@ class StatisticalConfig:
 
     statistical_windows: tuple[int, ...] = (10, 20)
 
-    ###########################################################################
-    # Thresholds
-    ###########################################################################
-
-    feature_prefix: str = "Statistical"
-
     def __post_init__(self) -> None:
+        
         validate_common_config(self)
+        
         for name in ("statistical_windows",):
             object.__setattr__(self, name, validate_windows(name, getattr(self, name)))
-
-        object.__setattr__(
-            self,
-            "feature_prefix",
-            validate_non_blank("feature_prefix", self.feature_prefix),
-        )
-
 
 ###############################################################################
 # Cache
@@ -81,15 +70,10 @@ class StatisticalCache:
     """
     Frequently reused series in StatisticalFeatures.
     """
-
     open: pd.Series
-
     high: pd.Series
-
     low: pd.Series
-
     close: pd.Series
-
 
 ###############################################################################
 # Feature Generator
@@ -119,23 +103,24 @@ class StatisticalFeatures(BaseFeatureGenerator):
         self,
         config: StatisticalConfig | None = None,
     ) -> None:
+        
         self._config = resolve_feature_config(config, StatisticalConfig)
+        
         metadata = FeatureMetadata(
             name="StatisticalFeatures",
             category="statistical",
             version="1.0.0",
             description="Statistical feature generator.",
-            feature_prefix=self._config.feature_prefix,
+            feature_prefix="Stat",
             tags=[
                 "statistical",
             ],
         )
 
-        super().__init__(metadata, configuration=self._config)
-
-    #######################################################################
-    # Internal caches
-    #######################################################################
+        super().__init__(
+            metadata=metadata, 
+            configuration=self._config
+        )
 
     ####################################################################
     # public API
@@ -151,12 +136,15 @@ class StatisticalFeatures(BaseFeatureGenerator):
             return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
-        data = df.copy() if self._config.copy else df
+
+        self._validate(df)
+        
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
         #######################################################################
-        # Feature generation iterations
+        # Feature generation
         #######################################################################
 
         data = self._statistical_features(data)
