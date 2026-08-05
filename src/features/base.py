@@ -261,9 +261,10 @@ class BaseFeatureGenerator(
         df: pd.DataFrame,
         name: str,
         values: pd.Series,
+        postfix: str = "",
     ) -> None:
         """Add one aligned, non-colliding feature and record its identity."""
-        normalized_name = name.strip()
+        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + ("" if postfix == "" else "_" + postfix)
         if not normalized_name:
             raise ValueError("Feature name cannot be blank.")
         pending = self._feature_batches.get(id(df))
@@ -283,6 +284,24 @@ class BaseFeatureGenerator(
             pending[normalized_name] = values
         if normalized_name not in self.generated_features:
             self.generated_features.append(normalized_name)
+
+    def get_feature(
+        self,
+        df: pd.DataFrame,
+        name: str,
+        postfix: str = ""
+    ) -> pd.Series:
+        """Get one feature ."""
+        
+        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + ("" if postfix == "" else "_" + postfix)
+
+        if not normalized_name:
+            raise ValueError("Feature name cannot be blank.")
+
+        if normalized_name not in df.columns:
+            raise ValueError(f"Feature column {name} doesn't exist.")
+
+        return df[normalized_name]
 
     def begin_feature_batch(self, df: pd.DataFrame) -> None:
         """Start collecting feature columns for one managed transformation."""
