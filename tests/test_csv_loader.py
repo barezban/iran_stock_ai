@@ -94,7 +94,7 @@ def test_loader_rejects_headers_that_collide_after_normalization(tmp_path: Path)
         CSVLoader().load(path)
 
 
-def test_price_bound_validation_can_be_explicitly_relaxed_for_raw_inspection(
+def test_price_bound_validation_is_relaxed_by_default_for_preprocessing(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "FOLD.csv"
@@ -102,18 +102,16 @@ def test_price_bound_validation_can_be_explicitly_relaxed_for_raw_inspection(
     frame.loc[0, HIGH] = frame.loc[0, CLOSE] - 1
     frame.to_csv(path, index=False)
 
-    with pytest.raises(DataValidationError, match="High"):
-        CSVLoader().load(path)
-
-    stock = CSVLoader(
-        CSVLoaderConfig(enforce_price_bounds=False)
-    ).load(path)
+    stock = CSVLoader().load(path)
 
     assert not stock.enforce_price_bounds
     assert stock.row_count == 2
 
+    with pytest.raises(DataValidationError, match="High"):
+        CSVLoader(CSVLoaderConfig(enforce_price_bounds=True)).load(path)
 
-def test_positive_price_validation_can_be_explicitly_relaxed_for_raw_inspection(
+
+def test_positive_price_validation_is_relaxed_by_default_for_preprocessing(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "FOLD.csv"
@@ -121,18 +119,18 @@ def test_positive_price_validation_can_be_explicitly_relaxed_for_raw_inspection(
     frame.loc[0, [OPEN, HIGH, LOW, CLOSE, FINAL]] = 0
     frame.to_csv(path, index=False)
 
-    with pytest.raises(DataValidationError, match="positive"):
-        CSVLoader().load(path)
-
-    stock = CSVLoader(
-        CSVLoaderConfig(
-            enforce_price_bounds=False,
-            enforce_positive_prices=False,
-        )
-    ).load(path)
+    stock = CSVLoader().load(path)
 
     assert not stock.enforce_positive_prices
     assert stock.data.loc[1, OPEN] == 0
+
+    with pytest.raises(DataValidationError, match="positive"):
+        CSVLoader(
+            CSVLoaderConfig(
+                enforce_price_bounds=False,
+                enforce_positive_prices=True,
+            )
+        ).load(path)
 
 
 def test_custom_delimiter_and_decimal_are_supported(tmp_path: Path) -> None:

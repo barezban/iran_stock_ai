@@ -145,6 +145,25 @@ def test_individual_selector_clears_stale_reasons_on_refit() -> None:
     assert selector.get_support().all()
 
 
+def test_constant_selector_avoids_float32_variance_overflow() -> None:
+    frame = pd.DataFrame(
+        {
+            "large_variable": pd.Series(
+                [1.0e30, 2.0e30, 3.0e30], dtype="float32"
+            ),
+            "constant": pd.Series([1.0, 1.0, 1.0], dtype="float32"),
+        }
+    )
+
+    selector = selector_module.ConstantFeatureSelector().fit(frame)
+
+    assert selector.get_support().to_dict() == {
+        "large_variable": True,
+        "constant": False,
+    }
+    assert np.isfinite(selector.get_feature_scores()["large_variable"])
+
+
 def test_transform_requires_the_exact_fitted_feature_schema() -> None:
     frame, target = _training_data()
     pipeline = FeatureSelectionPipeline(

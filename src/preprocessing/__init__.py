@@ -28,7 +28,7 @@ from .alignment import (
     TradingCalendarConfig,
 )
 from .base import BasePreprocessor, StockDataPreprocessor
-from .cleaning import DataCleaner
+from .cleaning import DataCleaner, DataCleaningConfig
 from .duplicate_handler import DuplicateHandler
 from .exceptions import (
     CalendarAlignmentError,
@@ -93,6 +93,7 @@ __all__ = (
     "CorporateActionError",
     "CorporateActionReport",
     "DataCleaner",
+    "DataCleaningConfig",
     "DataQualityConfig",
     "DataQualityError",
     "DataQualityIssue",

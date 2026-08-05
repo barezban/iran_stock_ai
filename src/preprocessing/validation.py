@@ -19,17 +19,21 @@ from .exceptions import FinancialDataValidationError, FinancialViolation
 class FinancialValidationConfig:
     """Financial invariants enforced after raw ingestion.
 
-    ``enforce_price_bounds=None`` inherits the policy recorded on each
-    :class:`StockData` instance. Set it explicitly to force strict or relaxed
-    validation independently of ingestion.
+    Validation is strict by default because this stage represents the cleaned
+    canonical boundary. Rules may be explicitly relaxed for research only.
     """
 
-    enforce_price_bounds: bool | None = None
+    enforce_price_bounds: bool = True
+    enforce_positive_prices: bool = True
     require_finite_ohlcv: bool = True
     enforce_nonnegative_volume: bool = True
     max_error_examples: int = 5
 
     def __post_init__(self) -> None:
+        if not isinstance(self.enforce_price_bounds, bool):
+            raise TypeError("enforce_price_bounds must be boolean.")
+        if not isinstance(self.enforce_positive_prices, bool):
+            raise TypeError("enforce_positive_prices must be boolean.")
         if self.max_error_examples <= 0:
             raise ValueError("max_error_examples must be positive.")
 
@@ -43,6 +47,7 @@ class FinancialDataValidator(StockDataPreprocessor):
             name="financial_data_validator",
             cache_config={
                 "enforce_price_bounds": self.config.enforce_price_bounds,
+                "enforce_positive_prices": self.config.enforce_positive_prices,
                 "require_finite_ohlcv": self.config.require_finite_ohlcv,
                 "enforce_nonnegative_volume": (
                     self.config.enforce_nonnegative_volume
@@ -52,15 +57,11 @@ class FinancialDataValidator(StockDataPreprocessor):
         )
 
     def transform_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
-        """Validate a standalone frame using strict bounds when unspecified."""
-        enforce_bounds = (
-            True
-            if self.config.enforce_price_bounds is None
-            else self.config.enforce_price_bounds
-        )
+        """Validate a standalone frame using the configured canonical rules."""
         self._validate(
             frame,
-            enforce_price_bounds=enforce_bounds,
+            enforce_price_bounds=self.config.enforce_price_bounds,
+            enforce_positive_prices=self.config.enforce_positive_prices,
             symbol=None,
             source=None,
         )
@@ -71,16 +72,12 @@ class FinancialDataValidator(StockDataPreprocessor):
         frame: pd.DataFrame,
         stock: StockData,
     ) -> pd.DataFrame:
-        """Validate while inheriting ingestion policy and source identity."""
-        enforce_bounds = (
-            stock.enforce_price_bounds
-            if self.config.enforce_price_bounds is None
-            else self.config.enforce_price_bounds
-        )
+        """Validate canonical rules while retaining source error context."""
         source = stock.provenance.source_path if stock.provenance else None
         self._validate(
             frame,
-            enforce_price_bounds=enforce_bounds,
+            enforce_price_bounds=self.config.enforce_price_bounds,
+            enforce_positive_prices=self.config.enforce_positive_prices,
             symbol=stock.symbol,
             source=source,
         )
@@ -91,6 +88,7 @@ class FinancialDataValidator(StockDataPreprocessor):
         frame: pd.DataFrame,
         *,
         enforce_price_bounds: bool,
+        enforce_positive_prices: bool,
         symbol: str | None,
         source: Path | None,
     ) -> None:
@@ -107,6 +105,13 @@ class FinancialDataValidator(StockDataPreprocessor):
             )
         if self.config.enforce_nonnegative_volume:
             masks.append(("negative_volume", frame[VOLUME] < 0))
+        if enforce_positive_prices:
+            masks.append(
+                (
+                    "non_positive_prices",
+                    frame.loc[:, (OPEN, HIGH, LOW, CLOSE, FINAL)].le(0).any(axis=1),
+                )
+            )
         if enforce_price_bounds:
             masks.extend(
                 (

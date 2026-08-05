@@ -631,7 +631,9 @@ class ConstantFeatureSelector(BaseFeatureSelector):
     def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
         del y
         self._start_fit(X)
-        numeric = X.select_dtypes(include=np.number)
+        numeric = X.select_dtypes(include=np.number).astype(np.float64)
+        # Promote before squaring deviations so large float32 market features
+        # (for example cumulative volume indicators) cannot overflow.
         variances = numeric.var(axis=0, skipna=True, ddof=0)
         support = pd.Series(False, index=X.columns, dtype=bool)
         scores: dict[str, float] = {}
@@ -723,7 +725,9 @@ class CorrelationSelector(BaseFeatureSelector):
     def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
         del y
         self._start_fit(X)
-        numeric = X.select_dtypes(include=np.number)
+        # Spearman ranking and variance-based tie-breaking both promote to
+        # float64 so large float32 volume features cannot overflow.
+        numeric = X.select_dtypes(include=np.number).astype(np.float64)
         support = pd.Series(True, index=X.columns, dtype=bool)
         scores: dict[str, float] = {}
         reasons: dict[str, dict[str, Any]] = {}

@@ -8,7 +8,7 @@ from src.core.stock_data import StockData
 
 
 class DataValidator:
-    """Validate raw frames before sorting and container construction."""
+    """Validate schema and configured raw policies before construction."""
 
     REQUIRED_COLUMNS = StockData.REQUIRED_COLUMNS
 

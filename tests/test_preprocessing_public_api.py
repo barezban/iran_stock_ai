@@ -21,6 +21,7 @@ EXPECTED_PUBLIC_API = {
     "CorporateActionError",
     "CorporateActionReport",
     "DataCleaner",
+    "DataCleaningConfig",
     "DataQualityConfig",
     "DataQualityError",
     "DataQualityIssue",

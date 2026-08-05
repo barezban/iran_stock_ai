@@ -171,3 +171,30 @@ class StockData:
             enforce_positive_prices=self.enforce_positive_prices,
             allow_missing_prices=self.allow_missing_prices,
         )
+
+    def with_validation_policy(
+        self,
+        *,
+        enforce_price_bounds: bool,
+        enforce_positive_prices: bool,
+        allow_missing_prices: bool = False,
+    ) -> "StockData":
+        """Revalidate this stock under an explicit downstream policy.
+
+        Raw ingestion may deliberately relax repairable price invariants. A
+        preprocessing boundary uses this method to promote cleaned data back
+        to the strict canonical contract without losing source provenance.
+        """
+        policies = {
+            "enforce_price_bounds": enforce_price_bounds,
+            "enforce_positive_prices": enforce_positive_prices,
+            "allow_missing_prices": allow_missing_prices,
+        }
+        if any(not isinstance(value, bool) for value in policies.values()):
+            raise TypeError("Stock validation policies must be boolean.")
+        return type(self)(
+            symbol=self.symbol,
+            data=self.data,
+            provenance=self.provenance,
+            **policies,
+        )

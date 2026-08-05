@@ -60,15 +60,13 @@ def _load(
     ).load(source)
 
 
-def test_validator_inherits_relaxed_ingestion_policy(tmp_path: Path) -> None:
+def test_validator_is_strict_after_relaxed_ingestion(tmp_path: Path) -> None:
     frame = _frame()
     frame.loc[0, HIGH] = frame.loc[0, CLOSE] - 1
     stock = _load(tmp_path, frame, enforce_price_bounds=False)
 
-    result = FinancialDataValidator().fit_transform(stock)
-
-    assert result.symbol == "FOLD"
-    assert result.provenance is stock.provenance
+    with pytest.raises(FinancialDataValidationError, match="high_below_close"):
+        FinancialDataValidator().fit_transform(stock)
 
 
 def test_strict_override_reports_rule_symbol_source_and_example_date(

@@ -54,7 +54,12 @@ def _default_dtypes() -> dict[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class CSVLoaderConfig:
-    """Validated pandas CSV parsing and source-safety configuration."""
+    """Validated parsing and raw-boundary policies.
+
+    Repairable price bounds and non-positive exchange sentinels are admitted by
+    default so the preprocessing pipeline can handle them explicitly. Set both
+    enforcement flags to ``True`` when loading an already canonical source.
+    """
 
     encoding: str = "utf-8-sig"
     delimiter: str = ","
@@ -68,8 +73,8 @@ class CSVLoaderConfig:
     required_extension: str = CSV_EXTENSION
     dtypes: Mapping[str, str] = field(default_factory=_default_dtypes)
     normalize_column_case: bool = True
-    enforce_price_bounds: bool = True
-    enforce_positive_prices: bool = True
+    enforce_price_bounds: bool = False
+    enforce_positive_prices: bool = False
     duplicate_resolution: DuplicateResolutionConfig = field(
         default_factory=DuplicateResolutionConfig
     )
@@ -92,6 +97,10 @@ class CSVLoaderConfig:
             raise ValueError("required_extension must begin with a dot.")
         object.__setattr__(self, "required_extension", extension)
         object.__setattr__(self, "dtypes", MappingProxyType(dict(self.dtypes)))
+        if not isinstance(self.enforce_price_bounds, bool):
+            raise TypeError("enforce_price_bounds must be boolean.")
+        if not isinstance(self.enforce_positive_prices, bool):
+            raise TypeError("enforce_positive_prices must be boolean.")
         if not isinstance(self.duplicate_resolution, DuplicateResolutionConfig):
             raise TypeError(
                 "duplicate_resolution must be a DuplicateResolutionConfig."
@@ -99,7 +108,7 @@ class CSVLoaderConfig:
 
 
 class CSVLoader(BaseLoader[PathLikeValue, StockData]):
-    """Load, parse, validate, and chronologically order one stock CSV."""
+    """Parse one stock CSV into a schema-safe, potentially repairable stock."""
 
     def __init__(self, config: CSVLoaderConfig | None = None) -> None:
         self.config = config or CSVLoaderConfig()

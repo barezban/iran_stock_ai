@@ -866,13 +866,13 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         ML Features
         -----------
-        TrendConfidence
+        MovingAverageTrendConfidence
 
         MovingAverageCompositeScore
 
         Notes
         -----
-        TrendConfidence measures how reliable the current trend is.
+        MovingAverageTrendConfidence measures how reliable the current trend is.
 
         MovingAverageCompositeScore summarizes all moving-average information
         into a single normalized feature for downstream ML models.
@@ -962,7 +962,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name="TrendConfidence",
+            name="MovingAverageTrendConfidence",
             values=pd.Series(confidence.astype(np.float32), index=df.index),
         )
 
@@ -1009,7 +1009,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         self._feature_columns.extend(
             [
-                "TrendConfidence",
+                "MovingAverageTrendConfidence",
                 "MovingAverageCompositeScore",
             ]
         )

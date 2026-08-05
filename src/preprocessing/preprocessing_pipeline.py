@@ -18,7 +18,7 @@ from src.core.types import StockDictionary
 from .adjustment import CorporateActionAdjuster, CorporateActionConfig
 from .alignment import TradingCalendarAligner, TradingCalendarConfig
 from .base import StockDataPreprocessor
-from .cleaning import DataCleaner
+from .cleaning import DataCleaner, DataCleaningConfig
 from .duplicate_handler import DuplicateHandler
 from .exceptions import (
     MissingValueConfigurationError,
@@ -66,6 +66,7 @@ class PreprocessingPipelineConfig:
 
     enabled_stages: tuple[StageName, ...] = SAFE_DEFAULT_STAGES
     cached_stages: tuple[StageName, ...] = ()
+    data_cleaning: DataCleaningConfig = field(default_factory=DataCleaningConfig)
     corporate_actions: CorporateActionConfig = field(
         default_factory=CorporateActionConfig
     )
@@ -83,6 +84,7 @@ class PreprocessingPipelineConfig:
 
     def __post_init__(self) -> None:
         configured_types = (
+            ("data_cleaning", self.data_cleaning, DataCleaningConfig),
             ("outlier_detection", self.outlier_detection, OutlierDetectionConfig),
             ("liquidity", self.liquidity, LiquidityFilterConfig),
             ("price_normalization", self.price_normalization, PriceNormalizationConfig),
@@ -138,7 +140,7 @@ def default_preprocessors(
     """Build fresh stages in the canonical safe order."""
     selected_config = config or PreprocessingPipelineConfig()
     factories: dict[StageName, StockDataPreprocessor] = {
-        "data_cleaner": DataCleaner(),
+        "data_cleaner": DataCleaner(selected_config.data_cleaning),
         "duplicate_handler": DuplicateHandler(),
         "corporate_action_adjuster": CorporateActionAdjuster(
             selected_config.corporate_actions
@@ -274,7 +276,11 @@ class PreprocessingPipeline(Pipeline):
     def _require_stock_result(result: object) -> StockData:
         if not isinstance(result, StockData):
             raise TypeError("A preprocessing stage returned a non-StockData result.")
-        return cast(StockData, result)
+        return cast(StockData, result).with_validation_policy(
+            enforce_price_bounds=True,
+            enforce_positive_prices=True,
+            allow_missing_prices=False,
+        )
 
 
 class UniversePreprocessingPipeline(Pipeline):
