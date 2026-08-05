@@ -1,1121 +1,854 @@
-"""
-===============================================================================
-Feature Selection Framework
-===============================================================================
+"""Leakage-aware, configuration-driven feature selection.
 
-Infrastructure for feature selection.
-
-Responsibilities
-----------------
-1. Pipeline management
-2. Selection metadata
-3. Reporting
-4. Common selector interface
-
-Concrete selectors are implemented in later iterations.
-
-===============================================================================
+Selectors learn only from a caller-declared training partition. The fitted
+pipeline records content fingerprints and an explicit fold identity, then
+applies the learned schema without refitting on validation, test, or inference
+data. Optional XGBoost and SHAP dependencies are imported only when their
+selectors are executed.
 """
 
 from __future__ import annotations
 
+import importlib
+import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from types import MappingProxyType
+from typing import Any, Literal, Self, cast
 
+import numpy as np
 import pandas as pd
-
-from sklearn.feature_selection import (
-    mutual_info_regression,
+from sklearn.feature_selection import (  # type: ignore[import-untyped]
     mutual_info_classif,
+    mutual_info_regression,
 )
 
-from xgboost import (
-    XGBRegressor,
-    XGBClassifier,
+from src.core.cache import fingerprint
+
+
+LOGGER = logging.getLogger(__name__)
+PredictionTask = Literal["regression", "classification"]
+Partition = Literal["train", "validation", "test", "inference"]
+KNOWN_SELECTORS = frozenset(
+    {
+        "constant",
+        "missing",
+        "correlation",
+        "mutual_information",
+        "xgboost",
+        "shap",
+        "ensemble",
+    }
 )
 
-import shap
 
-###############################################################################
-# Configuration
-###############################################################################
+def _finite_non_negative(name: str, value: float) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{name} must be numeric.")
+    normalized = float(value)
+    if not np.isfinite(normalized) or normalized < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative.")
+    return normalized
 
-@dataclass(slots=True)
+
+def _positive_integer_or_none(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer or None.")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive when provided.")
+    return value
+
+
+def _validate_task(task: str) -> PredictionTask:
+    if task not in ("regression", "classification"):
+        raise ValueError("task must be 'regression' or 'classification'.")
+    return cast(PredictionTask, task)
+
+
+@dataclass(frozen=True, slots=True)
 class FeatureSelectorConfig:
+    """Validated construction settings for :class:`FeatureSelectionPipeline`."""
 
     copy: bool = True
-
     verbose: bool = True
-
-    ###############################################################################
-    # Constant Feature Selector
-    ###############################################################################
-
+    selector_order: tuple[str, ...] = ("constant", "missing", "correlation")
     constant_variance_tolerance: float = 1e-12
-
-    ###############################################################################
-    # Missing Value Selector
-    ###############################################################################
-
     missing_ratio_threshold: float = 0.30
-
-    ###############################################################################
-    # Correlation Selector
-    ###############################################################################
-
     correlation_threshold: float = 0.95
-
-    ###############################################################################
-    # Mutual Information Selector
-    ###############################################################################
-
     mutual_information_top_k: int | None = None
-
     mutual_information_min_score: float = 0.0
-
-    prediction_task: str = "regression" ## classification or regression
-
-    ###############################################################################
-    # XGBoost Importance Selector
-    ###############################################################################
-
+    prediction_task: PredictionTask = "regression"
     xgb_importance_top_k: int | None = None
-
     xgb_importance_min_score: float = 0.0
-
     xgb_importance_type: str = "gain"
-
     xgb_random_state: int = 42
-
     xgb_n_estimators: int = 300
-
     xgb_max_depth: int = 6
-
     xgb_learning_rate: float = 0.05
-
     xgb_subsample: float = 0.8
-
     xgb_colsample_bytree: float = 0.8
-
     xgb_n_jobs: int = -1
-
-    ###############################################################################
-    # SHAP Selector
-    ###############################################################################
-
     shap_top_k: int | None = None
-
     shap_min_score: float = 0.0
-
-    shap_sample_size: int = 10000
-
+    shap_sample_size: int = 10_000
     shap_random_state: int = 42
-
-    ###############################################################################
-    # Ensemble Selector
-    ###############################################################################
-
-    ensemble_weights: dict[str, float] = field(
+    ensemble_weights: Mapping[str, float] = field(
         default_factory=lambda: {
             "mutual_information": 0.20,
             "xgboost": 0.30,
             "shap": 0.50,
         }
     )
-
     ensemble_min_score: float = 0.30
-
     ensemble_top_k: int | None = None
 
-###############################################################################
-# Selection Result
-###############################################################################
+    def __post_init__(self) -> None:
+        if not isinstance(self.copy, bool) or not isinstance(self.verbose, bool):
+            raise TypeError("copy and verbose must be boolean.")
+        order = tuple(self.selector_order)
+        if not order or any(not isinstance(name, str) for name in order):
+            raise ValueError("selector_order must contain selector names.")
+        order = tuple(name.strip().lower() for name in order)
+        unknown = sorted(set(order).difference(KNOWN_SELECTORS))
+        if unknown:
+            raise ValueError(f"Unknown feature selectors: {', '.join(unknown)}.")
+        if len(set(order)) != len(order):
+            raise ValueError("selector_order cannot contain duplicates.")
+        if "ensemble" in order and order[-1] != "ensemble":
+            raise ValueError("ensemble must be the final configured selector.")
+        object.__setattr__(self, "selector_order", order)
+
+        object.__setattr__(
+            self,
+            "constant_variance_tolerance",
+            _finite_non_negative(
+                "constant_variance_tolerance", self.constant_variance_tolerance
+            ),
+        )
+        if not 0.0 <= self.missing_ratio_threshold <= 1.0:
+            raise ValueError("missing_ratio_threshold must be in [0, 1].")
+        if not 0.0 < self.correlation_threshold < 1.0:
+            raise ValueError("correlation_threshold must be in (0, 1).")
+        object.__setattr__(self, "prediction_task", _validate_task(self.prediction_task))
+        for name in (
+            "mutual_information_top_k",
+            "xgb_importance_top_k",
+            "shap_top_k",
+            "ensemble_top_k",
+        ):
+            object.__setattr__(
+                self, name, _positive_integer_or_none(name, getattr(self, name))
+            )
+        for name in (
+            "mutual_information_min_score",
+            "xgb_importance_min_score",
+            "shap_min_score",
+            "ensemble_min_score",
+        ):
+            object.__setattr__(
+                self, name, _finite_non_negative(name, getattr(self, name))
+            )
+        if self.ensemble_min_score > 1.0:
+            raise ValueError("ensemble_min_score must be in [0, 1].")
+        if self.xgb_importance_type not in (
+            "gain",
+            "weight",
+            "cover",
+            "total_gain",
+            "total_cover",
+        ):
+            raise ValueError("xgb_importance_type is unsupported.")
+        for name in ("xgb_n_estimators", "xgb_max_depth", "shap_sample_size"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer.")
+        for name in ("xgb_learning_rate", "xgb_subsample", "xgb_colsample_bytree"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be finite and greater than zero.")
+            if name != "xgb_learning_rate" and value > 1.0:
+                raise ValueError(f"{name} must be at most one.")
+            object.__setattr__(self, name, value)
+        if self.xgb_n_jobs == 0 or self.xgb_n_jobs < -1:
+            raise ValueError("xgb_n_jobs must be -1 or a positive integer.")
+
+        weights = dict(self.ensemble_weights)
+        if not weights or any(key not in KNOWN_SELECTORS - {"ensemble"} for key in weights):
+            raise ValueError("ensemble_weights contains an unknown selector.")
+        normalized_weights = {
+            str(key): _finite_non_negative(f"ensemble_weights[{key!r}]", value)
+            for key, value in weights.items()
+        }
+        if sum(normalized_weights.values()) <= 0.0:
+            raise ValueError("ensemble_weights must contain a positive weight.")
+        if "ensemble" in order:
+            required = {key for key, value in normalized_weights.items() if value > 0.0}
+            missing = required.difference(order)
+            if missing:
+                raise ValueError(
+                    "Ensemble source selectors must precede ensemble: "
+                    f"{sorted(missing)}."
+                )
+        object.__setattr__(
+            self, "ensemble_weights", MappingProxyType(normalized_weights)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionFitContext:
+    """Caller assertion defining the fold and partition used for fitting."""
+
+    fold_id: str
+    partition: Partition = "train"
+    split_strategy: str = "walk_forward"
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        fold_id = self.fold_id.strip() if isinstance(self.fold_id, str) else ""
+        strategy = (
+            self.split_strategy.strip() if isinstance(self.split_strategy, str) else ""
+        )
+        if not fold_id:
+            raise ValueError("fold_id cannot be blank.")
+        if self.partition not in ("train", "validation", "test", "inference"):
+            raise ValueError("partition is invalid.")
+        if not strategy:
+            raise ValueError("split_strategy cannot be blank.")
+        object.__setattr__(self, "fold_id", fold_id)
+        object.__setattr__(self, "split_strategy", strategy)
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingProvenance:
+    """Auditable identity of the exact training data used for selection."""
+
+    fold_id: str
+    partition: str
+    split_strategy: str
+    rows: int
+    columns: tuple[str, ...]
+    index_start: str
+    index_end: str
+    feature_fingerprint: str
+    target_fingerprint: str
+    fitted_at_utc: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
 
 @dataclass(slots=True)
 class SelectionResult:
-
-    ###########################################################################
-    # Final output
-    ###########################################################################
-
-    ###############################################################################
-    # Final support mask
-    ###############################################################################
+    """Complete selection output and training-fold provenance."""
 
     support_mask: pd.Series | None = None
-
-    ###############################################################################
-    # Convenience lists
-    ###############################################################################
-
     selected_features: list[str] = field(default_factory=list)
-
     removed_features: list[str] = field(default_factory=list)
-
-    ###########################################################################
-    # Feature scores
-    ###########################################################################
-
     feature_scores: dict[str, float] = field(default_factory=dict)
-
-    ###########################################################################
-    # Removal reasons
-    ###########################################################################
-
-    removal_reasons: dict[str, dict] = field(default_factory=dict)
-
-    ###########################################################################
-    # Selection history
-    ###########################################################################
-
+    selector_scores: dict[str, dict[str, float]] = field(default_factory=dict)
+    removal_reasons: dict[str, dict[str, Any]] = field(default_factory=dict)
     selection_history: list[str] = field(default_factory=list)
+    statistics: dict[str, dict[str, Any]] = field(default_factory=dict)
+    training_provenance: TrainingProvenance | None = None
 
-    ###########################################################################
-    # Statistics
-    ###########################################################################
 
-    statistics: dict = field(default_factory=dict)
-
-###############################################################################
-# Selection Decision
-###############################################################################
-
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class SelectionDecision:
+    """One selector's aligned decision and diagnostics."""
 
     support_mask: pd.Series
+    feature_scores: dict[str, float] = field(default_factory=dict)
+    removal_reasons: dict[str, dict[str, Any]] = field(default_factory=dict)
+    statistics: dict[str, Any] = field(default_factory=dict)
 
-    feature_scores: dict[str, float] = field(
-        default_factory=dict
-    )
-
-    removal_reasons: dict[str, dict] = field(
-        default_factory=dict
-    )
-
-    statistics: dict = field(
-        default_factory=dict
-    )
-
-###############################################################################
-# Base Selector
-###############################################################################
 
 class BaseFeatureSelector(ABC):
-    """
-    Abstract base class for all feature selectors.
+    """State-safe base class for selectors that never modify their input."""
 
-    Each selector is responsible only for deciding which features should
-    remain active. Selectors never modify the input DataFrame.
+    selector_key = "base"
 
-    After fit(), every selector must populate:
-
-        support_mask
-        feature_scores
-        statistics
-        removal_reasons
-    """
-
-    def __init__(self):
-
+    def __init__(self) -> None:
         self.support_mask: pd.Series | None = None
-
         self.feature_scores: dict[str, float] = {}
-
-        self.statistics: dict = {}
-
-        self.removal_reasons: dict[str, dict] = {}
-
-    ###########################################################################
+        self.statistics: dict[str, Any] = {}
+        self.removal_reasons: dict[str, dict[str, Any]] = {}
+        self.feature_names_in_: tuple[str, ...] | None = None
 
     @abstractmethod
-    def fit(
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        """Learn a feature support decision from training data."""
+        raise NotImplementedError
+
+    def _start_fit(self, X: pd.DataFrame) -> None:
+        self._validate_frame(X)
+        self.support_mask = None
+        self.feature_scores = {}
+        self.statistics = {}
+        self.removal_reasons = {}
+        self.feature_names_in_ = tuple(X.columns)
+
+    @staticmethod
+    def _validate_frame(X: pd.DataFrame) -> None:
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("Feature selectors require a pandas DataFrame.")
+        if X.empty or X.shape[1] == 0:
+            raise ValueError("Feature selectors require a non-empty DataFrame.")
+        if not X.columns.is_unique or not X.index.is_unique:
+            raise ValueError("Feature selector index and columns must be unique.")
+        if any(not isinstance(column, str) or not column.strip() for column in X.columns):
+            raise ValueError("Feature selector columns must be non-blank strings.")
+
+    def _finish_fit(
         self,
-        X: pd.DataFrame,
-        y=None,
+        support: pd.Series,
+        *,
+        scores: Mapping[str, float],
+        reasons: Mapping[str, dict[str, Any]],
+        statistics: Mapping[str, Any],
     ) -> None:
-        ...
+        if self.feature_names_in_ is None:
+            raise RuntimeError("Selector fit was not initialized.")
+        expected = pd.Index(self.feature_names_in_)
+        if not support.index.equals(expected):
+            raise ValueError("Selector support mask does not match fitted columns.")
+        self.support_mask = support.astype(bool)
+        self.feature_scores = {str(key): float(value) for key, value in scores.items()}
+        self.removal_reasons = deepcopy(dict(reasons))
+        self.statistics = dict(statistics)
 
-    ###########################################################################
-
-    @abstractmethod
-    def transform(
-        self,
-        X: pd.DataFrame,
-    ) -> pd.DataFrame:
-        """
-        Apply the learned support mask.
-        """
-
-        if self.support_mask is None:
-            raise RuntimeError(
-                f"{self.__class__.__name__} has not been fitted."
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        """Apply the fitted schema without learning from the supplied rows."""
+        if self.support_mask is None or self.feature_names_in_ is None:
+            raise RuntimeError(f"{type(self).__name__} has not been fitted.")
+        self._validate_frame(X)
+        if tuple(X.columns) != self.feature_names_in_:
+            raise ValueError(
+                f"{type(self).__name__} transform schema differs from its "
+                "training schema."
             )
+        return X.loc[:, self.support_mask].copy()
 
-        return X.loc[
-            :,
-            self.support_mask
-        ]
+    def fit_transform(self, X: pd.DataFrame, y: Any = None) -> pd.DataFrame:
+        return self.fit(X, y).transform(X)
 
-    ###########################################################################
-
-    def fit_transform(
-        self,
-        X: pd.DataFrame,
-        y=None,
-    ) -> pd.DataFrame:
-
-        self.fit(X, y)
-
-        return self.transform(X)
-
-    ###########################################################################
-
-    def get_support(
-        self,
-    ) -> pd.Series:
+    def get_support(self) -> pd.Series:
         if self.support_mask is None:
-            raise RuntimeError(
-                f"{self.__class__.__name__} has not been fitted."
-            )
-
+            raise RuntimeError(f"{type(self).__name__} has not been fitted.")
         return self.support_mask.copy()
 
-    ###########################################################################
+    def get_feature_scores(self) -> dict[str, float]:
+        return dict(self.feature_scores)
 
-    def get_feature_scores(
-        self,
-    ) -> dict[str, float]:
+    def get_statistics(self) -> dict[str, Any]:
+        return deepcopy(self.statistics)
 
-        return self.feature_scores
 
-    ###########################################################################
+def _target_series(X: pd.DataFrame, y: Any) -> pd.Series:
+    if y is None:
+        raise ValueError("This selector requires target y.")
+    if isinstance(y, pd.Series):
+        if not y.index.equals(X.index):
+            raise ValueError("Target index must exactly match feature index.")
+        target = y.copy()
+    else:
+        values = np.asarray(y)
+        if values.ndim != 1 or len(values) != len(X):
+            raise ValueError("Target must be one-dimensional and match X rows.")
+        target = pd.Series(values, index=X.index, name="target")
+    return target
 
-    def get_statistics(
-        self,
-    ) -> dict:
 
-        return self.statistics
+def _numeric_training_data(X: pd.DataFrame, y: Any) -> tuple[pd.DataFrame, pd.Series]:
+    target = _target_series(X, y)
+    numeric = X.select_dtypes(include=np.number).replace([np.inf, -np.inf], np.nan)
+    if numeric.shape[1] == 0:
+        raise ValueError("Supervised selectors require at least one numeric feature.")
+    valid = target.notna()
+    numeric = numeric.loc[valid]
+    target = target.loc[valid]
+    if len(numeric) < 3:
+        raise ValueError("Supervised selectors require at least three valid rows.")
+    medians = numeric.median(axis=0).fillna(0.0)
+    return numeric.fillna(medians), target
 
-###############################################################################
-# Pipeline
-###############################################################################
+
+def _score_decision(
+    X: pd.DataFrame,
+    scores: pd.Series,
+    *,
+    min_score: float,
+    top_k: int | None,
+    selector_name: str,
+    score_label: str,
+) -> tuple[pd.Series, dict[str, dict[str, Any]]]:
+    support = pd.Series(False, index=X.columns, dtype=bool)
+    reasons: dict[str, dict[str, Any]] = {}
+    keep = set(scores.index[scores.ge(min_score)])
+    if top_k is not None:
+        ranked = scores.sort_values(ascending=False, kind="mergesort")
+        keep.intersection_update(ranked.iloc[:top_k].index)
+    for feature in X.columns:
+        if feature in keep:
+            support.loc[feature] = True
+        elif feature not in scores.index:
+            reasons[feature] = {
+                "selector": selector_name,
+                "reason": "Non-numeric feature",
+            }
+        elif float(scores.loc[feature]) < min_score:
+            reasons[feature] = {
+                "selector": selector_name,
+                "reason": (
+                    f"{score_label} ({float(scores.loc[feature]):.6g}) "
+                    f"< minimum ({min_score:.6g})"
+                ),
+            }
+        else:
+            reasons[feature] = {
+                "selector": selector_name,
+                "reason": f"Outside Top-{top_k}",
+            }
+    return support, reasons
+
 
 class FeatureSelectionPipeline:
+    """Fit ordered selectors on one explicitly identified training fold."""
 
     def __init__(
         self,
-        selectors: list[BaseFeatureSelector],
+        selectors: Sequence[BaseFeatureSelector] | None = None,
         config: FeatureSelectorConfig | None = None,
-    ):
-
+    ) -> None:
         self.config = config or FeatureSelectorConfig()
-
-        self.selectors = selectors
-
+        self.selectors = list(selectors) if selectors is not None else self._build_selectors()
+        if not self.selectors or any(
+            not isinstance(selector, BaseFeatureSelector) for selector in self.selectors
+        ):
+            raise ValueError("selectors must contain BaseFeatureSelector instances.")
+        keys = [selector.selector_key for selector in self.selectors]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Feature selector keys must be unique within a pipeline.")
+        if "ensemble" in keys and keys[-1] != "ensemble":
+            raise ValueError("EnsembleFeatureSelector must be the final selector.")
         self.result = SelectionResult()
+        self._is_fitted = False
+        self._training_columns: tuple[str, ...] | None = None
 
-    ###########################################################################
+    def _build_selectors(self) -> list[BaseFeatureSelector]:
+        config = self.config
+        factories = {
+            "constant": lambda: ConstantFeatureSelector(
+                config.constant_variance_tolerance
+            ),
+            "missing": lambda: MissingValueSelector(config.missing_ratio_threshold),
+            "correlation": lambda: CorrelationSelector(config.correlation_threshold),
+            "mutual_information": lambda: MutualInformationSelector(
+                task=config.prediction_task,
+                min_score=config.mutual_information_min_score,
+                top_k=config.mutual_information_top_k,
+                random_state=config.xgb_random_state,
+            ),
+            "xgboost": lambda: XGBoostImportanceSelector(
+                task=config.prediction_task,
+                importance_type=config.xgb_importance_type,
+                min_score=config.xgb_importance_min_score,
+                top_k=config.xgb_importance_top_k,
+                random_state=config.xgb_random_state,
+                n_estimators=config.xgb_n_estimators,
+                max_depth=config.xgb_max_depth,
+                learning_rate=config.xgb_learning_rate,
+                subsample=config.xgb_subsample,
+                colsample_bytree=config.xgb_colsample_bytree,
+                n_jobs=config.xgb_n_jobs,
+            ),
+            "shap": lambda: SHAPSelector(
+                task=config.prediction_task,
+                min_score=config.shap_min_score,
+                top_k=config.shap_top_k,
+                sample_size=config.shap_sample_size,
+                random_state=config.shap_random_state,
+                n_estimators=config.xgb_n_estimators,
+                max_depth=config.xgb_max_depth,
+                learning_rate=config.xgb_learning_rate,
+                subsample=config.xgb_subsample,
+                colsample_bytree=config.xgb_colsample_bytree,
+                n_jobs=config.xgb_n_jobs,
+            ),
+            "ensemble": lambda: EnsembleFeatureSelector(
+                weights=config.ensemble_weights,
+                min_score=config.ensemble_min_score,
+                top_k=config.ensemble_top_k,
+            ),
+        }
+        return [factories[name]() for name in config.selector_order]
 
     def fit(
         self,
         X: pd.DataFrame,
-        y=None,
-    ):
+        y: Any = None,
+        *,
+        fit_context: SelectionFitContext | None = None,
+    ) -> Self:
+        BaseFeatureSelector._validate_frame(X)
+        if not isinstance(fit_context, SelectionFitContext):
+            raise TypeError(
+                "fit_context is required; pass SelectionFitContext for the "
+                "walk-forward training fold."
+            )
+        if fit_context.partition != "train":
+            raise ValueError(
+                "Feature selection may only be fitted on partition='train'."
+            )
+        data = X.copy(deep=True) if self.config.copy else X
+        target = _target_series(data, y) if y is not None else None
+        active = pd.Series(True, index=data.columns, dtype=bool)
+        result = SelectionResult()
+        self.result = result
+        self._is_fitted = False
+        self._training_columns = None
 
-        data = X.copy() if self.config.copy else X
-
-        #######################################################################
-        # Global support mask
-        #######################################################################
-
-        active_mask = pd.Series(
-            True,
-            index=data.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Execute selectors
-        #######################################################################
-
+        selectors_by_key: dict[str, BaseFeatureSelector] = {}
+        ensemble_sources = {
+            key
+            for selector in self.selectors
+            if isinstance(selector, EnsembleFeatureSelector)
+            for key, weight in selector.weights.items()
+            if weight > 0.0
+        }
         for selector in self.selectors:
-
-            selector.fit(data, y)
-
-            selector_mask = selector.get_support()
-
-            ###################################################################
-            # Validation
-            ###################################################################
-
-            if not selector_mask.index.equals(data.columns):
+            if isinstance(selector, EnsembleFeatureSelector):
+                selector.bind_sources(selectors_by_key)
+            selector.fit(data, target)
+            mask = selector.get_support()
+            if not mask.index.equals(data.columns):
                 raise ValueError(
-                    f"{selector.__class__.__name__}: "
-                    "support mask index does not match feature columns."
+                    f"{type(selector).__name__} support mask does not match X columns."
                 )
-
-            # Combine masks
-            active_mask &= selector_mask
-
-            # Metadata
-            self.result.selection_history.append(
-                selector.__class__.__name__
+            apply_mask = (
+                selector.selector_key not in ensemble_sources
+                or isinstance(selector, EnsembleFeatureSelector)
             )
+            if apply_mask:
+                active &= mask
+                result.removal_reasons.update(selector.removal_reasons)
+            result.selection_history.append(type(selector).__name__)
+            result.selector_scores[selector.selector_key] = selector.get_feature_scores()
+            result.statistics[type(selector).__name__] = selector.get_statistics()
+            result.feature_scores.update(selector.feature_scores)
+            selectors_by_key[selector.selector_key] = selector
 
-            self.result.feature_scores.update(
-                selector.feature_scores
+        if not active.any():
+            raise ValueError("Feature selection removed every input feature.")
+        result.support_mask = active.copy()
+        result.selected_features = [
+            str(feature) for feature, selected in active.items() if bool(selected)
+        ]
+        result.removed_features = [
+            str(feature) for feature, selected in active.items() if not bool(selected)
+        ]
+        result.training_provenance = self._provenance(data, target, fit_context)
+        self._training_columns = tuple(data.columns)
+        self._is_fitted = True
+        if self.config.verbose:
+            LOGGER.info(
+                "Selected %d/%d features for fold %s.",
+                len(result.selected_features),
+                len(data.columns),
+                fit_context.fold_id,
             )
-
-            self.result.statistics[
-                selector.__class__.__name__
-            ] = selector.statistics
-
-            self.result.removal_reasons.update(
-                selector.removal_reasons
-            )
-        #######################################################################
-        # Final mask
-        #######################################################################
-
-        self.result.support_mask = active_mask.copy()
-
-        self.result.selected_features = (
-            active_mask.index[
-                active_mask
-            ].tolist()
-        )
-
-        self.result.removed_features = (
-            active_mask.index[
-                ~active_mask
-            ].tolist()
-        )
-
         return self
 
-    ###########################################################################
-
-    def transform(
-        self,
+    @staticmethod
+    def _provenance(
         X: pd.DataFrame,
-    ) -> pd.DataFrame:
+        y: pd.Series | None,
+        context: SelectionFitContext,
+    ) -> TrainingProvenance:
+        return TrainingProvenance(
+            fold_id=context.fold_id,
+            partition=context.partition,
+            split_strategy=context.split_strategy,
+            rows=len(X),
+            columns=tuple(X.columns),
+            index_start=repr(X.index[0]),
+            index_end=repr(X.index[-1]),
+            feature_fingerprint=fingerprint(X),
+            target_fingerprint=fingerprint(y) if y is not None else "",
+            fitted_at_utc=datetime.now(UTC).isoformat(),
+            metadata=dict(context.metadata),
+        )
 
-        if self.result.support_mask is None:
-
-            raise RuntimeError(
-                "FeatureSelectionPipeline has not been fitted."
-            )
-
-        return X.loc[
-            :,
-            self.result.selected_features,
-        ]
-
-    ###########################################################################
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not self._is_fitted or self.result.support_mask is None:
+            raise RuntimeError("FeatureSelectionPipeline has not been fitted.")
+        BaseFeatureSelector._validate_frame(X)
+        if tuple(X.columns) != self._training_columns:
+            raise ValueError("Transform schema differs from the fitted training schema.")
+        return X.loc[:, self.result.selected_features].copy()
 
     def fit_transform(
         self,
         X: pd.DataFrame,
-        y=None,
+        y: Any = None,
+        *,
+        fit_context: SelectionFitContext | None = None,
     ) -> pd.DataFrame:
+        return self.fit(X, y, fit_context=fit_context).transform(X)
 
-        self.fit(X, y)
+    def get_result(self) -> SelectionResult:
+        if not self._is_fitted:
+            raise RuntimeError("FeatureSelectionPipeline has not been fitted.")
+        return deepcopy(self.result)
 
-        return self.transform(X)
-
-    ###########################################################################
-
-    def get_result(
-        self,
-    ) -> SelectionResult:
-
-        return self.result
-
-    ###########################################################################
-
-    def report(
-        self,
-    ) -> dict:
-
+    def report(self) -> dict[str, Any]:
+        result = self.get_result()
         return {
-
-            "selected_features":
-                self.result.selected_features,
-
-            "removed_features":
-                self.result.removed_features,
-
-            "selection_history":
-                self.result.selection_history,
-
-            "statistics":
-                self.result.statistics,
-
-            "feature_scores":
-                self.result.feature_scores,
-
-            "removal_reasons":
-                self.result.removal_reasons,
-
-            "support_mask":
-                self.result.support_mask,
+            "selected_features": result.selected_features,
+            "removed_features": result.removed_features,
+            "selection_history": result.selection_history,
+            "statistics": result.statistics,
+            "feature_scores": result.feature_scores,
+            "selector_scores": result.selector_scores,
+            "removal_reasons": result.removal_reasons,
+            "support_mask": result.support_mask,
+            "training_provenance": result.training_provenance,
         }
 
-###############################################################################
-# Constant Feature Selector
-###############################################################################
 
 class ConstantFeatureSelector(BaseFeatureSelector):
-    """
-    Remove constant (or nearly constant) features.
+    """Remove nonnumeric, constant, and nearly constant columns."""
 
-    A feature is removed when
+    selector_key = "constant"
 
-        variance <= tolerance
-
-    Parameters
-    ----------
-    tolerance
-        Maximum allowed variance.
-    """
-
-    def __init__(
-        self,
-        tolerance: float = 1e-12,
-    ):
-
+    def __init__(self, tolerance: float = 1e-12) -> None:
         super().__init__()
+        self.tolerance = _finite_non_negative("tolerance", tolerance)
 
-        self.tolerance = tolerance
-
-    ###########################################################################
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y=None,
-    ) -> None:
-
-        #######################################################################
-        # Compute variance
-        #######################################################################
-
-        variances = X.var(
-            axis=0,
-            skipna=True,
-            numeric_only=False,
-        )
-
-        #######################################################################
-        # Initial mask
-        #######################################################################
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Evaluate features
-        #######################################################################
-
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        del y
+        self._start_fit(X)
+        numeric = X.select_dtypes(include=np.number)
+        variances = numeric.var(axis=0, skipna=True, ddof=0)
+        support = pd.Series(False, index=X.columns, dtype=bool)
+        scores: dict[str, float] = {}
+        reasons: dict[str, dict[str, Any]] = {}
         for feature in X.columns:
+            if feature not in numeric.columns:
+                score = 0.0
+                reason = "Non-numeric feature"
+            else:
+                variance = variances.loc[feature]
+                score = float(variance) if pd.notna(variance) else 0.0
+                reason = (
+                    "Variance is undefined"
+                    if pd.isna(variance)
+                    else f"Variance ({score:.6g}) <= tolerance ({self.tolerance:.6g})"
+                )
+                support.loc[feature] = pd.notna(variance) and score > self.tolerance
+            scores[feature] = score
+            if not support.loc[feature]:
+                reasons[feature] = {"selector": type(self).__name__, "reason": reason}
+        self._finish_fit(
+            support,
+            scores=scores,
+            reasons=reasons,
+            statistics={
+                "total_features": len(X.columns),
+                "selected_features": int(support.sum()),
+                "removed_features": int((~support).sum()),
+                "tolerance": self.tolerance,
+            },
+        )
+        return self
 
-            variance = variances.loc[feature]
-
-            # Treat NaN variance (all NaN or unsupported dtype)
-            # as constant.
-            if pd.isna(variance):
-
-                support.loc[feature] = False
-
-                self.removal_reasons[feature] = {
-                    "selector": self.__class__.__name__,
-                    "reason": "Variance is NaN",
-                }
-
-                self.feature_scores[feature] = 0.0
-
-                continue
-
-            self.feature_scores[feature] = float(variance)
-
-            if variance <= self.tolerance:
-
-                support.loc[feature] = False
-
-                self.removal_reasons[feature] = {
-                    "selector": self.__class__.__name__,
-                    "reason": (
-                        f"Variance ({variance:.6g}) "
-                        f"<= tolerance ({self.tolerance:.6g})"
-                    ),
-                }
-
-        #######################################################################
-        # Save mask
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-
-        self.statistics = {
-
-            "total_features": len(X.columns),
-
-            "selected_features": int(support.sum()),
-
-            "removed_features": int((~support).sum()),
-
-            "tolerance": self.tolerance,
-        }
-
-###############################################################################
-# Missing Value Selector
-###############################################################################
 
 class MissingValueSelector(BaseFeatureSelector):
-    """
-    Remove features with excessive missing values.
+    """Remove columns whose training-fold missing ratio exceeds a threshold."""
 
-    A feature is removed when
+    selector_key = "missing"
 
-        missing_ratio > threshold
-    """
-
-    def __init__(
-        self,
-        threshold: float = 0.30,
-    ):
-
+    def __init__(self, threshold: float = 0.30) -> None:
         super().__init__()
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("threshold must be in [0, 1].")
+        self.threshold = float(threshold)
 
-        if not (0.0 <= threshold <= 1.0):
-            raise ValueError(
-                "threshold must be between 0 and 1."
-            )
-
-        self.threshold = threshold
-
-    ###########################################################################
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y=None,
-    ) -> None:
-
-        #######################################################################
-        # Missing ratio
-        #######################################################################
-
-        missing_ratio = (
-            X.isna()
-             .mean(axis=0)
-             .astype(np.float32)
-        )
-
-        #######################################################################
-        # Initial support mask
-        #######################################################################
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Evaluate features
-        #######################################################################
-
-        for feature in X.columns:
-
-            ratio = float(
-                missing_ratio.loc[feature]
-            )
-
-            self.feature_scores[feature] = ratio
-
-            if ratio > self.threshold:
-
-                support.loc[feature] = False
-
-                self.removal_reasons[feature] = {
-                    "selector": self.__class__.__name__,
-                    "reason": (
-                        f"Missing ratio ({ratio:.2%}) "
-                        f"> threshold ({self.threshold:.2%})"
-                    ),
-                }
-
-        #######################################################################
-        # Save support mask
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-
-        removed = int((~support).sum())
-
-        self.statistics = {
-
-            "total_features": len(X.columns),
-
-            "selected_features": int(support.sum()),
-
-            "removed_features": removed,
-
-            "threshold": self.threshold,
-
-            "average_missing_ratio":
-                float(missing_ratio.mean()),
-
-            "maximum_missing_ratio":
-                float(missing_ratio.max()),
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        del y
+        self._start_fit(X)
+        ratios = X.isna().mean(axis=0).astype(np.float32)
+        support = ratios.le(self.threshold).astype(bool)
+        reasons = {
+            str(feature): {
+                "selector": type(self).__name__,
+                "reason": (
+                    f"Missing ratio ({float(ratios.loc[feature]):.2%}) "
+                    f"> threshold ({self.threshold:.2%})"
+                ),
+            }
+            for feature in X.columns
+            if not support.loc[feature]
         }
+        self._finish_fit(
+            support,
+            scores={str(feature): float(value) for feature, value in ratios.items()},
+            reasons=reasons,
+            statistics={
+                "total_features": len(X.columns),
+                "selected_features": int(support.sum()),
+                "removed_features": int((~support).sum()),
+                "threshold": self.threshold,
+                "average_missing_ratio": float(ratios.mean()),
+                "maximum_missing_ratio": float(ratios.max()),
+            },
+        )
+        return self
 
-###############################################################################
-# Correlation Selector
-###############################################################################
 
 class CorrelationSelector(BaseFeatureSelector):
-    """
-    Remove highly correlated features using Spearman correlation.
+    """Greedily remove redundant numeric columns using Spearman correlation."""
 
-    When two features exceed the correlation threshold,
-    the lower-quality feature is removed.
-    """
+    selector_key = "correlation"
 
-    def __init__(
-        self,
-        threshold: float = 0.95,
-    ):
-
+    def __init__(self, threshold: float = 0.95) -> None:
         super().__init__()
+        if not 0.0 < threshold < 1.0:
+            raise ValueError("threshold must be in (0, 1).")
+        self.threshold = float(threshold)
 
-        if not (0.0 < threshold < 1.0):
-            raise ValueError(
-                "threshold must be in (0,1)."
-            )
-
-        self.threshold = threshold
-
-    ###########################################################################
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y=None,
-    ) -> None:
-
-        #######################################################################
-        # Numeric features only
-        #######################################################################
-
-        numeric = X.select_dtypes(
-            include=np.number,
-        )
-
-        #######################################################################
-        # Initial support
-        #######################################################################
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Nothing to do
-        #######################################################################
-
-        if numeric.shape[1] <= 1:
-
-            self.support_mask = support
-
-            self.statistics = {
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        del y
+        self._start_fit(X)
+        numeric = X.select_dtypes(include=np.number)
+        support = pd.Series(True, index=X.columns, dtype=bool)
+        scores: dict[str, float] = {}
+        reasons: dict[str, dict[str, Any]] = {}
+        removed: set[str] = set()
+        if numeric.shape[1] > 1:
+            corr = numeric.corr(method="spearman", min_periods=2).abs()
+            missing = numeric.isna().mean()
+            variance_rank = numeric.var(ddof=0).rank(ascending=False, method="min")
+            quality = missing.rank(ascending=True, method="min") + variance_rank
+            columns = [str(column) for column in numeric.columns]
+            for index, first in enumerate(columns):
+                if first in removed:
+                    continue
+                for second in columns[index + 1 :]:
+                    if second in removed:
+                        continue
+                    raw_value = corr.loc[first, second]
+                    value = float(cast(Any, raw_value)) if pd.notna(raw_value) else 0.0
+                    scores[f"{first}|{second}"] = value
+                    if pd.isna(raw_value) or value <= self.threshold:
+                        continue
+                    first_quality = float(quality.loc[first])
+                    second_quality = float(quality.loc[second])
+                    loser, winner = (
+                        (second, first)
+                        if first_quality <= second_quality
+                        else (first, second)
+                    )
+                    removed.add(loser)
+                    support.loc[loser] = False
+                    reasons[loser] = {
+                        "selector": type(self).__name__,
+                        "reason": f"Highly correlated (rho={value:.3f}) with {winner!r}",
+                    }
+                    if loser == first:
+                        break
+        self._finish_fit(
+            support,
+            scores=scores,
+            reasons=reasons,
+            statistics={
                 "total_features": len(X.columns),
-                "removed_features": 0,
-                "selected_features": len(X.columns),
+                "numeric_features": numeric.shape[1],
+                "selected_features": int(support.sum()),
+                "removed_features": len(removed),
                 "threshold": self.threshold,
-            }
-
-            return
-
-        #######################################################################
-        # Spearman correlation
-        #######################################################################
-
-        corr = (
-            numeric.corr(
-                method="spearman",
-            )
-            .abs()
+            },
         )
+        return self
 
-        #######################################################################
-        # Feature quality
-        #
-        # Higher score = better feature
-        #######################################################################
-
-        variance = numeric.var(
-            ddof=0,
-        )
-
-        missing = numeric.isna().mean()
-
-        quality = (
-
-            variance.rank(
-                ascending=False,
-            )
-
-            +
-
-            missing.rank(
-                ascending=True,
-            )
-
-        )
-
-        #######################################################################
-        # Greedy elimination
-        #######################################################################
-
-        columns = corr.columns.tolist()
-
-        removed = set()
-
-        for i in range(len(columns)):
-
-            f1 = columns[i]
-
-            if f1 in removed:
-                continue
-
-            for j in range(i + 1, len(columns)):
-
-                f2 = columns[j]
-
-                if f2 in removed:
-                    continue
-
-                r = corr.loc[f1, f2]
-
-                self.feature_scores[
-                    f"{f1}|{f2}"
-                ] = float(r)
-
-                if r <= self.threshold:
-                    continue
-
-                ###############################################################
-                # Remove lower-quality feature
-                ###############################################################
-
-                if quality.loc[f1] >= quality.loc[f2]:
-
-                    loser = f2
-
-                    winner = f1
-
-                else:
-
-                    loser = f1
-
-                    winner = f2
-
-                removed.add(loser)
-
-                support.loc[loser] = False
-
-                self.removal_reasons[loser] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        (
-                            f"Highly correlated "
-                            f"(ρ={r:.3f}) "
-                            f"with '{winner}'"
-                        ),
-                }
-
-        #######################################################################
-        # Save mask
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-
-        self.statistics = {
-
-            "total_features":
-                len(X.columns),
-
-            "numeric_features":
-                numeric.shape[1],
-
-            "removed_features":
-                len(removed),
-
-            "selected_features":
-                int(support.sum()),
-
-            "threshold":
-                self.threshold,
-        }
-
-###############################################################################
-# Mutual Information Selector
-###############################################################################
 
 class MutualInformationSelector(BaseFeatureSelector):
-    """
-    Supervised feature selector based on Mutual Information.
+    """Select numeric features using supervised mutual information."""
 
-    Features are retained when
-
-        MI >= min_score
-
-    and optionally
-
-        Top-K highest MI features.
-    """
+    selector_key = "mutual_information"
 
     def __init__(
         self,
-        task: str = "regression",
+        task: PredictionTask = "regression",
         min_score: float = 0.0,
         top_k: int | None = None,
         random_state: int = 42,
-    ):
-
-        super().__init__()
-
-        if task not in (
-            "regression",
-            "classification",
-        ):
-            raise ValueError(
-                "task must be "
-                "'regression' or 'classification'."
-            )
-
-        self.task = task
-
-        self.min_score = min_score
-
-        self.top_k = top_k
-
-        self.random_state = random_state
-
-    ###########################################################################
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y,
     ) -> None:
+        super().__init__()
+        self.task = _validate_task(task)
+        self.min_score = _finite_non_negative("min_score", min_score)
+        self.top_k = _positive_integer_or_none("top_k", top_k)
+        self.random_state = int(random_state)
 
-        if y is None:
-            raise ValueError(
-                "MutualInformationSelector requires target y."
-            )
-
-        #######################################################################
-        # Numeric features only
-        #######################################################################
-
-        numeric = X.select_dtypes(
-            include=np.number,
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        self._start_fit(X)
+        numeric, target = _numeric_training_data(X, y)
+        estimator = (
+            mutual_info_regression
+            if self.task == "regression"
+            else mutual_info_classif
         )
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Compute MI
-        #######################################################################
-
-        if self.task == "regression":
-
-            scores = mutual_info_regression(
-                numeric,
-                y,
-                random_state=self.random_state,
-            )
-
-        else:
-
-            scores = mutual_info_classif(
-                numeric,
-                y,
-                random_state=self.random_state,
-            )
-
-        mi = pd.Series(
+        values = estimator(numeric, target, random_state=self.random_state)
+        scores = pd.Series(values, index=numeric.columns, dtype=np.float32)
+        support, reasons = _score_decision(
+            X,
             scores,
-            index=numeric.columns,
-            dtype=np.float32,
+            min_score=self.min_score,
+            top_k=self.top_k,
+            selector_name=type(self).__name__,
+            score_label="Mutual information",
         )
-
-        #######################################################################
-        # Store scores
-        #######################################################################
-
-        self.feature_scores.update(
-            mi.to_dict()
+        self._finish_fit(
+            support,
+            scores={feature: float(scores.get(feature, 0.0)) for feature in X.columns},
+            reasons=reasons,
+            statistics={
+                "task": self.task,
+                "numeric_features": numeric.shape[1],
+                "training_rows": len(numeric),
+                "selected_features": int(support.sum()),
+                "removed_features": int((~support).sum()),
+                "minimum_score": self.min_score,
+                "top_k": self.top_k,
+                "maximum_score": float(scores.max()),
+                "average_score": float(scores.mean()),
+            },
         )
+        return self
 
-        #######################################################################
-        # Minimum score filter
-        #######################################################################
 
-        for feature, score in mi.items():
+def _xgboost_estimator(task: PredictionTask, **parameters: Any) -> Any:
+    try:
+        module = importlib.import_module("xgboost")
+    except ImportError as cause:
+        raise ImportError(
+            "XGBoostImportanceSelector requires the optional 'xgboost' package."
+        ) from cause
+    estimator = module.XGBRegressor if task == "regression" else module.XGBClassifier
+    return estimator(**parameters)
 
-            if score < self.min_score:
-
-                support.loc[feature] = False
-
-                self.removal_reasons[feature] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        (
-                            f"Mutual information "
-                            f"({score:.6f}) "
-                            f"< minimum "
-                            f"({self.min_score:.6f})"
-                        ),
-                }
-
-        #######################################################################
-        # Top-K filter
-        #######################################################################
-
-        if self.top_k is not None:
-
-            ranked = (
-                mi.sort_values(
-                    ascending=False,
-                )
-            )
-
-            keep = set(
-                ranked.iloc[: self.top_k].index
-            )
-
-            for feature in numeric.columns:
-
-                if feature not in keep:
-
-                    support.loc[feature] = False
-
-                    if feature not in self.removal_reasons:
-
-                        self.removal_reasons[feature] = {
-
-                            "selector":
-                                self.__class__.__name__,
-
-                            "reason":
-                                (
-                                    "Outside Top-"
-                                    f"{self.top_k}"
-                                ),
-                        }
-
-        #######################################################################
-        # Non-numeric features
-        #######################################################################
-
-        for feature in X.columns:
-
-            if feature not in numeric.columns:
-
-                support.loc[feature] = False
-
-                self.feature_scores[feature] = 0.0
-
-                self.removal_reasons[feature] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        "Non-numeric feature",
-                }
-
-        #######################################################################
-        # Save mask
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-
-        self.statistics = {
-
-            "task":
-                self.task,
-
-            "numeric_features":
-                numeric.shape[1],
-
-            "selected_features":
-                int(support.sum()),
-
-            "removed_features":
-                int((~support).sum()),
-
-            "minimum_score":
-                self.min_score,
-
-            "top_k":
-                self.top_k,
-
-            "maximum_score":
-                float(mi.max()),
-
-            "average_score":
-                float(mi.mean()),
-        }
-
-###############################################################################
-# XGBoost Importance Selector
-###############################################################################
 
 class XGBoostImportanceSelector(BaseFeatureSelector):
-    """
-    Embedded feature selector based on XGBoost feature importance.
-    """
+    """Select numeric features from lazily loaded XGBoost importances."""
+
+    selector_key = "xgboost"
 
     def __init__(
         self,
-        task: str = "regression",
+        task: PredictionTask = "regression",
         importance_type: str = "gain",
         min_score: float = 0.0,
         top_k: int | None = None,
@@ -1126,272 +859,100 @@ class XGBoostImportanceSelector(BaseFeatureSelector):
         subsample: float = 0.8,
         colsample_bytree: float = 0.8,
         n_jobs: int = -1,
-    ):
-
-        super().__init__()
-
-        self.task = task
-
-        self.importance_type = importance_type
-
-        self.min_score = min_score
-
-        self.top_k = top_k
-
-        self.random_state = random_state
-
-        self.n_estimators = n_estimators
-
-        self.max_depth = max_depth
-
-        self.learning_rate = learning_rate
-
-        self.subsample = subsample
-
-        self.colsample_bytree = colsample_bytree
-
-        self.n_jobs = n_jobs
-
-    ###########################################################################
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y: pd.Series,
     ) -> None:
-
-        if y is None:
-            raise ValueError(
-                "XGBoostImportanceSelector requires target y."
-            )
-
-        #######################################################################
-        # Numeric features
-        #######################################################################
-
-        numeric = X.select_dtypes(
-            include=np.number,
-        )
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Remove rows containing NaN
-        #######################################################################
-
-        valid_rows = (
-            numeric.notna().all(axis=1)
-        )
-
-        X_train = numeric.loc[valid_rows]
-
-        y_train = pd.Series(y).loc[valid_rows]
-
-        #######################################################################
-        # Train model
-        #######################################################################
-
-        if self.task == "regression":
-
-            model = XGBRegressor(
-
-                random_state=self.random_state,
-
-                n_estimators=self.n_estimators,
-
-                max_depth=self.max_depth,
-
-                learning_rate=self.learning_rate,
-
-                subsample=self.subsample,
-
-                colsample_bytree=self.colsample_bytree,
-
-                importance_type=self.importance_type,
-
-                n_jobs=self.n_jobs,
-            )
-
-        else:
-
-            model = XGBClassifier(
-
-                random_state=self.random_state,
-
-                n_estimators=self.n_estimators,
-
-                max_depth=self.max_depth,
-
-                learning_rate=self.learning_rate,
-
-                subsample=self.subsample,
-
-                colsample_bytree=self.colsample_bytree,
-
-                importance_type=self.importance_type,
-
-                n_jobs=self.n_jobs,
-            )
-
-        model.fit(
-            X_train,
-            y_train,
-        )
-
-        #######################################################################
-        # Importance
-        #######################################################################
-
-        importance = pd.Series(
-
-            model.feature_importances_,
-
-            index=numeric.columns,
-
-            dtype=np.float32,
-
-        )
-
-        self.feature_scores.update(
-            importance.to_dict()
-        )
-
-        #######################################################################
-        # Minimum score
-        #######################################################################
-
-        for feature, score in importance.items():
-
-            if score < self.min_score:
-
-                support.loc[feature] = False
-
-                self.removal_reasons[feature] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        (
-                            f"Importance ({score:.6f}) "
-                            f"< minimum "
-                            f"({self.min_score:.6f})"
-                        ),
-                }
-
-        #######################################################################
-        # Top-K
-        #######################################################################
-
-        if self.top_k is not None:
-
-            keep = set(
-
-                importance.sort_values(
-                    ascending=False,
-                ).iloc[: self.top_k].index
-
-            )
-
-            for feature in numeric.columns:
-
-                if feature not in keep:
-
-                    support.loc[feature] = False
-
-                    if feature not in self.removal_reasons:
-
-                        self.removal_reasons[feature] = {
-
-                            "selector":
-                                self.__class__.__name__,
-
-                            "reason":
-                                (
-                                    f"Outside Top-{self.top_k}"
-                                ),
-                        }
-
-        #######################################################################
-        # Non-numeric features
-        #######################################################################
-
-        for feature in X.columns:
-
-            if feature not in numeric.columns:
-
-                support.loc[feature] = False
-
-                self.feature_scores[feature] = 0.0
-
-                self.removal_reasons[feature] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        "Non-numeric feature",
-                }
-
-        #######################################################################
-        # Save support
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-
-        self.statistics = {
-
-            "task":
-                self.task,
-
-            "importance_type":
-                self.importance_type,
-
-            "numeric_features":
-                numeric.shape[1],
-
-            "selected_features":
-                int(support.sum()),
-
-            "removed_features":
-                int((~support).sum()),
-
-            "minimum_score":
-                self.min_score,
-
-            "top_k":
-                self.top_k,
-
-            "maximum_importance":
-                float(importance.max()),
-
-            "average_importance":
-                float(importance.mean()),
+        super().__init__()
+        self.task = _validate_task(task)
+        if importance_type not in (
+            "gain",
+            "weight",
+            "cover",
+            "total_gain",
+            "total_cover",
+        ):
+            raise ValueError("importance_type is unsupported.")
+        self.importance_type = importance_type
+        self.min_score = _finite_non_negative("min_score", min_score)
+        self.top_k = _positive_integer_or_none("top_k", top_k)
+        if n_estimators <= 0 or max_depth <= 0:
+            raise ValueError("n_estimators and max_depth must be positive.")
+        if learning_rate <= 0.0 or not 0.0 < subsample <= 1.0:
+            raise ValueError("learning_rate and subsample are invalid.")
+        if not 0.0 < colsample_bytree <= 1.0:
+            raise ValueError("colsample_bytree must be in (0, 1].")
+        if n_jobs == 0 or n_jobs < -1:
+            raise ValueError("n_jobs must be -1 or positive.")
+        self.random_state = int(random_state)
+        self.n_estimators = int(n_estimators)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.subsample = float(subsample)
+        self.colsample_bytree = float(colsample_bytree)
+        self.n_jobs = int(n_jobs)
+        self.model_: Any = None
+
+    def _model_parameters(self) -> dict[str, Any]:
+        return {
+            "random_state": self.random_state,
+            "n_estimators": self.n_estimators,
+            "max_depth": self.max_depth,
+            "learning_rate": self.learning_rate,
+            "subsample": self.subsample,
+            "colsample_bytree": self.colsample_bytree,
+            "importance_type": self.importance_type,
+            "n_jobs": self.n_jobs,
         }
 
-###############################################################################
-# SHAP Feature Selector
-###############################################################################
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        self._start_fit(X)
+        self.model_ = None
+        numeric, target = _numeric_training_data(X, y)
+        model = _xgboost_estimator(self.task, **self._model_parameters())
+        model.fit(numeric, target)
+        self.model_ = model
+        scores = pd.Series(
+            np.asarray(model.feature_importances_, dtype=np.float64),
+            index=numeric.columns,
+            dtype=np.float32,
+        )
+        support, reasons = _score_decision(
+            X,
+            scores,
+            min_score=self.min_score,
+            top_k=self.top_k,
+            selector_name=type(self).__name__,
+            score_label="Importance",
+        )
+        self._finish_fit(
+            support,
+            scores={feature: float(scores.get(feature, 0.0)) for feature in X.columns},
+            reasons=reasons,
+            statistics={
+                "task": self.task,
+                "importance_type": self.importance_type,
+                "numeric_features": numeric.shape[1],
+                "training_rows": len(numeric),
+                "selected_features": int(support.sum()),
+                "removed_features": int((~support).sum()),
+                "minimum_score": self.min_score,
+                "top_k": self.top_k,
+                "maximum_importance": float(scores.max()),
+                "average_importance": float(scores.mean()),
+            },
+        )
+        return self
 
-class SHAPSelector(BaseFeatureSelector):
-    """
-    Feature selector based on mean absolute SHAP values.
-    """
+
+class SHAPSelector(XGBoostImportanceSelector):
+    """Select features by mean absolute SHAP contribution."""
+
+    selector_key = "shap"
 
     def __init__(
         self,
-        task: str = "regression",
+        task: PredictionTask = "regression",
         min_score: float = 0.0,
         top_k: int | None = None,
-        sample_size: int = 10000,
+        sample_size: int = 10_000,
         random_state: int = 42,
         n_estimators: int = 300,
         max_depth: int = 6,
@@ -1399,496 +960,177 @@ class SHAPSelector(BaseFeatureSelector):
         subsample: float = 0.8,
         colsample_bytree: float = 0.8,
         n_jobs: int = -1,
-    ):
-
-        super().__init__()
-
-        self.task = task
-
-        self.min_score = min_score
-
-        self.top_k = top_k
-
+    ) -> None:
+        super().__init__(
+            task=task,
+            importance_type="gain",
+            min_score=min_score,
+            top_k=top_k,
+            random_state=random_state,
+            n_estimators=n_estimators,
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            subsample=subsample,
+            colsample_bytree=colsample_bytree,
+            n_jobs=n_jobs,
+        )
+        if not isinstance(sample_size, int) or isinstance(sample_size, bool) or sample_size <= 0:
+            raise ValueError("sample_size must be a positive integer.")
         self.sample_size = sample_size
 
-        self.random_state = random_state
+    @staticmethod
+    def _mean_absolute_shap(values: Any, feature_count: int) -> np.ndarray:
+        if isinstance(values, list):
+            arrays = [np.asarray(value, dtype=np.float64) for value in values]
+            return np.mean(np.abs(np.stack(arrays)), axis=(0, 1))
+        array = np.asarray(getattr(values, "values", values), dtype=np.float64)
+        if array.ndim == 2:
+            return np.mean(np.abs(array), axis=0)
+        axes = [axis for axis, size in enumerate(array.shape) if size == feature_count]
+        if not axes:
+            raise ValueError("SHAP output does not contain the feature dimension.")
+        feature_axis = axes[-1]
+        array = np.moveaxis(array, feature_axis, -1)
+        return np.mean(np.abs(array), axis=tuple(range(array.ndim - 1)))
 
-        self.n_estimators = n_estimators
-
-        self.max_depth = max_depth
-
-        self.learning_rate = learning_rate
-
-        self.subsample = subsample
-
-        self.colsample_bytree = colsample_bytree
-
-        self.n_jobs = n_jobs
-
-    ###########################################################################
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y,
-    ) -> None:
-
-        if y is None:
-            raise ValueError(
-                "SHAPSelector requires target y."
-            )
-
-        #######################################################################
-        # Numeric features
-        #######################################################################
-
-        numeric = X.select_dtypes(
-            include=np.number,
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        self._start_fit(X)
+        self.model_ = None
+        try:
+            shap_module = importlib.import_module("shap")
+        except ImportError as cause:
+            raise ImportError(
+                "SHAPSelector requires the optional 'shap' package."
+            ) from cause
+        numeric, target = _numeric_training_data(X, y)
+        if len(numeric) > self.sample_size:
+            numeric = numeric.sample(self.sample_size, random_state=self.random_state)
+            target = target.loc[numeric.index]
+        parameters = self._model_parameters()
+        parameters.pop("importance_type", None)
+        model = _xgboost_estimator(self.task, **parameters)
+        model.fit(numeric, target)
+        self.model_ = model
+        explainer = shap_module.TreeExplainer(model)
+        shap_values = explainer.shap_values(numeric)
+        importance = self._mean_absolute_shap(shap_values, numeric.shape[1])
+        scores = pd.Series(importance, index=numeric.columns, dtype=np.float32)
+        support, reasons = _score_decision(
+            X,
+            scores,
+            min_score=self.min_score,
+            top_k=self.top_k,
+            selector_name=type(self).__name__,
+            score_label="Mean absolute SHAP",
         )
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
+        self._finish_fit(
+            support,
+            scores={feature: float(scores.get(feature, 0.0)) for feature in X.columns},
+            reasons=reasons,
+            statistics={
+                "task": self.task,
+                "sample_size": len(numeric),
+                "numeric_features": numeric.shape[1],
+                "selected_features": int(support.sum()),
+                "removed_features": int((~support).sum()),
+                "minimum_score": self.min_score,
+                "top_k": self.top_k,
+                "maximum_shap": float(scores.max()),
+                "average_shap": float(scores.mean()),
+            },
         )
+        return self
 
-        #######################################################################
-        # Remove NaN rows
-        #######################################################################
-
-        valid_rows = numeric.notna().all(axis=1)
-
-        X_train = numeric.loc[valid_rows]
-
-        y_train = pd.Series(y).loc[valid_rows]
-
-        #######################################################################
-        # Optional sampling
-        #######################################################################
-
-        if len(X_train) > self.sample_size:
-
-            X_train = X_train.sample(
-                self.sample_size,
-                random_state=self.random_state,
-            )
-
-            y_train = y_train.loc[X_train.index]
-
-        #######################################################################
-        # Train XGBoost
-        #######################################################################
-
-        if self.task == "regression":
-
-            model = XGBRegressor(
-
-                random_state=self.random_state,
-
-                n_estimators=self.n_estimators,
-
-                max_depth=self.max_depth,
-
-                learning_rate=self.learning_rate,
-
-                subsample=self.subsample,
-
-                colsample_bytree=self.colsample_bytree,
-
-                n_jobs=self.n_jobs,
-            )
-
-        else:
-
-            model = XGBClassifier(
-
-                random_state=self.random_state,
-
-                n_estimators=self.n_estimators,
-
-                max_depth=self.max_depth,
-
-                learning_rate=self.learning_rate,
-
-                subsample=self.subsample,
-
-                colsample_bytree=self.colsample_bytree,
-
-                n_jobs=self.n_jobs,
-            )
-
-        model.fit(
-            X_train,
-            y_train,
-        )
-
-        #######################################################################
-        # SHAP values
-        #######################################################################
-
-        explainer = shap.TreeExplainer(
-            model,
-        )
-
-        shap_values = explainer.shap_values(
-            X_train,
-        )
-
-        #######################################################################
-        # Classification compatibility
-        #######################################################################
-
-        if isinstance(shap_values, list):
-
-            shap_values = shap_values[1]
-
-        #######################################################################
-        # Global importance
-        #######################################################################
-
-        importance = pd.Series(
-
-            np.abs(shap_values).mean(axis=0),
-
-            index=X_train.columns,
-
-            dtype=np.float32,
-
-        )
-
-        self.feature_scores.update(
-            importance.to_dict()
-        )
-
-        #######################################################################
-        # Minimum score
-        #######################################################################
-
-        for feature, score in importance.items():
-
-            if score < self.min_score:
-
-                support.loc[feature] = False
-
-                self.removal_reasons[feature] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        (
-                            f"SHAP ({score:.6f}) "
-                            f"< minimum "
-                            f"({self.min_score:.6f})"
-                        ),
-                }
-
-        #######################################################################
-        # Top-K
-        #######################################################################
-
-        if self.top_k is not None:
-
-            keep = set(
-
-                importance
-                .sort_values(
-                    ascending=False,
-                )
-                .iloc[: self.top_k]
-                .index
-
-            )
-
-            for feature in importance.index:
-
-                if feature not in keep:
-
-                    support.loc[feature] = False
-
-                    if feature not in self.removal_reasons:
-
-                        self.removal_reasons[feature] = {
-
-                            "selector":
-                                self.__class__.__name__,
-
-                            "reason":
-                                (
-                                    f"Outside Top-{self.top_k}"
-                                ),
-                        }
-
-        #######################################################################
-        # Non-numeric features
-        #######################################################################
-
-        for feature in X.columns:
-
-            if feature not in importance.index:
-
-                support.loc[feature] = False
-
-                self.feature_scores[feature] = 0.0
-
-                self.removal_reasons[feature] = {
-
-                    "selector":
-                        self.__class__.__name__,
-
-                    "reason":
-                        "Non-numeric feature",
-                }
-
-        #######################################################################
-        # Save support
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-
-        self.statistics = {
-
-            "task":
-                self.task,
-
-            "sample_size":
-                len(X_train),
-
-            "numeric_features":
-                numeric.shape[1],
-
-            "selected_features":
-                int(support.sum()),
-
-            "removed_features":
-                int((~support).sum()),
-
-            "minimum_score":
-                self.min_score,
-
-            "top_k":
-                self.top_k,
-
-            "maximum_shap":
-                float(importance.max()),
-
-            "average_shap":
-                float(importance.mean()),
-        }
-
-###############################################################################
-# Ensemble Feature Selector
-###############################################################################
 
 class EnsembleFeatureSelector(BaseFeatureSelector):
-    """
-    Ensemble feature selector.
+    """Combine normalized scores from preceding fitted selector instances."""
 
-    Combines the normalized scores produced by multiple supervised
-    feature selectors into a single consensus score.
-
-    Supported selectors
-    -------------------
-    - MutualInformationSelector
-    - XGBoostImportanceSelector
-    - SHAPSelector
-    """
+    selector_key = "ensemble"
 
     def __init__(
         self,
-        weights: dict[str, float],
+        weights: Mapping[str, float],
         min_score: float = 0.30,
         top_k: int | None = None,
-    ):
-
+    ) -> None:
         super().__init__()
+        normalized = {
+            str(key): _finite_non_negative(f"weights[{key!r}]", value)
+            for key, value in dict(weights).items()
+        }
+        if not normalized or sum(normalized.values()) <= 0.0:
+            raise ValueError("weights must contain at least one positive value.")
+        if "ensemble" in normalized or any(key not in KNOWN_SELECTORS for key in normalized):
+            raise ValueError("weights contains an unsupported selector key.")
+        self.weights = MappingProxyType(normalized)
+        self.min_score = _finite_non_negative("min_score", min_score)
+        if self.min_score > 1.0:
+            raise ValueError("min_score must be in [0, 1].")
+        self.top_k = _positive_integer_or_none("top_k", top_k)
+        self._sources: dict[str, BaseFeatureSelector] = {}
 
-        self.weights = weights
-
-        self.min_score = min_score
-
-        self.top_k = top_k
+    def bind_sources(self, selectors: Mapping[str, BaseFeatureSelector]) -> None:
+        """Bind preceding pipeline selectors used as score providers."""
+        required = {key for key, weight in self.weights.items() if weight > 0.0}
+        missing = required.difference(selectors)
+        if missing:
+            raise ValueError(
+                f"Ensemble source selectors are missing or out of order: {sorted(missing)}."
+            )
+        self._sources = {key: selectors[key] for key in required}
 
     @staticmethod
     def _normalize_scores(
-        scores: dict[str, float],
+        scores: Mapping[str, float],
         features: pd.Index,
     ) -> pd.Series:
-        """
-        Normalize feature scores into [0,1].
-        """
-
-        series = pd.Series(
-            0.0,
-            index=features,
-            dtype=np.float32,
-        )
-
+        series = pd.Series(0.0, index=features, dtype=np.float32)
         for feature, value in scores.items():
-
-            if feature in series.index:
-
-                series.loc[feature] = float(value)
-
-        minimum = float(series.min())
-
+            if feature in series.index and np.isfinite(value):
+                series.loc[feature] = max(0.0, float(value))
         maximum = float(series.max())
+        return series if maximum <= 0.0 else (series / maximum).astype(np.float32)
 
-        if maximum == minimum:
-
-            return pd.Series(
-                1.0,
-                index=series.index,
-                dtype=np.float32,
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        del y
+        self._start_fit(X)
+        if not self._sources:
+            raise RuntimeError(
+                "EnsembleFeatureSelector must be bound by FeatureSelectionPipeline."
             )
-
-        return (
-            (series - minimum)
-            /
-            (maximum - minimum)
-        ).astype(np.float32)
-
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y=None,
-        previous_selectors: dict[str, BaseFeatureSelector] | None = None,
-    ) -> None:
-        if previous_selectors is None:
-
-            raise ValueError(
-                "previous_selectors cannot be None."
+        total_weight = sum(
+            weight for key, weight in self.weights.items() if key in self._sources
+        )
+        ensemble = pd.Series(0.0, index=X.columns, dtype=np.float32)
+        for key, selector in self._sources.items():
+            if selector.support_mask is None:
+                raise RuntimeError(f"Ensemble source {key!r} has not been fitted.")
+            ensemble += (
+                self.weights[key]
+                / total_weight
+                * self._normalize_scores(selector.feature_scores, X.columns)
             )
-
-        #######################################################################
-        # Required selectors
-        #######################################################################
-
-        mi_selector = previous_selectors[
-            "MutualInformationSelector"
-        ]
-
-        xgb_selector = previous_selectors[
-            "XGBoostImportanceSelector"
-        ]
-
-        shap_selector = previous_selectors[
-            "SHAPSelector"
-        ]
-
-        #######################################################################
-        # Normalize scores
-        #######################################################################
-
-        mi_scores = self._normalize_scores(
-            mi_selector.feature_scores,
-            X.columns,
+        support, reasons = _score_decision(
+            X,
+            ensemble,
+            min_score=self.min_score,
+            top_k=self.top_k,
+            selector_name=type(self).__name__,
+            score_label="Ensemble score",
         )
-
-        xgb_scores = self._normalize_scores(
-            xgb_selector.feature_scores,
-            X.columns,
+        self._finish_fit(
+            support,
+            scores={str(feature): float(value) for feature, value in ensemble.items()},
+            reasons=reasons,
+            statistics={
+                "selected_features": int(support.sum()),
+                "removed_features": int((~support).sum()),
+                "minimum_score": self.min_score,
+                "top_k": self.top_k,
+                "maximum_score": float(ensemble.max()),
+                "minimum_score_observed": float(ensemble.min()),
+                "average_score": float(ensemble.mean()),
+                "source_selectors": tuple(self._sources),
+            },
         )
-
-        shap_scores = self._normalize_scores(
-            shap_selector.feature_scores,
-            X.columns,
-        )
-
-        #######################################################################
-        # Ensemble score
-        #######################################################################
-
-        ensemble_score = (
-
-            self.weights["mutual_information"]
-            * mi_scores
-            +
-            self.weights["xgboost"]
-            * xgb_scores
-            +
-            self.weights["shap"]
-            * shap_scores
-        )
-
-        #######################################################################
-        # Save feature scores
-        #######################################################################
-
-        self.feature_scores = (
-            ensemble_score.to_dict()
-        )
-
-        #######################################################################
-        # Initial support mask
-        #######################################################################
-
-        support = pd.Series(
-            True,
-            index=X.columns,
-            dtype=bool,
-        )
-
-        #######################################################################
-        # Minimum score threshold
-        #######################################################################
-
-        for feature, score in ensemble_score.items():
-            if score < self.min_score:
-                support.loc[feature] = False
-                self.removal_reasons[feature] = {
-                    "selector": self.__class__.__name__,
-                    "reason":
-                        (
-                            f"Ensemble score "
-                            f"({score:.4f}) "
-                            f"< "
-                            f"{self.min_score:.4f}"
-                        ),
-                }
-
-        #######################################################################
-        # Top-K
-        #######################################################################
-
-        if self.top_k is not None:
-            keep = set(
-                ensemble_score
-                .sort_values(
-                    ascending=False,
-                )
-                .iloc[: self.top_k]
-                .index
-            )
-            for feature in X.columns:
-                if feature not in keep:
-                    support.loc[feature] = False
-                    if feature not in self.removal_reasons:
-                        self.removal_reasons[feature] = {
-                            "selector": self.__class__.__name__,
-                            "reason": f"Outside Top-{self.top_k}",
-                        }
-
-        #######################################################################
-        # Save support mask
-        #######################################################################
-
-        self.support_mask = support
-
-        #######################################################################
-        # Statistics
-        #######################################################################
-        self.statistics = {
-            "selected_features": int(support.sum()),
-            "removed_features": int((~support).sum()),
-            "minimum_score": self.min_score,
-            "top_k": self.top_k,
-            "maximum_score": float(ensemble_score.max()),
-            "minimum_score_observed": float(ensemble_score.min()),
-            "average_score": float(ensemble_score.mean()),
-        }
-
+        return self

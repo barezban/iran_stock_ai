@@ -1,83 +1,55 @@
+"""Point-in-time market context features for a single stock.
+
+The stock frame remains the ordinary :class:`FeaturePipeline` input. Shared
+market data is supplied through :class:`~src.features.base.FeatureContext`, so
+the generator follows the same one-frame contract as every other pipeline
+stage. The context builder records a content fingerprint in ``identity`` to
+make persistent feature-cache reuse safe.
 """
-===============================================================================
-Market Context Features
-===============================================================================
 
-Feature engineering using market-wide information.
-
-This module requires two aligned DataFrames:
-
-1. stock_df
-2. market_df
-
-Design Goals
-------------
-1. Production quality
-2. Fully causal
-3. No look-ahead bias
-4. Configuration-driven
-5. Reusable cache
-6. Compatible with FeaturePipeline
-
-Iterations
-----------
-1. Infrastructure
-2. Market Trend
-3. Relative Strength
-4. Breadth
-5. Liquidity
-6. Market Regime
-7. Market Intelligence
-===============================================================================
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import pandas as pd
+from pandas.api.types import is_numeric_dtype
 
-from config.constants import (
-    CLOSE,
-    VOLUME,
+from config.constants import CLOSE, VOLUME
+from src.core.cache import fingerprint
+
+from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
+from .configuration import (
+    resolve_feature_config,
+    validate_common_config,
+    validate_non_blank,
+    validate_positive_integer,
+    validate_windows,
 )
 
-from .base import FeatureGenerator
 
-###############################################################################
-# Configuration
-###############################################################################
+EPS = 1e-12
+MARKET_FRAME_CONTEXT_KEY = "market_context.frame"
+MARKET_FINGERPRINT_IDENTITY_KEY = "market_context.fingerprint"
 
-@dataclass(slots=True)
+
+@dataclass(frozen=True, slots=True)
 class MarketContextConfig:
-    """
-    Configuration for MarketContextFeatures.
-    """
+    """Configuration and input schema for market-context generation."""
+
     enabled: bool = True
     copy: bool = True
     fillna: bool = False
     dtype: str = "float32"
-
-    ###########################################################################
-    # Market windows
-    ###########################################################################
+    feature_prefix: str = "MarketContext"
 
     trend_windows: tuple[int, ...] = (5, 20)
-
-    ###########################################################################
-    # Feature groups
-    ###########################################################################
-
     include_market_trend: bool = True
     include_relative_strength: bool = True
     include_breadth: bool = True
     include_liquidity: bool = True
     include_regime: bool = True
-
-    ###########################################################################
-    # column names
-    ###########################################################################
-
     market_close_column: str = "TEDPIX_Close"
     equal_weight_column: str = "EqualWeight_Close"
     advance_count_column: str = "AdvanceCount"
@@ -86,337 +58,376 @@ class MarketContextConfig:
     down_volume_column: str = "DownVolume"
     market_turnover_column: str = "MarketTurnover"
     money_flow_column: str = "MoneyFlow"
-
-    ###############################################################################
-    # Liquidity
-    ###############################################################################
-
     liquidity_windows: tuple[int, ...] = (20,)
-
-    ###############################################################################
-    # Market Regime
-    ###############################################################################
-
     regime_window: int = 20
 
-###############################################################################
-# Cache
-###############################################################################
+    def __post_init__(self) -> None:
+        validate_common_config(self)
+        object.__setattr__(
+            self,
+            "trend_windows",
+            validate_windows("trend_windows", self.trend_windows),
+        )
+        object.__setattr__(
+            self,
+            "liquidity_windows",
+            validate_windows("liquidity_windows", self.liquidity_windows),
+        )
+        validate_positive_integer("regime_window", self.regime_window)
+        group_fields = (
+            "include_market_trend",
+            "include_relative_strength",
+            "include_breadth",
+            "include_liquidity",
+            "include_regime",
+        )
+        for name in group_fields:
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be boolean.")
+        if not any(getattr(self, name) for name in group_fields):
+            raise ValueError(
+                "At least one market-context feature group must be enabled."
+            )
 
-@dataclass(slots=True)
+        column_fields = (
+            "market_close_column",
+            "equal_weight_column",
+            "advance_count_column",
+            "decline_count_column",
+            "up_volume_column",
+            "down_volume_column",
+            "market_turnover_column",
+            "money_flow_column",
+        )
+        columns = tuple(
+            validate_non_blank(name, getattr(self, name)) for name in column_fields
+        )
+        if len(set(columns)) != len(columns):
+            raise ValueError("Market context column names must be unique.")
+        for name, column in zip(column_fields, columns):
+            object.__setattr__(self, name, column)
+
+
+@dataclass(frozen=True, slots=True)
 class MarketContextCache:
-    """
-    Cached market and stock series.
-    """
-
-    ###########################################################################
-    # Stock
-    ###########################################################################
+    """Aligned series used during one transform invocation."""
 
     stock_close: pd.Series
+    stock_volume: pd.Series | None
+    market_close: pd.Series | None
+    equal_weight_close: pd.Series | None
+    advance_count: pd.Series | None
+    decline_count: pd.Series | None
+    up_volume: pd.Series | None
+    down_volume: pd.Series | None
+    market_turnover: pd.Series | None
+    money_flow: pd.Series | None
 
-    stock_volume: pd.Series
 
-    ###########################################################################
-    # Market
-    ###########################################################################
+class MarketContextFeatures(BaseFeatureGenerator):
+    """Generate causal stock-relative features from aligned market data."""
 
-    market_close: pd.Series
-
-    equal_weight_close: pd.Series
-
-    advance_count: pd.Series
-
-    decline_count: pd.Series
-
-    up_volume: pd.Series
-
-    down_volume: pd.Series
-
-    market_turnover: pd.Series
-
-    money_flow: pd.Series
-
-    market_value: pd.Series
-
-###############################################################################
-# Feature Generator
-###############################################################################
-
-class MarketContextFeatures(FeatureGenerator):
-    def __init__(
-        self,
-        config: MarketContextConfig | None = None,
-    ) -> None:
-        super().__init__()
-
-        self.config = config or MarketContextConfig()
-
+    def __init__(self, config: MarketContextConfig | None = None) -> None:
+        self._config = resolve_feature_config(config, MarketContextConfig)
+        self.config = self._config
+        super().__init__(
+            FeatureMetadata(
+                name="MarketContextFeatures",
+                category="market_context",
+                version="2.0.0",
+                description="Point-in-time stock-relative market context features.",
+                feature_prefix=self._config.feature_prefix,
+                tags=("market", "relative_strength", "breadth"),
+            ),
+            configuration=self._config,
+        )
         self._feature_columns: list[str] = []
 
-    ###############################################################################
-    # Validation
-    ###############################################################################
+    @staticmethod
+    def build_context(
+        market_df: pd.DataFrame,
+        context: FeatureContext | None = None,
+        *,
+        copy: bool = False,
+    ) -> FeatureContext:
+        """Return a context containing market data and its cache identity.
 
-    def _validate(
+        Existing context dictionaries are copied, so binding market data does
+        not unexpectedly mutate a caller-owned context. With ``copy=False`` the
+        frame is shared for memory efficiency; mutation is still detected by
+        the fingerprint check performed before every transform.
+        """
+        BaseFeatureGenerator._validate_frame_contract(market_df)
+        if context is not None and not isinstance(context, FeatureContext):
+            raise TypeError("context must be FeatureContext when provided.")
+        if not isinstance(copy, bool):
+            raise TypeError("copy must be boolean.")
+        bound = FeatureContext(
+            cache=dict(context.cache) if context is not None else {},
+            metadata=dict(context.metadata) if context is not None else {},
+            identity=dict(context.identity) if context is not None else {},
+        )
+        frame = market_df.copy(deep=True) if copy else market_df
+        bound.cache[MARKET_FRAME_CONTEXT_KEY] = frame
+        bound.identity[MARKET_FINGERPRINT_IDENTITY_KEY] = fingerprint(frame)
+        return bound
+
+    def transform_with_market(
         self,
         stock_df: pd.DataFrame,
         market_df: pd.DataFrame,
-    ) -> None:
-        """
-        Validate inputs.
-        """
+    ) -> pd.DataFrame:
+        """Convenience API for direct use outside :class:`FeaturePipeline`."""
+        return self.transform(stock_df, self.build_context(market_df))
 
-        if len(stock_df) != len(market_df):
-            raise ValueError("stock_df and market_df must have identical lengths.")
+    def validate_context(self, context: FeatureContext) -> None:
+        """Verify market content against identity before any cache lookup."""
+        super().validate_context(context)
+        self._market_frame(context)
 
+    def transform(
+        self,
+        stock_df: pd.DataFrame,
+        context: Optional[FeatureContext] = None,
+    ) -> pd.DataFrame:
+        """Append configured features using market data bound to ``context``."""
+        if not self.enabled:
+            return self.disabled_frame(stock_df)
+        market_df = self._market_frame(context)
+        self._validate(stock_df, market_df)
+        feature_names = self._expected_feature_names()
+        collisions = sorted(set(feature_names).intersection(stock_df.columns))
+        if collisions:
+            raise ValueError(
+                f"Market-context feature columns already exist: {collisions}."
+            )
+
+        source_columns = tuple(stock_df.columns)
+        data = stock_df.copy(deep=True) if self.config.copy else stock_df
+        cache = self._build_cache(stock_df, market_df)
+        self._feature_columns = []
+        self.generated_features = []
+
+        if self.config.include_market_trend:
+            self._market_trend_features(data, cache)
+        if self.config.include_relative_strength:
+            self._relative_strength_features(data, cache)
+        if self.config.include_breadth:
+            self._breadth_features(data, cache)
+        if self.config.include_liquidity:
+            self._liquidity_features(data, cache)
+        if self.config.include_regime:
+            self._market_regime_features(data, cache)
+        self._market_intelligence(data)
+
+        data.loc[:, feature_names] = data.loc[:, feature_names].replace(
+            [np.inf, -np.inf], np.nan
+        )
+        if self.config.fillna:
+            data.loc[:, feature_names] = data.loc[:, feature_names].fillna(0.0)
+        self._feature_columns = list(feature_names)
+        self.generated_features = list(feature_names)
+        return self.finalize_frame(data, source_columns)
+
+    @staticmethod
+    def _market_frame(context: FeatureContext | None) -> pd.DataFrame:
+        if not isinstance(context, FeatureContext):
+            raise TypeError(
+                "MarketContextFeatures requires FeatureContext. Create one with "
+                "MarketContextFeatures.build_context(market_df)."
+            )
+        market_df = context.cache.get(MARKET_FRAME_CONTEXT_KEY)
+        if not isinstance(market_df, pd.DataFrame):
+            raise ValueError(
+                "FeatureContext does not contain a market DataFrame. Use "
+                "MarketContextFeatures.build_context(market_df)."
+            )
+        declared = context.identity.get(MARKET_FINGERPRINT_IDENTITY_KEY)
+        actual = fingerprint(market_df)
+        if not isinstance(declared, str) or declared != actual:
+            raise ValueError(
+                "Market context fingerprint is missing or stale. Rebuild the "
+                "context with MarketContextFeatures.build_context(market_df)."
+            )
+        return market_df
+
+    def _validate(self, stock_df: pd.DataFrame, market_df: pd.DataFrame) -> None:
+        """Validate alignment, configured schema, and numeric input types."""
+        self._validate_frame_contract(stock_df)
+        self._validate_frame_contract(market_df)
         if not stock_df.index.equals(market_df.index):
             raise ValueError("stock_df and market_df must be aligned by index.")
 
-        stock_required = (
-            CLOSE,
-            VOLUME,
-        )
+        stock_required = [CLOSE]
+        if self.config.include_liquidity:
+            stock_required.append(VOLUME)
+        market_required = self._required_market_columns()
+        missing_stock = [column for column in stock_required if column not in stock_df]
+        missing_market = [
+            column for column in market_required if column not in market_df
+        ]
+        if missing_stock:
+            raise KeyError(f"Missing stock columns: {missing_stock}.")
+        if missing_market:
+            raise KeyError(f"Missing market columns: {missing_market}.")
 
-        for column in stock_required:
-            if column not in stock_df.columns:
-                raise KeyError(f"Missing stock column '{column}'.")
+        non_numeric_stock = [
+            column
+            for column in stock_required
+            if not is_numeric_dtype(stock_df[column].dtype)
+        ]
+        non_numeric_market = [
+            column
+            for column in market_required
+            if not is_numeric_dtype(market_df[column].dtype)
+        ]
+        if non_numeric_stock or non_numeric_market:
+            raise TypeError(
+                "Market-context inputs must be numeric; invalid stock columns "
+                f"{non_numeric_stock}, invalid market columns {non_numeric_market}."
+            )
+        if np.isinf(stock_df.loc[:, stock_required].to_numpy(dtype=np.float64)).any():
+            raise ValueError("Market-context stock inputs cannot contain infinity.")
+        if np.isinf(market_df.loc[:, market_required].to_numpy(dtype=np.float64)).any():
+            raise ValueError("Market-context market inputs cannot contain infinity.")
 
-        market_required = (
-            MarketContextConfig.market_close_column,
-            MarketContextConfig.equal_weight_column,
-            MarketContextConfig.advance_count_column,
-            MarketContextConfig.decline_count_column,
-            MarketContextConfig.up_volume_column,
-            MarketContextConfig.down_volume_column,
-            MarketContextConfig.market_turnover_column,
-            MarketContextConfig.money_flow_column,
-        )
-
-        for column in market_required:
-            if column not in market_df.columns:
-                raise KeyError(f"Missing market column '{column}'.")
-
-    ###############################################################################
-    # Cache Builder
-    ###############################################################################
+    def _required_market_columns(self) -> tuple[str, ...]:
+        columns: list[str] = []
+        if (
+            self.config.include_market_trend
+            or self.config.include_relative_strength
+            or self.config.include_regime
+        ):
+            columns.append(self.config.market_close_column)
+        if self.config.include_market_trend or self.config.include_relative_strength:
+            columns.append(self.config.equal_weight_column)
+        if self.config.include_breadth:
+            columns.extend(
+                (
+                    self.config.advance_count_column,
+                    self.config.decline_count_column,
+                    self.config.up_volume_column,
+                    self.config.down_volume_column,
+                )
+            )
+        if self.config.include_liquidity:
+            columns.extend(
+                (
+                    self.config.market_turnover_column,
+                    self.config.money_flow_column,
+                )
+            )
+        return tuple(dict.fromkeys(columns))
 
     def _build_cache(
         self,
         stock_df: pd.DataFrame,
         market_df: pd.DataFrame,
     ) -> MarketContextCache:
+        """Build per-call state without retaining data on the generator."""
         return MarketContextCache(
-            #######################################################################
-            # Stock
-            #######################################################################
             stock_close=stock_df[CLOSE],
-            stock_volume=stock_df[VOLUME],
-            #######################################################################
-            # Market
-            #######################################################################
-            market_close=market_df[MarketContextConfig.market_close_column],
-            equal_weight_close=market_df[MarketContextConfig.equal_weight_column],
-            advance_count=market_df[MarketContextConfig.advance_count_column],
-            decline_count=market_df[MarketContextConfig.decline_count_column],
-            up_volume=market_df[MarketContextConfig.up_volume_column],
-            down_volume=market_df[MarketContextConfig.down_volume_column],
-            market_turnover=market_df[MarketContextConfig.market_turnover_column],
-            money_flow=market_df[MarketContextConfig.money_flow_column],
+            stock_volume=stock_df.get(VOLUME),
+            market_close=market_df.get(self.config.market_close_column),
+            equal_weight_close=market_df.get(self.config.equal_weight_column),
+            advance_count=market_df.get(self.config.advance_count_column),
+            decline_count=market_df.get(self.config.decline_count_column),
+            up_volume=market_df.get(self.config.up_volume_column),
+            down_volume=market_df.get(self.config.down_volume_column),
+            market_turnover=market_df.get(self.config.market_turnover_column),
+            money_flow=market_df.get(self.config.money_flow_column),
         )
 
-    ###############################################################################
-    # Public API
-    ###############################################################################
-
-    def transform(
-        self,
-        stock_df: pd.DataFrame,
-        market_df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        self._validate(
-            stock_df,
-            market_df,
-        )
-
-        data = stock_df.copy() if self.config.copy else stock_df
-
-        cache = self._build_cache(
-            stock_df,
-            market_df,
-        )
-
-        ###########################################################################
-        # Future iterations
-        ###########################################################################
-
+    def _expected_feature_names(self) -> tuple[str, ...]:
+        names: list[str] = []
         if self.config.include_market_trend:
-            data = self._market_trend_features(data, cache)
-
+            names.extend(f"TEDPIXReturn{w}" for w in self.config.trend_windows)
+            names.extend(f"EqualWeightReturn{w}" for w in self.config.trend_windows)
         if self.config.include_relative_strength:
-            data = self._relative_strength_features(data, cache)
-
+            names.extend(f"RelativeReturn{w}" for w in self.config.trend_windows)
+            names.extend(f"RelativeEqualWeight{w}" for w in self.config.trend_windows)
         if self.config.include_breadth:
-            data = self._breadth_features(data, cache)
-
+            names.extend(
+                (
+                    "AdvanceRatio",
+                    "BreadthBalance",
+                    "UpVolumeRatio",
+                    "VolumeBalance",
+                    "BreadthStrength",
+                )
+            )
         if self.config.include_liquidity:
-            data = self._liquidity_features(data, cache)
-
+            for window in self.config.liquidity_windows:
+                names.extend(
+                    (
+                        f"MarketTurnoverZ{window}",
+                        f"MoneyFlowZ{window}",
+                        f"RelativeLiquidity{window}",
+                    )
+                )
         if self.config.include_regime:
-            data = self._market_regime_features(data, cache)
-
-        data = self._market_intelligence(data, cache)
-
-        if self.config.fillna:
-            data = self._fill_missing(data)
-
-        return data
-
-    ###############################################################################
-    # Utilities
-    ###############################################################################
-
-    @staticmethod
-    def _fill_missing(
-        df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        return df.replace(
-            [np.inf, -np.inf],
-            np.nan,
-        )
+            names.extend(
+                (
+                    "MarketTrendStrength",
+                    "MarketVolatility",
+                    "BullMarketProbability",
+                    "BearMarketProbability",
+                    "SidewaysMarketProbability",
+                )
+            )
+        if self.config.include_relative_strength:
+            names.append("RelativeStrengthScore")
+        if self.config.include_liquidity:
+            names.append("LiquidityLeadershipScore")
+        if self.config.include_breadth and self.config.include_regime:
+            names.append("MarketParticipationScore")
+        if self.config.include_relative_strength and self.config.include_regime:
+            names.extend(("MarketOpportunityScore", "DefensiveStrengthScore"))
+        return tuple(names)
 
     @staticmethod
-    def _rolling_return(
-        series: pd.Series,
-        window: int,
-        log: bool = False,
-    ) -> pd.Series:
-        """
-        Compute causal percentage return over a rolling window.
+    def _required(series: pd.Series | None, name: str) -> pd.Series:
+        if series is None:
+            raise RuntimeError(f"Validated market-context series {name!r} is absent.")
+        return series
 
-        Parameters
-        ----------
-        series
-            Price series.
-
-        window
-            Return horizon.
-
-        Returns
-        -------
-        Percentage return expressed as a decimal.
-
-        Example
-        -------
-        Close(t) / Close(t-window) - 1
-        """
-
-        if log:
-            return np.log(series / series.shift(window)).astype(np.float32)
-
-        return series.pct_change(window).astype(np.float32)
+    @staticmethod
+    def _rolling_return(series: pd.Series, window: int) -> pd.Series:
+        return series.pct_change(window, fill_method=None).astype(np.float32)
 
     @staticmethod
     def _relative_return(
         stock_return: pd.Series,
         benchmark_return: pd.Series,
     ) -> pd.Series:
-        """
-        Compute normalized relative return.
-
-        Positive values indicate that the stock outperformed the benchmark.
-
-        Formula
-        -------
-        (1 + Rs) / (1 + Rm) - 1
-
-        where
-
-        Rs = stock return
-
-        Rm = benchmark return
-        """
-
-        return (((1.0 + stock_return) / (1.0 + benchmark_return + 1e-12)) - 1.0).astype(
-            np.float32
+        denominator = (1.0 + benchmark_return).where(
+            (1.0 + benchmark_return).abs().gt(EPS)
         )
+        return ((1.0 + stock_return) / denominator - 1.0).astype(np.float32)
 
     @staticmethod
-    def _safe_divide(
-        numerator: pd.Series,
-        denominator: pd.Series,
-    ) -> pd.Series:
-        """
-        Safe element-wise division.
-        """
-        return (numerator / (denominator + 1e-12)).astype(np.float32)
+    def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+        valid = denominator.where(denominator.abs().gt(EPS))
+        return numerator.div(valid).astype(np.float32)
 
-    @staticmethod
+    @classmethod
     def _balance_ratio(
+        cls,
         positive: pd.Series,
         negative: pd.Series,
     ) -> pd.Series:
-        """
-        Compute a normalized balance score in [-1, 1].
-
-        +1 : all positive
-         0 : balanced
-        -1 : all negative
-        """
-
-        return ((positive - negative) / (positive + negative + 1e-12)).astype(
-            np.float32
-        )
+        return cls._safe_divide(positive - negative, positive + negative)
 
     @staticmethod
-    def _rolling_zscore(
-        series: pd.Series,
-        window: int,
-    ) -> pd.Series:
-        """
-        Rolling causal z-score.
-
-        z = (x - rolling_mean) / rolling_std
-        """
-
-        mean = series.rolling(window).mean()
-
-        std = series.rolling(window).std()
-
-        return ((series - mean) / (std + 1e-12)).astype(np.float32)
+    def _rolling_zscore(series: pd.Series, window: int) -> pd.Series:
+        mean = series.rolling(window, min_periods=window).mean()
+        std = series.rolling(window, min_periods=window).std(ddof=0)
+        return ((series - mean) / std.where(std.gt(EPS))).astype(np.float32)
 
     @staticmethod
-    def _rolling_volatility(
-        returns: pd.Series,
-        window: int,
-    ) -> pd.Series:
-        """
-        Causal rolling volatility computed as the rolling standard
-        deviation of returns.
-        """
-        return returns.rolling(window).std().astype(np.float32)
-
-    @staticmethod
-    def _sigmoid(
-        x: pd.Series,
-    ) -> pd.Series:
-        """
-        Smoothly map values to [0, 1].
-        """
-        return (1.0 / (1.0 + np.exp(-x))).astype(np.float32)
-
-    @staticmethod
-    def _rolling_correlation(
-        x: pd.Series,
-        y: pd.Series,
-        window: int,
-    ) -> pd.Series:
-        """
-        Compute the causal rolling Pearson correlation
-        between two series.
-        """
-
-        return x.rolling(window).corr(y).astype(np.float32)
+    def _sigmoid(series: pd.Series) -> pd.Series:
+        bounded = series.clip(-30.0, 30.0)
+        return (1.0 / (1.0 + np.exp(-bounded))).astype(np.float32)
 
     @staticmethod
     def _clamp(
@@ -424,533 +435,234 @@ class MarketContextFeatures(FeatureGenerator):
         lower: float = -1.0,
         upper: float = 1.0,
     ) -> pd.Series:
-        """
-        Clamp values into a fixed interval.
-        """
-
         return series.clip(lower, upper).astype(np.float32)
-
-    ###############################################################################
-    # Iteration 2
-    # Market Trend Features
-    ###############################################################################
 
     def _market_trend_features(
         self,
         df: pd.DataFrame,
         cache: MarketContextCache,
-    ) -> pd.DataFrame:
-        """
-        Generate market trend features.
-
-        Produced Features
-        -----------------
-        TEDPIXReturn5
-
-        TEDPIXReturn20
-
-        EqualWeightReturn5
-
-        EqualWeightReturn20
-        """
-
-        ###########################################################################
-        # TEDPIX
-        ###########################################################################
-
+    ) -> None:
+        market = self._required(cache.market_close, "market_close")
+        equal_weight = self._required(cache.equal_weight_close, "equal_weight_close")
         for window in self.config.trend_windows:
-            df[f"TEDPIXReturn{window}"] = self._rolling_return(
-                cache.market_close,
-                window,
+            self.add_feature(
+                df=df,
+                name=f"TEDPIXReturn{window}",
+                values=pd.Series(self._rolling_return(market, window), index=df.index),
             )
-
-        ###########################################################################
-        # Equal Weight Index
-        ###########################################################################
-
-        for window in self.config.trend_windows:
-            df[f"EqualWeightReturn{window}"] = self._rolling_return(
-                cache.equal_weight_close,
-                window,
+            self.add_feature(
+                df=df,
+                name=f"EqualWeightReturn{window}",
+                values=pd.Series(
+                    self._rolling_return(equal_weight, window), index=df.index
+                ),
             )
-
-        ###########################################################################
-        # Register features
-        ###########################################################################
-
-        self._feature_columns.extend(
-            [f"TEDPIXReturn{w}" for w in self.config.trend_windows]
-            + [f"EqualWeightReturn{w}" for w in self.config.trend_windows]
-        )
-
-        return df
-
-    ###############################################################################
-    # Iteration 3
-    # Relative Strength Features
-    ###############################################################################
 
     def _relative_strength_features(
         self,
         df: pd.DataFrame,
         cache: MarketContextCache,
-    ) -> pd.DataFrame:
-        """
-        Generate relative-strength features.
-
-        Produced Features
-        -----------------
-        RelativeReturn5
-
-        RelativeReturn20
-
-        RelativeEqualWeight5
-
-        RelativeEqualWeight20
-        """
-
+    ) -> None:
+        market = self._required(cache.market_close, "market_close")
+        equal_weight = self._required(cache.equal_weight_close, "equal_weight_close")
         for window in self.config.trend_windows:
-            #######################################################################
-            # Stock return
-            #######################################################################
-
-            stock_return = self._rolling_return(
-                cache.stock_close,
-                window,
+            stock_return = self._rolling_return(cache.stock_close, window)
+            self.add_feature(
+                df=df,
+                name=f"RelativeReturn{window}",
+                values=pd.Series(
+                    self._relative_return(
+                        stock_return, self._rolling_return(market, window)
+                    ),
+                    index=df.index,
+                ),
             )
-
-            #######################################################################
-            # TEDPIX return
-            #######################################################################
-
-            market_return = self._rolling_return(
-                cache.market_close,
-                window,
+            self.add_feature(
+                df=df,
+                name=f"RelativeEqualWeight{window}",
+                values=pd.Series(
+                    self._relative_return(
+                        stock_return, self._rolling_return(equal_weight, window)
+                    ),
+                    index=df.index,
+                ),
             )
-
-            #######################################################################
-            # Equal Weight return
-            #######################################################################
-
-            equal_return = self._rolling_return(
-                cache.equal_weight_close,
-                window,
-            )
-
-            #######################################################################
-            # Relative vs TEDPIX
-            #######################################################################
-
-            df[f"RelativeReturn{window}"] = self._relative_return(
-                stock_return,
-                market_return,
-            )
-
-            #######################################################################
-            # Relative vs Equal Weight
-            #######################################################################
-
-            df[f"RelativeEqualWeight{window}"] = self._relative_return(
-                stock_return,
-                equal_return,
-            )
-
-        ###########################################################################
-        # Register features
-        ###########################################################################
-
-        self._feature_columns.extend(
-            [f"RelativeReturn{w}" for w in self.config.trend_windows]
-            + [f"RelativeEqualWeight{w}" for w in self.config.trend_windows]
-        )
-
-        return df
-
-    ###############################################################################
-    # Iteration 4
-    # Breadth Features
-    ###############################################################################
 
     def _breadth_features(
         self,
         df: pd.DataFrame,
         cache: MarketContextCache,
-    ) -> pd.DataFrame:
-        """
-        Generate market breadth features.
-
-        Produced Features
-        -----------------
-        AdvanceRatio
-
-        BreadthBalance
-
-        UpVolumeRatio
-
-        VolumeBalance
-
-        BreadthStrength
-        """
-
-        ###########################################################################
-        # Total traded symbols
-        ###########################################################################
-
-        total = cache.advance_count + cache.decline_count
-
-        ###########################################################################
-        # 1. Advance Ratio
-        ###########################################################################
-
-        advance_ratio = self._safe_divide(
-            cache.advance_count,
-            total,
+    ) -> None:
+        advances = self._required(cache.advance_count, "advance_count")
+        declines = self._required(cache.decline_count, "decline_count")
+        up_volume = self._required(cache.up_volume, "up_volume")
+        down_volume = self._required(cache.down_volume, "down_volume")
+        self.add_feature(
+            df=df,
+            name="AdvanceRatio",
+            values=pd.Series(
+                self._safe_divide(advances, advances + declines), index=df.index
+            ),
         )
-
-        df["AdvanceRatio"] = advance_ratio
-
-        ###########################################################################
-        # 2. Breadth Balance
-        ###########################################################################
-
-        breadth_balance = self._balance_ratio(
-            cache.advance_count,
-            cache.decline_count,
+        self.add_feature(
+            df=df,
+            name="BreadthBalance",
+            values=pd.Series(self._balance_ratio(advances, declines), index=df.index),
         )
-
-        df["BreadthBalance"] = breadth_balance
-
-        ###########################################################################
-        # 3. Up Volume Ratio
-        ###########################################################################
-
-        total_volume = cache.up_volume + cache.down_volume
-
-        up_volume_ratio = self._safe_divide(
-            cache.up_volume,
-            total_volume,
+        self.add_feature(
+            df=df,
+            name="UpVolumeRatio",
+            values=pd.Series(
+                self._safe_divide(up_volume, up_volume + down_volume), index=df.index
+            ),
         )
-
-        df["UpVolumeRatio"] = up_volume_ratio
-
-        ###########################################################################
-        # 4. Volume Balance
-        ###########################################################################
-
-        volume_balance = self._balance_ratio(
-            cache.up_volume,
-            cache.down_volume,
+        self.add_feature(
+            df=df,
+            name="VolumeBalance",
+            values=pd.Series(
+                self._balance_ratio(up_volume, down_volume), index=df.index
+            ),
         )
-
-        df["VolumeBalance"] = volume_balance
-
-        ###########################################################################
-        # 5. Breadth Strength
-        ###########################################################################
-        #
-        # Strong breadth exists only when
-        # both participation and volume agree.
-        #
-        ###########################################################################
-
-        breadth_strength = breadth_balance * volume_balance
-
-        df["BreadthStrength"] = breadth_strength.astype(np.float32)
-
-        ###########################################################################
-        # Register features
-        ###########################################################################
-
-        self._feature_columns.extend(
-            [
-                "AdvanceRatio",
-                "BreadthBalance",
-                "UpVolumeRatio",
-                "VolumeBalance",
-                "BreadthStrength",
-            ]
+        self.add_feature(
+            df=df,
+            name="BreadthStrength",
+            values=pd.Series(
+                (df["BreadthBalance"] * df["VolumeBalance"]).astype(np.float32),
+                index=df.index,
+            ),
         )
-
-        return df
-
-    ###############################################################################
-    # Iteration 5
-    # Liquidity Features
-    ###############################################################################
 
     def _liquidity_features(
         self,
         df: pd.DataFrame,
         cache: MarketContextCache,
-    ) -> pd.DataFrame:
-        """
-        Generate market liquidity features.
-
-        Produced Features
-        -----------------
-        MarketTurnoverZ20
-
-        MoneyFlowZ20
-
-        RelativeLiquidity20
-        """
-
-        window = self.config.liquidity_windows[0]
-
-        ###########################################################################
-        # 1. Market Turnover Regime
-        ###########################################################################
-
-        turnover_z = self._rolling_zscore(
-            cache.market_turnover,
-            window,
-        )
-
-        df[f"MarketTurnoverZ{window}"] = turnover_z
-
-        ###########################################################################
-        # 2. Money Flow Regime
-        ###########################################################################
-
-        money_flow_z = self._rolling_zscore(
-            cache.money_flow,
-            window,
-        )
-
-        df[f"MoneyFlowZ{window}"] = money_flow_z
-
-        ###########################################################################
-        # 3. Relative Liquidity
-        #
-        # Stock volume relative to market turnover regime.
-        ###########################################################################
-
-        stock_volume_z = self._rolling_zscore(
-            cache.stock_volume,
-            window,
-        )
-
-        relative_liquidity = stock_volume_z - turnover_z
-
-        df[f"RelativeLiquidity{window}"] = relative_liquidity.astype(np.float32)
-
-        ###########################################################################
-        # Register features
-        ###########################################################################
-
-        self._feature_columns.extend(
-            [
-                f"MarketTurnoverZ{window}",
-                f"MoneyFlowZ{window}",
-                f"RelativeLiquidity{window}",
-            ]
-        )
-
-        return df
-
-    ###############################################################################
-    # Iteration 6
-    # Market Regime Features
-    ###############################################################################
+    ) -> None:
+        turnover = self._required(cache.market_turnover, "market_turnover")
+        money_flow = self._required(cache.money_flow, "money_flow")
+        stock_volume = self._required(cache.stock_volume, "stock_volume")
+        for window in self.config.liquidity_windows:
+            turnover_z = self._rolling_zscore(turnover, window)
+            self.add_feature(
+                df=df,
+                name=f"MarketTurnoverZ{window}",
+                values=pd.Series(turnover_z, index=df.index),
+            )
+            self.add_feature(
+                df=df,
+                name=f"MoneyFlowZ{window}",
+                values=pd.Series(
+                    self._rolling_zscore(money_flow, window), index=df.index
+                ),
+            )
+            self.add_feature(
+                df=df,
+                name=f"RelativeLiquidity{window}",
+                values=pd.Series(
+                    (self._rolling_zscore(stock_volume, window) - turnover_z).astype(
+                        np.float32
+                    ),
+                    index=df.index,
+                ),
+            )
 
     def _market_regime_features(
         self,
         df: pd.DataFrame,
         cache: MarketContextCache,
-    ) -> pd.DataFrame:
-        """
-        Generate continuous market regime features.
-
-        Produced Features
-        -----------------
-        MarketTrendStrength
-
-        MarketVolatility
-
-        BullMarketProbability
-
-        BearMarketProbability
-
-        SidewaysMarketProbability
-        """
-
+    ) -> None:
+        market = self._required(cache.market_close, "market_close")
         window = self.config.regime_window
+        daily_return = market.pct_change(fill_method=None)
+        volatility = daily_return.rolling(window, min_periods=window).std(ddof=0)
+        horizon_return = self._rolling_return(market, window)
+        scaled_volatility = volatility * np.sqrt(float(window))
+        raw_strength = horizon_return / scaled_volatility.where(
+            scaled_volatility.gt(EPS)
+        )
+        trend_strength = pd.Series(
+            np.tanh(raw_strength.to_numpy(dtype=np.float64)),
+            index=df.index,
+            dtype=np.float32,
+        )
+        bull = self._sigmoid(3.0 * trend_strength)
+        bear = self._sigmoid(-3.0 * trend_strength)
+        sideways = np.exp(-3.0 * trend_strength.abs()).astype(np.float32)
+        total = bull + bear + sideways
 
-        ###########################################################################
-        # Market Return
-        ###########################################################################
-
-        market_return = self._rolling_return(
-            cache.market_close,
-            window,
+        self.add_feature(
+            df=df,
+            name="MarketTrendStrength",
+            values=pd.Series(trend_strength, index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="MarketVolatility",
+            values=pd.Series(volatility.astype(np.float32), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="BullMarketProbability",
+            values=pd.Series((bull / total).astype(np.float32), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="BearMarketProbability",
+            values=pd.Series((bear / total).astype(np.float32), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="SidewaysMarketProbability",
+            values=pd.Series((sideways / total).astype(np.float32), index=df.index),
         )
 
-        ###########################################################################
-        # Market Volatility
-        ###########################################################################
-
-        market_volatility = self._rolling_volatility(
-            market_return,
-            window,
-        )
-
-        df["MarketVolatility"] = market_volatility
-
-        ###########################################################################
-        # Trend Strength
-        ###########################################################################
-
-        trend_strength = self._rolling_zscore(
-            market_return,
-            window,
-        )
-
-        df["MarketTrendStrength"] = trend_strength
-
-        ###########################################################################
-        # Bull Probability
-        ###########################################################################
-
-        bull_probability = self._sigmoid(trend_strength)
-
-        ###########################################################################
-        # Bear Probability
-        ###########################################################################
-
-        bear_probability = self._sigmoid(-trend_strength)
-
-        ###########################################################################
-        # Sideways Probability
-        ###########################################################################
-
-        sideways_probability = (np.exp(-np.abs(trend_strength))).astype(np.float32)
-
-        ###########################################################################
-        # Normalize probabilities
-        ###########################################################################
-
-        total = bull_probability + bear_probability + sideways_probability + 1e-12
-
-        df["BullMarketProbability"] = (bull_probability / total).astype(np.float32)
-
-        df["BearMarketProbability"] = (bear_probability / total).astype(np.float32)
-
-        df["SidewaysMarketProbability"] = (sideways_probability / total).astype(
-            np.float32
-        )
-
-        ###########################################################################
-        # Register feature names
-        ###########################################################################
-
-        self._feature_columns.extend(
-            [
-                "MarketTrendStrength",
-                "MarketVolatility",
-                "BullMarketProbability",
-                "BearMarketProbability",
-                "SidewaysMarketProbability",
+    def _market_intelligence(self, df: pd.DataFrame) -> None:
+        if self.config.include_relative_strength:
+            relative_columns = [
+                name
+                for window in self.config.trend_windows
+                for name in (
+                    f"RelativeReturn{window}",
+                    f"RelativeEqualWeight{window}",
+                )
             ]
-        )
+            relative_strength = df.loc[:, relative_columns].mean(axis=1)
+            self.add_feature(
+                df=df,
+                name="RelativeStrengthScore",
+                values=pd.Series(self._clamp(relative_strength), index=df.index),
+            )
 
-        return df
+        if self.config.include_liquidity:
+            window = self.config.liquidity_windows[-1]
+            leadership = df[f"RelativeLiquidity{window}"] * (
+                1.0 - df[f"MarketTurnoverZ{window}"].clip(-1.0, 1.0)
+            )
+            self.add_feature(
+                df=df,
+                name="LiquidityLeadershipScore",
+                values=pd.Series(self._clamp(leadership), index=df.index),
+            )
 
-    ###############################################################################
-    # Iteration 7
-    # Market Intelligence
-    ###############################################################################
+        if self.config.include_breadth and self.config.include_regime:
+            participation = df["BreadthStrength"] * (1.0 - df["BearMarketProbability"])
+            self.add_feature(
+                df=df,
+                name="MarketParticipationScore",
+                values=pd.Series(self._clamp(participation), index=df.index),
+            )
 
-    def _market_intelligence(
-        self,
-        df: pd.DataFrame,
-        cache: MarketContextCache,
-    ) -> pd.DataFrame:
-        """
-        Generate high-level market intelligence features.
-
-        Produced Features
-        -----------------
-        RelativeStrengthScore
-
-        LiquidityLeadershipScore
-
-        MarketParticipationScore
-
-        MarketOpportunityScore
-
-        DefensiveStrengthScore
-        """
-
-        ###########################################################################
-        # Relative Strength
-        #
-        # Average outperformance versus both market benchmarks.
-        ###########################################################################
-
-        relative_strength = (
-            df["RelativeReturn5"]
-            + df["RelativeReturn20"]
-            + df["RelativeEqualWeight5"]
-            + df["RelativeEqualWeight20"]
-        ) / 4.0
-
-        df["RelativeStrengthScore"] = self._clamp(relative_strength)
-
-        ###########################################################################
-        # Liquidity Leadership
-        #
-        # Stocks attracting liquidity while the overall market is quiet
-        # are often institutional accumulation candidates.
-        ###########################################################################
-
-        liquidity_leadership = df["RelativeLiquidity20"] * (
-            1.0 - df["MarketTurnoverZ20"].clip(-1.0, 1.0)
-        )
-
-        df["LiquidityLeadershipScore"] = self._clamp(liquidity_leadership)
-
-        ###########################################################################
-        # Market Participation
-        #
-        # Strong participation requires both breadth and volume agreement.
-        ###########################################################################
-
-        participation = df["BreadthStrength"] * (1.0 - df["BearMarketProbability"])
-
-        df["MarketParticipationScore"] = self._clamp(participation)
-
-        ###########################################################################
-        # Market Opportunity
-        #
-        # Favor stocks outperforming during weak markets.
-        ###########################################################################
-
-        opportunity = df["RelativeStrengthScore"] * (1.0 - df["BullMarketProbability"])
-
-        df["MarketOpportunityScore"] = self._clamp(opportunity)
-
-        ###########################################################################
-        # Defensive Strength
-        #
-        # Stocks holding up during bearish conditions.
-        ###########################################################################
-
-        defensive = df["RelativeStrengthScore"] * df["BearMarketProbability"]
-
-        df["DefensiveStrengthScore"] = self._clamp(defensive)
-
-        ###########################################################################
-        # Register features
-        ###########################################################################
-
-        self._feature_columns.extend(
-            [
-                "RelativeStrengthScore",
-                "LiquidityLeadershipScore",
-                "MarketParticipationScore",
-                "MarketOpportunityScore",
-                "DefensiveStrengthScore",
-            ]
-        )
-
-        return df
+        if self.config.include_relative_strength and self.config.include_regime:
+            opportunity = df["RelativeStrengthScore"] * (
+                1.0 - df["BullMarketProbability"]
+            )
+            defensive = df["RelativeStrengthScore"] * df["BearMarketProbability"]
+            self.add_feature(
+                df=df,
+                name="MarketOpportunityScore",
+                values=pd.Series(self._clamp(opportunity), index=df.index),
+            )
+            self.add_feature(
+                df=df,
+                name="DefensiveStrengthScore",
+                values=pd.Series(self._clamp(defensive), index=df.index),
+            )

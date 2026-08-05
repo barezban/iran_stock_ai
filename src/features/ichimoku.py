@@ -36,7 +36,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-import pandas_ta as ta
+from numpy.typing import NDArray
 
 from config.constants import (
     HIGH,
@@ -44,13 +44,19 @@ from config.constants import (
     CLOSE,
 )
 
-from .base import FeatureGenerator
+from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
+from .configuration import (
+    resolve_feature_config,
+    validate_common_config,
+    validate_positive_integer,
+)
 
 ###############################################################################
 # Configuration
 ###############################################################################
 
-@dataclass(slots=True)
+
+@dataclass(frozen=True, slots=True)
 class IchimokuConfig:
 
     enabled: bool = True
@@ -60,6 +66,8 @@ class IchimokuConfig:
     fillna: bool = False
 
     dtype: str = "float32"
+
+    feature_prefix: str = "Ichimoku"
 
     ###########################################################################
     # Ichimoku Parameters
@@ -87,9 +95,30 @@ class IchimokuConfig:
 
     include_time: bool = True
 
+    def __post_init__(self) -> None:
+        validate_common_config(self)
+        for name in (
+            "include_line",
+            "include_cloud",
+            "include_signal",
+            "include_trend",
+            "include_strength",
+            "include_time",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be boolean.")
+        periods = tuple(
+            validate_positive_integer(name, getattr(self, name))
+            for name in ("tenkan", "kijun", "senkou")
+        )
+        if periods != tuple(sorted(set(periods))):
+            raise ValueError("tenkan, kijun, and senkou must be strictly increasing.")
+
+
 ###############################################################################
 # Cache
 ###############################################################################
+
 
 @dataclass(slots=True)
 class IchimokuCache:
@@ -117,7 +146,6 @@ class IchimokuCache:
 
     cloud_thickness: pd.Series
 
-
     ###########################################################################
     # Normalized distances
     ###########################################################################
@@ -134,18 +162,29 @@ class IchimokuCache:
 
     trend_alignment: pd.Series
 
+
 ###############################################################################
 # Generator
 ###############################################################################
 
-class IchimokuFeatures(FeatureGenerator):
+
+class IchimokuFeatures(BaseFeatureGenerator):
     def __init__(
         self,
         config: IchimokuConfig | None = None,
     ) -> None:
-        super().__init__()
-
-        self.config = config or IchimokuConfig()
+        self._config = resolve_feature_config(config, IchimokuConfig)
+        self.config = self._config
+        super().__init__(
+            FeatureMetadata(
+                name="IchimokuFeatures",
+                category="ichimoku",
+                description="Causal Ichimoku feature generator.",
+                feature_prefix=self._config.feature_prefix,
+                tags=("price", "trend", "ichimoku"),
+            ),
+            configuration=self._config,
+        )
 
         self._feature_columns: list[str] = []
 
@@ -156,7 +195,11 @@ class IchimokuFeatures(FeatureGenerator):
     def transform(
         self,
         df: pd.DataFrame,
+        context: FeatureContext | None = None,
     ) -> pd.DataFrame:
+        if not self.enabled:
+            return self.disabled_frame(df)
+        source_columns = tuple(df.columns)
         self._validate(df)
 
         data = df.copy() if self.config.copy else df
@@ -190,7 +233,7 @@ class IchimokuFeatures(FeatureGenerator):
         if self.config.fillna:
             data = self._fill_missing(data)
 
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###############################################################################
     # Validation
@@ -218,44 +261,42 @@ class IchimokuFeatures(FeatureGenerator):
         self,
         df: pd.DataFrame,
     ) -> IchimokuCache:
-        ###########################################################################
-        # pandas-ta
-        ###########################################################################
+        high = df[HIGH].astype(np.float64)
+        low = df[LOW].astype(np.float64)
+        price = df[CLOSE].astype(np.float64)
 
-        ichimoku = ta.ichimoku(
-            high=df[HIGH],
-            low=df[LOW],
-            close=df[CLOSE],
-            tenkan=self.config.tenkan,
-            kijun=self.config.kijun,
-            senkou=self.config.senkou,
+        # Use the unprojected values available at each observation. Plotting
+        # Senkou spans forward would place today's information on a future row;
+        # shifting those plotted values back is both unnecessary and fragile.
+        tenkan = (
+            (
+                high.rolling(self.config.tenkan, min_periods=self.config.tenkan).max()
+                + low.rolling(self.config.tenkan, min_periods=self.config.tenkan).min()
+            )
+            .div(2.0)
+            .astype(np.float32)
+        )
+        kijun = (
+            (
+                high.rolling(self.config.kijun, min_periods=self.config.kijun).max()
+                + low.rolling(self.config.kijun, min_periods=self.config.kijun).min()
+            )
+            .div(2.0)
+            .astype(np.float32)
+        )
+        senkou_a = ((tenkan + kijun) / 2.0).astype(np.float32)
+        senkou_b = (
+            (
+                high.rolling(self.config.senkou, min_periods=self.config.senkou).max()
+                + low.rolling(self.config.senkou, min_periods=self.config.senkou).min()
+            )
+            .div(2.0)
+            .astype(np.float32)
         )
 
-        spans = ichimoku[0]
-
-        shift = self.config.kijun
-
-        ###########################################################################
-        # Undo forward projection
-        ###########################################################################
-
-        senkou_a = spans.iloc[:, 2].shift(-shift).astype(np.float32)
-
-        senkou_b = spans.iloc[:, 3].shift(-shift).astype(np.float32)
-
-        ###########################################################################
-        # Undo backward projection
-        ###########################################################################
-
-        chikou = spans.iloc[:, 4].shift(shift).astype(np.float32)
-
-        ###########################################################################
-        # Standard lines
-        ###########################################################################
-
-        tenkan = spans.iloc[:, 0].astype(np.float32)
-
-        kijun = spans.iloc[:, 1].astype(np.float32)
+        # A plotted Chikou span uses today's close on a historical row. For a
+        # causal feature, retain the historical close as the comparison level.
+        chikou = price.shift(self.config.kijun).astype(np.float32)
 
         ###########################################################################
         # Derived
@@ -273,7 +314,7 @@ class IchimokuFeatures(FeatureGenerator):
 
         cloud_thickness = (cloud_top - cloud_bottom).astype(np.float32)
 
-        price = df[CLOSE].astype(np.float32)
+        price = price.astype(np.float32)
 
         tenkan_distance = (price - tenkan) / (price + 1e-12)
 
@@ -295,11 +336,9 @@ class IchimokuFeatures(FeatureGenerator):
             np.float32
         )
 
-        trend_alignment = (
-                np.sign(tenkan - kijun)
-                *
-                np.sign(cloud_bias)
-        ).astype(np.int8)
+        trend_alignment = (np.sign(tenkan - kijun) * np.sign(cloud_bias)).astype(
+            np.float32
+        )
 
         return IchimokuCache(
             tenkan=tenkan,
@@ -347,7 +386,7 @@ class IchimokuFeatures(FeatureGenerator):
 
         return slope.astype(np.float32)
 
-   @staticmethod
+    @staticmethod
     def _distance_to_interval(
         value: pd.Series,
         lower: pd.Series,
@@ -400,7 +439,7 @@ class IchimokuFeatures(FeatureGenerator):
 
     @staticmethod
     def _smooth_score(
-            *series: pd.Series,
+        *series: pd.Series,
     ) -> pd.Series:
         """
         Average several continuous scores and clip into [-1, 1].
@@ -418,185 +457,233 @@ class IchimokuFeatures(FeatureGenerator):
         )
 
         ###############################################################################
-        # Iteration 2
-        # Line Features
-        ###############################################################################
 
-        def _line_features(
-            self,
-            df: pd.DataFrame,
-            cache: IchimokuCache,
-        ) -> pd.DataFrame:
-            """
-            Generate Ichimoku line features.
+    # Iteration 2
+    # Line Features
+    ###############################################################################
 
-            Produced Features
-            -----------------
-            TenkanDistance
+    def _line_features(
+        self,
+        df: pd.DataFrame,
+        cache: IchimokuCache,
+    ) -> pd.DataFrame:
+        """
+        Generate Ichimoku line features.
 
-            KijunDistance
+        Produced Features
+        -----------------
+        TenkanDistance
 
-            TenkanSlope
+        KijunDistance
 
-            KijunSlope
+        TenkanSlope
 
-            TKSpread
+        KijunSlope
 
-            TKRatio
-            """
+        TKSpread
 
-            ###########################################################################
-            # 1. Price ↔ Tenkan distance
-            ###########################################################################
+        TKRatio
+        """
 
-            df["TenkanDistance"] = cache.tenkan_distance
+        ###########################################################################
+        # 1. Price ↔ Tenkan distance
+        ###########################################################################
 
-            ###########################################################################
-            # 2. Price ↔ Kijun distance
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="TenkanDistance",
+            values=pd.Series(cache.tenkan_distance, index=df.index),
+        )
 
-            df["KijunDistance"] = cache.kijun_distance
+        ###########################################################################
+        # 2. Price ↔ Kijun distance
+        ###########################################################################
 
-            ###########################################################################
-            # 3. Tenkan slope
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="KijunDistance",
+            values=pd.Series(cache.kijun_distance, index=df.index),
+        )
 
-            df["TenkanSlope"] = self._normalized_slope(cache.tenkan)
+        ###########################################################################
+        # 3. Tenkan slope
+        ###########################################################################
 
-            ###########################################################################
-            # 4. Kijun slope
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="TenkanSlope",
+            values=pd.Series(self._normalized_slope(cache.tenkan), index=df.index),
+        )
 
-            df["KijunSlope"] = self._normalized_slope(cache.kijun)
+        ###########################################################################
+        # 4. Kijun slope
+        ###########################################################################
 
-            ###########################################################################
-            # 5. TK Spread
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="KijunSlope",
+            values=pd.Series(self._normalized_slope(cache.kijun), index=df.index),
+        )
 
-            tk_spread = (cache.tenkan - cache.kijun) / (df[CLOSE] + 1e-12)
+        ###########################################################################
+        # 5. TK Spread
+        ###########################################################################
 
-            df["TKSpread"] = tk_spread.astype(np.float32)
+        tk_spread = (cache.tenkan - cache.kijun) / (df[CLOSE] + 1e-12)
 
-            ###########################################################################
-            # 6. TK Ratio
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="TKSpread",
+            values=pd.Series(tk_spread.astype(np.float32), index=df.index),
+        )
 
-            tk_ratio = (cache.tenkan / (cache.kijun + 1e-12)) - 1.0
+        ###########################################################################
+        # 6. TK Ratio
+        ###########################################################################
 
-            df["TKRatio"] = tk_ratio.astype(np.float32)
+        tk_ratio = (cache.tenkan / (cache.kijun + 1e-12)) - 1.0
 
-            ###########################################################################
-            # Register features
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="TKRatio",
+            values=pd.Series(tk_ratio.astype(np.float32), index=df.index),
+        )
 
-            self._feature_columns.extend(
-                [
-                    "TenkanDistance",
-                    "KijunDistance",
-                    "TenkanSlope",
-                    "KijunSlope",
-                    "TKSpread",
-                    "TKRatio",
-                ]
-            )
+        ###########################################################################
+        # Register features
+        ###########################################################################
 
-            return df
+        self._feature_columns.extend(
+            [
+                "TenkanDistance",
+                "KijunDistance",
+                "TenkanSlope",
+                "KijunSlope",
+                "TKSpread",
+                "TKRatio",
+            ]
+        )
 
-        ###############################################################################
-        # Iteration 3
-        # Cloud Features
-        ###############################################################################
+        return df
 
-        def _cloud_features(
-            self,
-            df: pd.DataFrame,
-            cache: IchimokuCache,
-        ) -> pd.DataFrame:
-            """
-            Generate cloud features.
+    ###############################################################################
+    # Iteration 3
+    # Cloud Features
+    ###############################################################################
 
-            Produced Features
-            -----------------
-            CloudThickness
+    def _cloud_features(
+        self,
+        df: pd.DataFrame,
+        cache: IchimokuCache,
+    ) -> pd.DataFrame:
+        """
+        Generate cloud features.
 
-            CloudThicknessNormalized
+        Produced Features
+        -----------------
+        CloudThickness
 
-            DistanceToCloud
+        CloudThicknessNormalized
 
-            CloudPosition
+        DistanceToCloud
 
-            CloudSlope
+        CloudPosition
 
-            CloudBias
-            """
+        CloudSlope
 
-            ###########################################################################
-            # 1. Cloud Thickness
-            ###########################################################################
+        CloudBias
+        """
 
-            df["CloudThickness"] = cache.cloud_thickness
+        ###########################################################################
+        # 1. Cloud Thickness
+        ###########################################################################
 
-            ###########################################################################
-            # 2. Normalized Cloud Thickness
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="CloudThickness",
+            values=pd.Series(cache.cloud_thickness, index=df.index),
+        )
 
-            normalized_thickness = cache.cloud_thickness / (df[CLOSE] + 1e-12)
+        ###########################################################################
+        # 2. Normalized Cloud Thickness
+        ###########################################################################
 
-            df["CloudThicknessNormalized"] = normalized_thickness.astype(np.float32)
+        normalized_thickness = cache.cloud_thickness / (df[CLOSE] + 1e-12)
 
-            ###########################################################################
-            # 3. Distance to Cloud
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="CloudThicknessNormalized",
+            values=pd.Series(normalized_thickness.astype(np.float32), index=df.index),
+        )
 
-            df["DistanceToCloud"] = self._distance_to_interval(
-                df[CLOSE],
-                cache.cloud_bottom,
-                cache.cloud_top,
-            )
+        ###########################################################################
+        # 3. Distance to Cloud
+        ###########################################################################
 
-            ###########################################################################
-            # 4. Cloud Position
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="DistanceToCloud",
+            values=pd.Series(
+                self._distance_to_interval(
+                    df[CLOSE], cache.cloud_bottom, cache.cloud_top
+                ),
+                index=df.index,
+            ),
+        )
 
-            cloud_position = (df[CLOSE] - cache.cloud_mid) / (
-                cache.cloud_thickness.abs() + 1e-12
-            )
+        ###########################################################################
+        # 4. Cloud Position
+        ###########################################################################
 
-            df["CloudPosition"] = cloud_position.astype(np.float32)
+        cloud_position = (df[CLOSE] - cache.cloud_mid) / (
+            cache.cloud_thickness.abs() + 1e-12
+        )
 
-            ###########################################################################
-            # 5. Cloud Slope
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="CloudPosition",
+            values=pd.Series(cloud_position.astype(np.float32), index=df.index),
+        )
 
-            df["CloudSlope"] = self._normalized_slope(cache.cloud_mid)
+        ###########################################################################
+        # 5. Cloud Slope
+        ###########################################################################
 
-            ###########################################################################
-            # 6. Cloud Bias
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="CloudSlope",
+            values=pd.Series(self._normalized_slope(cache.cloud_mid), index=df.index),
+        )
 
-            df["CloudBias"] = cache.cloud_bias
+        ###########################################################################
+        # 6. Cloud Bias
+        ###########################################################################
 
-            ###########################################################################
-            # Register features
-            ###########################################################################
+        self.add_feature(
+            df=df,
+            name="CloudBias",
+            values=pd.Series(cache.cloud_bias, index=df.index),
+        )
 
-            self._feature_columns.extend(
-                [
-                    "CloudThickness",
-                    "CloudThicknessNormalized",
-                    "DistanceToCloud",
-                    "CloudPosition",
-                    "CloudSlope",
-                    "CloudBias",
-                ]
-            )
+        ###########################################################################
+        # Register features
+        ###########################################################################
 
-            return df
+        self._feature_columns.extend(
+            [
+                "CloudThickness",
+                "CloudThicknessNormalized",
+                "DistanceToCloud",
+                "CloudPosition",
+                "CloudSlope",
+                "CloudBias",
+            ]
+        )
+
+        return df
 
     @staticmethod
-    def _bars_since(
-            condition: pd.Series
-    ) -> pd.Series:
+    def _bars_since(condition: pd.Series) -> pd.Series:
         """
         Number of consecutive bars since `condition`
         was last True.
@@ -622,19 +709,15 @@ class IchimokuFeatures(FeatureGenerator):
             NaN : no event has occurred yet
         """
 
-        condition = (
-            condition
-            .fillna(False)
-            .astype(bool)
-        )
+        condition = condition.fillna(False).astype(bool)
 
-        result = np.full(
+        result: NDArray[np.float32] = np.full(
             len(condition),
             np.nan,
             dtype=np.float32,
         )
 
-        last_event = None
+        last_event: int | None = None
 
         for i, event in enumerate(condition):
 
@@ -652,6 +735,13 @@ class IchimokuFeatures(FeatureGenerator):
         )
 
     @staticmethod
+    def _consecutive_true(condition: pd.Series) -> pd.Series:
+        """Return the causal length of the current consecutive true run."""
+        normalized = condition.fillna(False).astype(bool)
+        groups = (~normalized).cumsum()
+        return normalized.groupby(groups).cumsum().astype(np.float32)
+
+    @staticmethod
     def _cross(
         x: pd.Series,
         y: pd.Series,
@@ -662,18 +752,16 @@ class IchimokuFeatures(FeatureGenerator):
         Returns True on either bullish or bearish cross.
         """
 
-        previous = (x.shift(1) - y.shift(1))
+        previous = x.shift(1) - y.shift(1)
 
-        current = (x - y)
+        current = x - y
 
-        return (
-            previous * current < 0
-        )
+        return previous * current < 0
 
     @staticmethod
     def _weighted_average(
-            values: list[pd.Series],
-            weights: list[float],
+        values: list[pd.Series],
+        weights: list[float],
     ) -> pd.Series:
         """
         Weighted average of several feature series.
@@ -681,23 +769,20 @@ class IchimokuFeatures(FeatureGenerator):
         Output is clipped into [-1, 1].
         """
 
-        weights = np.asarray(
+        weight_array = np.asarray(
             weights,
             dtype=np.float32,
         )
 
-        total = np.zeros(
+        total: NDArray[np.float32] = np.zeros(
             len(values[0]),
             dtype=np.float32,
         )
 
-        for value, weight in zip(values, weights):
-            total += (
-                    value.to_numpy(dtype=np.float32)
-                    * weight
-            )
+        for value, weight in zip(values, weight_array):
+            total += value.to_numpy(dtype=np.float32) * weight
 
-        total /= weights.sum()
+        total /= weight_array.sum()
 
         return pd.Series(
             np.clip(total, -1.0, 1.0),
@@ -737,115 +822,64 @@ class IchimokuFeatures(FeatureGenerator):
         # 1. TK Cross Strength
         ###########################################################################
 
-        tk_cross = (
+        tk_cross = (cache.tenkan - cache.kijun) / (df[CLOSE] + 1e-12)
 
-            cache.tenkan
-            -
-            cache.kijun
-
-        ) / (
-
-            df[CLOSE]
-            + 1e-12
-
-        )
-
-        df["TKCrossStrength"] = (
-            self._tanh_clip(
-                tk_cross,
-                scale=0.01,
-            )
+        self.add_feature(
+            df=df,
+            name="TKCrossStrength",
+            values=pd.Series(self._tanh_clip(tk_cross, scale=0.01), index=df.index),
         )
 
         ###########################################################################
         # 2. Price vs Cloud
         ###########################################################################
 
-        price_cloud = (
-
-            cache.cloud_distance
-
-            /
-
-            (
-                cache.cloud_thickness.abs()
-                /
-                (
-                    df[CLOSE]
-                    + 1e-12
-                )
-                + 1e-12
-            )
-
+        price_cloud = cache.cloud_distance / (
+            cache.cloud_thickness.abs() / (df[CLOSE] + 1e-12) + 1e-12
         )
 
-        df["PriceCloudStrength"] = (
-            self._tanh_clip(
-                price_cloud,
-                scale=1.0,
-            )
+        self.add_feature(
+            df=df,
+            name="PriceCloudStrength",
+            values=pd.Series(self._tanh_clip(price_cloud, scale=1.0), index=df.index),
         )
 
         ###########################################################################
         # 3. Kumo Breakout Strength
         ###########################################################################
 
-        breakout = (
+        breakout = cache.tenkan_distance * np.sign(cache.cloud_bias)
 
-            cache.tenkan_distance
-
-            *
-
-            np.sign(
-                cache.cloud_bias
-            )
-
-        )
-
-        df["KumoBreakoutStrength"] = (
-            self._tanh_clip(
-                breakout,
-                scale=0.05,
-            )
+        self.add_feature(
+            df=df,
+            name="KumoBreakoutStrength",
+            values=pd.Series(self._tanh_clip(breakout, scale=0.05), index=df.index),
         )
 
         ###########################################################################
         # 4. Future Cloud Bias
         ###########################################################################
 
-        df["FutureCloudBias"] = (
-            self._tanh_clip(
-                cache.cloud_bias,
-                scale=0.5,
-            )
+        self.add_feature(
+            df=df,
+            name="FutureCloudBias",
+            values=pd.Series(
+                self._tanh_clip(cache.cloud_bias, scale=0.5), index=df.index
+            ),
         )
 
         ###########################################################################
         # 5. Chikou Strength
         ###########################################################################
 
-        chikou_strength = (
+        chikou_strength = (df[CLOSE] - cache.chikou) / (df[CLOSE] + 1e-12)
 
-            (
-                cache.chikou
-                -
-                df[CLOSE]
-            )
-
-            /
-
-            (
-                df[CLOSE]
-                + 1e-12
-            )
-
-        )
-
-        df["ChikouStrength"] = (
-            self._tanh_clip(
-                chikou_strength,
-                scale=0.05,
-            )
+        self.add_feature(
+            df=df,
+            name="ChikouStrength",
+            values=pd.Series(
+                self._tanh_clip(chikou_strength, scale=0.05), index=df.index
+            ),
         )
 
         ###########################################################################
@@ -853,35 +887,29 @@ class IchimokuFeatures(FeatureGenerator):
         ###########################################################################
 
         agreement = (
-
-            df["TKCrossStrength"]
-
-            +
-
-            df["PriceCloudStrength"]
-
-            +
-
-            df["FutureCloudBias"]
-
+            df["TKCrossStrength"] + df["PriceCloudStrength"] + df["FutureCloudBias"]
         ) / 3.0
 
-        df["SignalAgreement"] = (
-            agreement.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="SignalAgreement",
+            values=pd.Series(agreement.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
         # Register features
         ###########################################################################
 
-        self._feature_columns.extend([
-            "TKCrossStrength",
-            "PriceCloudStrength",
-            "KumoBreakoutStrength",
-            "FutureCloudBias",
-            "ChikouStrength",
-            "SignalAgreement",
-        ])
+        self._feature_columns.extend(
+            [
+                "TKCrossStrength",
+                "PriceCloudStrength",
+                "KumoBreakoutStrength",
+                "FutureCloudBias",
+                "ChikouStrength",
+                "SignalAgreement",
+            ]
+        )
 
         return df
 
@@ -915,7 +943,11 @@ class IchimokuFeatures(FeatureGenerator):
         # 1. Trend Alignment
         ###########################################################################
 
-        df["TrendAlignment"] = cache.trend_alignment.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="TrendAlignment",
+            values=pd.Series(cache.trend_alignment.astype(np.float32), index=df.index),
+        )
 
         ###########################################################################
         # 2. Bull Trend Score
@@ -927,12 +959,13 @@ class IchimokuFeatures(FeatureGenerator):
             df["FutureCloudBias"],
         )
 
-        bull_score = (
-            bull_score.clip(lower=0.0)
-            .astype(np.float32)
-        )
+        bull_score = bull_score.clip(lower=0.0).astype(np.float32)
 
-        df["BullTrendScore"] = bull_score
+        self.add_feature(
+            df=df,
+            name="BullTrendScore",
+            values=pd.Series(bull_score, index=df.index),
+        )
 
         ###########################################################################
         # 3. Bear Trend Score
@@ -944,62 +977,51 @@ class IchimokuFeatures(FeatureGenerator):
             -df["FutureCloudBias"],
         )
 
-        bear_score = (
-            bear_score.clip(lower=0.0)
-            .astype(np.float32)
-        )
+        bear_score = bear_score.clip(lower=0.0).astype(np.float32)
 
-        df["BearTrendScore"] = bear_score
+        self.add_feature(
+            df=df,
+            name="BearTrendScore",
+            values=pd.Series(bear_score, index=df.index),
+        )
 
         ###########################################################################
         # 4. Trend Consistency
         ###########################################################################
 
-        consistency = (
+        consistency = np.abs(df["SignalAgreement"]) * (np.abs(df["TrendAlignment"]))
 
-            np.abs(df["SignalAgreement"])
-
-            *
-
-            (
-                np.abs(df["TrendAlignment"])
-            )
-
-        )
-
-        df["TrendConsistency"] = (
-            consistency.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="TrendConsistency",
+            values=pd.Series(consistency.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
         # 5. Trend Acceleration
         ###########################################################################
 
-        acceleration = (
+        acceleration = df["TenkanSlope"] - df["KijunSlope"]
 
-            df["TenkanSlope"]
-
-            -
-
-            df["KijunSlope"]
-
-        )
-
-        df["TrendAcceleration"] = (
-            acceleration.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="TrendAcceleration",
+            values=pd.Series(acceleration.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
         # Register features
         ###########################################################################
 
-        self._feature_columns.extend([
-            "TrendAlignment",
-            "BullTrendScore",
-            "BearTrendScore",
-            "TrendConsistency",
-            "TrendAcceleration",
-        ])
+        self._feature_columns.extend(
+            [
+                "TrendAlignment",
+                "BullTrendScore",
+                "BearTrendScore",
+                "TrendConsistency",
+                "TrendAcceleration",
+            ]
+        )
 
         return df
 
@@ -1053,22 +1075,14 @@ class IchimokuFeatures(FeatureGenerator):
         #
         ###########################################################################
 
-        support = (
-
-            self._confidence(
-                df["PriceCloudStrength"]
-            )
-
-            *
-
-            self._confidence(
-                df["TKCrossStrength"]
-            )
-
+        support = self._confidence(df["PriceCloudStrength"]) * self._confidence(
+            df["TKCrossStrength"]
         )
 
-        df["SupportStrength"] = (
-            support.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="SupportStrength",
+            values=pd.Series(support.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
@@ -1077,22 +1091,14 @@ class IchimokuFeatures(FeatureGenerator):
         # Symmetric bearish support.
         ###########################################################################
 
-        resistance = (
-
-            self._confidence(
-                -df["PriceCloudStrength"]
-            )
-
-            *
-
-            self._confidence(
-                -df["TKCrossStrength"]
-            )
-
+        resistance = self._confidence(-df["PriceCloudStrength"]) * self._confidence(
+            -df["TKCrossStrength"]
         )
 
-        df["ResistanceStrength"] = (
-            resistance.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="ResistanceStrength",
+            values=pd.Series(resistance.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
@@ -1107,19 +1113,13 @@ class IchimokuFeatures(FeatureGenerator):
         ###########################################################################
 
         trend_confidence = (
-
-            self._confidence(
-                df["SignalAgreement"]
-            )
-
-            *
-
-            df["TrendConsistency"]
-
+            self._confidence(df["SignalAgreement"]) * df["TrendConsistency"]
         )
 
-        df["TrendConfidence"] = (
-            trend_confidence.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="TrendConfidence",
+            values=pd.Series(trend_confidence.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
@@ -1130,22 +1130,14 @@ class IchimokuFeatures(FeatureGenerator):
         #
         ###########################################################################
 
-        cloud_confidence = (
-
-            self._confidence(
-                df["CloudBias"]
-            )
-
-            *
-
-            self._confidence(
-                df["CloudThicknessNormalized"]
-            )
-
+        cloud_confidence = self._confidence(df["CloudBias"]) * self._confidence(
+            df["CloudThicknessNormalized"]
         )
 
-        df["CloudConfidence"] = (
-            cloud_confidence.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="CloudConfidence",
+            values=pd.Series(cloud_confidence.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
@@ -1159,38 +1151,32 @@ class IchimokuFeatures(FeatureGenerator):
         #
         ###########################################################################
 
-        breakout = (
+        breakout = self._confidence(df["KumoBreakoutStrength"]) * trend_confidence
 
-            self._confidence(
-                df["KumoBreakoutStrength"]
-            )
-
-            *
-
-            trend_confidence
-
-        )
-
-        df["BreakoutConfidence"] = (
-            breakout.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="BreakoutConfidence",
+            values=pd.Series(breakout.astype(np.float32), index=df.index),
         )
 
         ###########################################################################
         # Register features
         ###########################################################################
 
-        self._feature_columns.extend([
-            "SupportStrength",
-            "ResistanceStrength",
-            "TrendConfidence",
-            "CloudConfidence",
-            "BreakoutConfidence",
-        ])
+        self._feature_columns.extend(
+            [
+                "SupportStrength",
+                "ResistanceStrength",
+                "TrendConfidence",
+                "CloudConfidence",
+                "BreakoutConfidence",
+            ]
+        )
 
         return df
 
     ###############################################################################
-    # Iteration 7: 
+    # Iteration 7:
     # Time Features
     ###############################################################################
 
@@ -1226,308 +1212,231 @@ class IchimokuFeatures(FeatureGenerator):
 
         ###########################################################################
 
-        inside_cloud = (
-            (df[CLOSE] >= cache.cloud_bottom)
-            &
-            (df[CLOSE] <= cache.cloud_top)
+        inside_cloud = (df[CLOSE] >= cache.cloud_bottom) & (
+            df[CLOSE] <= cache.cloud_top
         )
 
         ###########################################################################
 
-        above_cloud = (
-            df[CLOSE] > cache.cloud_top
-        )
+        above_cloud = df[CLOSE] > cache.cloud_top
 
         ###########################################################################
 
-        below_cloud = (
-            df[CLOSE] < cache.cloud_bottom
-        )
+        below_cloud = df[CLOSE] < cache.cloud_bottom
 
         ###########################################################################
         # Kumo breakout
         ###########################################################################
 
-        previous_inside = inside_cloud.shift(1).fillna(False)
+        previous_inside = inside_cloud.shift(1, fill_value=False).astype(bool)
 
-        kumo_breakout = (
-            previous_inside
-            &
-            (
-                above_cloud
-                |
-                below_cloud
-            )
-        )
+        kumo_breakout = previous_inside & (above_cloud | below_cloud)
 
         ###########################################################################
         # 1. Bars Since TK Cross
         ###########################################################################
 
-        df["BarsSinceTKCross"] = (
-            self._bars_since(
-                tk_cross
-            )
+        self.add_feature(
+            df=df,
+            name="BarsSinceTKCross",
+            values=pd.Series(self._bars_since(tk_cross), index=df.index),
         )
 
         ###########################################################################
         # 2. Bars Inside Cloud
         ###########################################################################
 
-        df["BarsInsideCloud"] = (
-            self._consecutive_true(
-                inside_cloud
-            ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="BarsInsideCloud",
+            values=pd.Series(
+                self._consecutive_true(inside_cloud).astype(np.float32), index=df.index
+            ),
         )
 
         ###########################################################################
         # 3. Bars Above Cloud
         ###########################################################################
 
-        df["BarsAboveCloud"] = (
-            self._consecutive_true(
-                above_cloud
-            ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="BarsAboveCloud",
+            values=pd.Series(
+                self._consecutive_true(above_cloud).astype(np.float32), index=df.index
+            ),
         )
 
         ###########################################################################
         # 4. Bars Below Cloud
         ###########################################################################
 
-        df["BarsBelowCloud"] = (
-            self._consecutive_true(
-                below_cloud
-            ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="BarsBelowCloud",
+            values=pd.Series(
+                self._consecutive_true(below_cloud).astype(np.float32), index=df.index
+            ),
         )
 
         ###########################################################################
         # 5. Bars Since Kumo Breakout
         ###########################################################################
 
-        df["BarsSinceKumoBreakout"] = (
-            self._bars_since(
-                kumo_breakout
-            )
+        self.add_feature(
+            df=df,
+            name="BarsSinceKumoBreakout",
+            values=pd.Series(self._bars_since(kumo_breakout), index=df.index),
         )
 
         ###########################################################################
         # Register features
         ###########################################################################
 
-        self._feature_columns.extend([
-            "BarsSinceTKCross",
-            "BarsInsideCloud",
-            "BarsAboveCloud",
-            "BarsBelowCloud",
-            "BarsSinceKumoBreakout",
-        ])
+        self._feature_columns.extend(
+            [
+                "BarsSinceTKCross",
+                "BarsInsideCloud",
+                "BarsAboveCloud",
+                "BarsBelowCloud",
+                "BarsSinceKumoBreakout",
+            ]
+        )
 
         return df
 
-###############################################################################
-# Iteration 8:
-# Ichimoku Intelligence
-###############################################################################
+    ###############################################################################
+    # Iteration 8:
+    # Ichimoku Intelligence
+    ###############################################################################
 
-def _ichimoku_intelligence(
-    self,
-    df: pd.DataFrame,
-    cache: IchimokuCache,
-) -> pd.DataFrame:
-    """
-    Generate high-level Ichimoku intelligence features.
+    def _ichimoku_intelligence(
+        self,
+        df: pd.DataFrame,
+        cache: IchimokuCache,
+    ) -> pd.DataFrame:
+        """
+        Generate high-level Ichimoku intelligence features.
 
-    Produced Features
-    -----------------
-    IchimokuCompositeStrength
+        Produced Features
+        -----------------
+        IchimokuCompositeStrength
 
-    BullProbability
+        BullProbability
 
-    BearProbability
+        BearProbability
 
-    TrendMaturity
+        TrendMaturity
 
-    SignalQuality
-    """
+        SignalQuality
+        """
 
-    ###########################################################################
-    # 1. Ichimoku Composite Strength
-    ###########################################################################
+        ###########################################################################
+        # 1. Ichimoku Composite Strength
+        ###########################################################################
 
-    composite = self._weighted_average(
-
-        values=[
-
-            df["BullTrendScore"],
-
-            df["TrendConfidence"],
-
-            df["CloudConfidence"],
-
-            df["SignalAgreement"],
-
-            df["FutureCloudBias"],
-
-        ],
-
-        weights=[
-
-            3.0,
-            2.0,
-            2.0,
-            2.0,
-            1.0,
-
-        ],
-
-    )
-
-    df["IchimokuCompositeStrength"] = (
-        composite
-    )
-
-    ###########################################################################
-    # 2. Bull Probability
-    ###########################################################################
-
-    bull_probability = (
-
-        0.40 * df["BullTrendScore"]
-
-        +
-
-        0.25 * df["TrendConfidence"]
-
-        +
-
-        0.20 * df["CloudConfidence"]
-
-        +
-
-        0.15 * (
-            (cache.signal_consensus + 3.0)
-            / 6.0
+        composite = self._weighted_average(
+            values=[
+                df["BullTrendScore"],
+                df["TrendConfidence"],
+                df["CloudConfidence"],
+                df["SignalAgreement"],
+                df["FutureCloudBias"],
+            ],
+            weights=[
+                3.0,
+                2.0,
+                2.0,
+                2.0,
+                1.0,
+            ],
         )
 
-    )
-
-    df["BullProbability"] = (
-        bull_probability
-        .clip(0.0, 1.0)
-        .astype(np.float32)
-    )
-
-    ###########################################################################
-    # 3. Bear Probability
-    ###########################################################################
-
-    bear_probability = (
-
-        0.40 * df["BearTrendScore"]
-
-        +
-
-        0.25 * df["TrendConfidence"]
-
-        +
-
-        0.20 * df["CloudConfidence"]
-
-        +
-
-        0.15 * (
-            (3.0 - cache.signal_consensus)
-            / 6.0
+        self.add_feature(
+            df=df,
+            name="IchimokuCompositeStrength",
+            values=pd.Series(composite, index=df.index),
         )
 
-    )
+        ###########################################################################
+        # 2. Bull Probability
+        ###########################################################################
 
-    df["BearProbability"] = (
-        bear_probability
-        .clip(0.0, 1.0)
-        .astype(np.float32)
-    )
-
-    ###########################################################################
-    # 4. Trend Maturity
-    ###########################################################################
-
-    maturity = (
-
-        np.tanh(
-
-            df["BarsAboveCloud"].fillna(0.0)
-
-            /
-
-            26.0
-
+        bull_probability = (
+            0.40 * df["BullTrendScore"]
+            + 0.25 * df["TrendConfidence"]
+            + 0.20 * df["CloudConfidence"]
+            + 0.15 * ((df["SignalAgreement"] + 1.0) / 2.0)
         )
 
-        -
-
-        np.tanh(
-
-            df["BarsBelowCloud"].fillna(0.0)
-
-            /
-
-            26.0
-
+        self.add_feature(
+            df=df,
+            name="BullProbability",
+            values=pd.Series(
+                bull_probability.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
         )
 
-    )
+        ###########################################################################
+        # 3. Bear Probability
+        ###########################################################################
 
-    df["TrendMaturity"] = (
-        maturity.astype(np.float32)
-    )
-
-    ###########################################################################
-    # 5. Signal Quality
-    ###########################################################################
-
-    signal_quality = (
-
-        df["TrendConfidence"]
-
-        *
-
-        df["CloudConfidence"]
-
-        *
-
-        (
-            1.0
-            -
-            np.tanh(
-                df["BarsSinceTKCross"]
-                .fillna(100.0)
-                / 52.0
-            )
+        bear_probability = (
+            0.40 * df["BearTrendScore"]
+            + 0.25 * df["TrendConfidence"]
+            + 0.20 * df["CloudConfidence"]
+            + 0.15 * ((1.0 - df["SignalAgreement"]) / 2.0)
         )
 
-    )
+        self.add_feature(
+            df=df,
+            name="BearProbability",
+            values=pd.Series(
+                bear_probability.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
-    df["SignalQuality"] = (
-        signal_quality.astype(np.float32)
-    )
+        ###########################################################################
+        # 4. Trend Maturity
+        ###########################################################################
 
-    ###########################################################################
-    # Register features
-    ###########################################################################
+        maturity = np.tanh(df["BarsAboveCloud"].fillna(0.0) / 26.0) - np.tanh(
+            df["BarsBelowCloud"].fillna(0.0) / 26.0
+        )
 
-    self._feature_columns.extend([
+        self.add_feature(
+            df=df,
+            name="TrendMaturity",
+            values=pd.Series(maturity.astype(np.float32), index=df.index),
+        )
 
-        "IchimokuCompositeStrength",
+        ###########################################################################
+        # 5. Signal Quality
+        ###########################################################################
 
-        "BullProbability",
+        signal_quality = (
+            df["TrendConfidence"]
+            * df["CloudConfidence"]
+            * (1.0 - np.tanh(df["BarsSinceTKCross"].fillna(100.0) / 52.0))
+        )
 
-        "BearProbability",
+        self.add_feature(
+            df=df,
+            name="SignalQuality",
+            values=pd.Series(signal_quality.astype(np.float32), index=df.index),
+        )
 
-        "TrendMaturity",
+        ###########################################################################
+        # Register features
+        ###########################################################################
 
-        "SignalQuality",
+        self._feature_columns.extend(
+            [
+                "IchimokuCompositeStrength",
+                "BullProbability",
+                "BearProbability",
+                "TrendMaturity",
+                "SignalQuality",
+            ]
+        )
 
-    ])
-
-    return df
+        return df

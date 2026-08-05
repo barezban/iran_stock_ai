@@ -49,9 +49,27 @@ from config.constants import (
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
+    FeatureMetadata,
 )
+from .configuration import resolve_feature_config, validate_common_config
 
 EPS = 1e-10
+
+
+@dataclass(frozen=True, slots=True)
+class MomentumConfig:
+    """Execution and output policy for momentum features."""
+
+    enabled: bool = True
+    copy: bool = True
+    fillna: bool = False
+    dtype: str = "float32"
+
+    feature_prefix: str = "Momentum"
+
+    def __post_init__(self) -> None:
+        validate_common_config(self)
+
 
 ##############################################################################
 # Indicator Parameters
@@ -86,6 +104,7 @@ DIVERGENCE_WINDOW = 5
 # Cache
 ##############################################################################
 
+
 @dataclass(slots=True)
 class MomentumCache:
     """
@@ -112,18 +131,23 @@ class MomentumCache:
 # Feature Generator
 ##############################################################################
 
+
 class MomentumFeatures(BaseFeatureGenerator):
 
     ##########################################################################
 
-    def __init__(self):
-
-        super().__init__()
-
-        self.metadata.category = "Momentum"
-
-        self.metadata.description = (
-            "Momentum feature generator"
+    def __init__(self, config: MomentumConfig | None = None) -> None:
+        self._config = resolve_feature_config(config, MomentumConfig)
+        self.config = self._config
+        super().__init__(
+            FeatureMetadata(
+                name="MomentumFeatures",
+                category="momentum",
+                description="Momentum feature generator.",
+                feature_prefix=self._config.feature_prefix,
+                tags=("price", "momentum", "oscillator"),
+            ),
+            configuration=self._config,
         )
 
         self._indicator_columns: list[str] = []
@@ -136,7 +160,11 @@ class MomentumFeatures(BaseFeatureGenerator):
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
 
-        data = df.copy()
+        if not self.enabled:
+            return self.disabled_frame(df)
+
+        source_columns = tuple(df.columns)
+        data = df.copy() if self.config.copy else df
 
         self._validate_input(data)
 
@@ -153,7 +181,10 @@ class MomentumFeatures(BaseFeatureGenerator):
         data = self._momentum_regime(data)
         data = self._momentum_intelligence(data)
 
-        return data
+        if self.config.fillna:
+            data = data.replace([np.inf, -np.inf], np.nan)
+
+        return self.finalize_frame(data, source_columns)
 
     ##########################################################################
     # Validation
@@ -170,16 +201,10 @@ class MomentumFeatures(BaseFeatureGenerator):
             VOLUME,
         ]
 
-        missing = [
-            c
-            for c in required
-            if c not in df.columns
-        ]
+        missing = [c for c in required if c not in df.columns]
 
         if missing:
-            raise ValueError(
-                f"Missing required columns: {missing}"
-            )
+            raise ValueError(f"Missing required columns: {missing}")
 
     ##########################################################################
     # Cache
@@ -198,15 +223,11 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         median = (h + l) / 2.0
 
-        weighted_close = (
-            h + l + 2.0 * c
-        ) / 4.0
+        weighted_close = (h + l + 2.0 * c) / 4.0
 
         returns = c.pct_change()
 
-        log_returns = np.log(
-            c / c.shift(1)
-        )
+        log_returns = np.log(c / c.shift(1))
 
         prev_close = c.shift(1)
 
@@ -241,9 +262,7 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _check_window(window: int):
 
         if window < 2:
-            raise ValueError(
-                "window must be >= 2"
-            )
+            raise ValueError("window must be >= 2")
 
     ##########################################################################
     # Rolling Utilities
@@ -338,11 +357,7 @@ class MomentumFeatures(BaseFeatureGenerator):
         window: int,
     ) -> pd.Series:
 
-        return (
-            series
-            .rolling(window)
-            .rank(pct=True)
-        )
+        return series.rolling(window).rank(pct=True)
 
     ##########################################################################
 
@@ -356,9 +371,7 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         std = series.rolling(window).std()
 
-        return (
-            series - mean
-        ) / (std + EPS)
+        return (series - mean) / (std + EPS)
 
     ##########################################################################
 
@@ -383,16 +396,9 @@ class MomentumFeatures(BaseFeatureGenerator):
 
             y_mean = y.mean()
 
-            return (
-                ((x - x_mean) * (y - y_mean)).sum()
-                / denominator
-            )
+            return ((x - x_mean) * (y - y_mean)).sum() / denominator
 
-        return (
-            series
-            .rolling(window)
-            .apply(_calc, raw=True)
-        )
+        return series.rolling(window).apply(_calc, raw=True)
 
     ##########################################################################
 
@@ -409,16 +415,12 @@ class MomentumFeatures(BaseFeatureGenerator):
     def normalize(
         series: pd.Series,
     ) -> pd.Series:
+        """Causally min-max normalize against observations available so far."""
+        minimum = series.expanding(min_periods=1).min()
 
-        minimum = series.min()
+        maximum = series.expanding(min_periods=1).max()
 
-        maximum = series.max()
-
-        return (
-            (series - minimum)
-            /
-            (maximum - minimum + EPS)
-        )
+        return (series - minimum) / (maximum - minimum + EPS)
 
     ##########################################################################
 
@@ -432,11 +434,7 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         high = series.rolling(window).max()
 
-        return (
-            series - low
-        ) / (
-            high - low + EPS
-        )
+        return (series - low) / (high - low + EPS)
 
     ##########################################################################
 
@@ -448,20 +446,9 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         median = series.rolling(window).median()
 
-        mad = (
-            (
-                series - median
-            )
-            .abs()
-            .rolling(window)
-            .median()
-        )
+        mad = (series - median).abs().rolling(window).median()
 
-        return (
-            series - median
-        ) / (
-            1.4826 * mad + EPS
-        )
+        return (series - median) / (1.4826 * mad + EPS)
 
     ##########################################################################
 
@@ -471,9 +458,7 @@ class MomentumFeatures(BaseFeatureGenerator):
         threshold: float = 0.7,
     ) -> pd.Series:
 
-        return (
-            score >= threshold
-        ).astype(np.int8)
+        return (score >= threshold).astype(np.int8)
 
     ##########################################################################
 
@@ -542,30 +527,42 @@ class MomentumFeatures(BaseFeatureGenerator):
         ###############################################################
 
         for period in RSI_PERIODS:
-            df[f"RSI_{period}"] = ta.rsi(
-                close=df[CLOSE],
-                length=period,
-            ).astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"RSI_{period}",
+                values=pd.Series(
+                    ta.rsi(close=df[CLOSE], length=period).astype(np.float32),
+                    index=df.index,
+                ),
+            )
 
         ###############################################################
         # ROC
         ###############################################################
 
         for period in ROC_PERIODS:
-            df[f"ROC_{period}"] = ta.roc(
-                close=df[CLOSE],
-                length=period,
-            ).astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"ROC_{period}",
+                values=pd.Series(
+                    ta.roc(close=df[CLOSE], length=period).astype(np.float32),
+                    index=df.index,
+                ),
+            )
 
         ###############################################################
         # MOM
         ###############################################################
 
         for period in MOM_PERIODS:
-            df[f"MOM_{period}"] = ta.mom(
-                close=df[CLOSE],
-                length=period,
-            ).astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"MOM_{period}",
+                values=pd.Series(
+                    ta.mom(close=df[CLOSE], length=period).astype(np.float32),
+                    index=df.index,
+                ),
+            )
 
         ###############################################################
         # STOCHASTIC
@@ -580,9 +577,17 @@ class MomentumFeatures(BaseFeatureGenerator):
             smooth_k=3,
         )
 
-        df["STOCH_K_14"] = stoch.iloc[:, 0].astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="STOCH_K_14",
+            values=pd.Series(stoch.iloc[:, 0].astype(np.float32), index=df.index),
+        )
 
-        df["STOCH_D_14"] = stoch.iloc[:, 1].astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="STOCH_D_14",
+            values=pd.Series(stoch.iloc[:, 1].astype(np.float32), index=df.index),
+        )
 
         ###############################################################
         # Registry
@@ -639,13 +644,21 @@ class MomentumFeatures(BaseFeatureGenerator):
         # First derivative
         ##################################################################
 
-        df[f"{prefix}_Slope"] = (x.diff()).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name=f"{prefix}_Slope",
+            values=pd.Series(x.diff().astype(np.float32), index=df.index),
+        )
 
         ##################################################################
         # Second derivative
         ##################################################################
 
-        df[f"{prefix}_Acceleration"] = (x.diff().diff()).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name=f"{prefix}_Acceleration",
+            values=pd.Series(x.diff().diff().astype(np.float32), index=df.index),
+        )
 
         ##################################################################
         # EMA
@@ -657,20 +670,29 @@ class MomentumFeatures(BaseFeatureGenerator):
                 adjust=False,
             ).mean()
 
-            df[f"{prefix}_EMA{span}"] = ema.astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_EMA{span}",
+                values=pd.Series(ema.astype(np.float32), index=df.index),
+            )
 
-            df[f"{prefix}_DistanceEMA{span}"] = (x - ema).astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_DistanceEMA{span}",
+                values=pd.Series((x - ema).astype(np.float32), index=df.index),
+            )
 
         ##################################################################
         # Linear regression slope
         ##################################################################
 
-        df[f"{prefix}_TrendSlope"] = (
-            self.slope(
-                x,
-                SLOPE_WINDOW,
-            )
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name=f"{prefix}_TrendSlope",
+            values=pd.Series(
+                self.slope(x, SLOPE_WINDOW).astype(np.float32), index=df.index
+            ),
+        )
 
         ##################################################################
         # Rolling statistics
@@ -688,52 +710,92 @@ class MomentumFeatures(BaseFeatureGenerator):
 
             ##############################################################
 
-            df[f"{prefix}_Mean{window}"] = mean.astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Mean{window}",
+                values=pd.Series(mean.astype(np.float32), index=df.index),
+            )
 
-            df[f"{prefix}_Std{window}"] = std.astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Std{window}",
+                values=pd.Series(std.astype(np.float32), index=df.index),
+            )
 
-            df[f"{prefix}_Min{window}"] = minimum.astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Min{window}",
+                values=pd.Series(minimum.astype(np.float32), index=df.index),
+            )
 
-            df[f"{prefix}_Max{window}"] = maximum.astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Max{window}",
+                values=pd.Series(maximum.astype(np.float32), index=df.index),
+            )
 
-            df[f"{prefix}_Range{window}"] = rng.astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Range{window}",
+                values=pd.Series(rng.astype(np.float32), index=df.index),
+            )
 
             ##############################################################
             # Z-score
             ##############################################################
 
-            df[f"{prefix}_ZScore{window}"] = ((x - mean) / (std + EPS)).astype(
-                np.float32
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_ZScore{window}",
+                values=pd.Series(
+                    ((x - mean) / (std + EPS)).astype(np.float32), index=df.index
+                ),
             )
 
             ##############################################################
             # Min-Max Position
             ##############################################################
 
-            df[f"{prefix}_Position{window}"] = ((x - minimum) / (rng + EPS)).astype(
-                np.float32
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Position{window}",
+                values=pd.Series(
+                    ((x - minimum) / (rng + EPS)).astype(np.float32), index=df.index
+                ),
             )
 
             ##############################################################
             # Percentile
             ##############################################################
 
-            df[f"{prefix}_Percentile{window}"] = (roll.rank(pct=True)).astype(
-                np.float32
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Percentile{window}",
+                values=pd.Series(
+                    roll.rank(pct=True).astype(np.float32), index=df.index
+                ),
             )
 
             ##############################################################
             # Distance to Mean
             ##############################################################
 
-            df[f"{prefix}_DistanceMean{window}"] = (x - mean).astype(np.float32)
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_DistanceMean{window}",
+                values=pd.Series((x - mean).astype(np.float32), index=df.index),
+            )
 
             ##############################################################
             # Rolling Volatility
             ##############################################################
 
-            df[f"{prefix}_Volatility{window}"] = (std / (mean.abs() + EPS)).astype(
-                np.float32
+            self.add_feature(
+                df=df,
+                name=f"{prefix}_Volatility{window}",
+                values=pd.Series(
+                    (std / (mean.abs() + EPS)).astype(np.float32), index=df.index
+                ),
             )
 
     ##############################################################################
@@ -750,11 +812,29 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         rsi5 = df["RSI_5"]
 
-        df["RSI5_Overbought"] = (rsi5 >= 70).astype(np.int8)
-        df["RSI5_Oversold"] = (rsi5 <= 30).astype(np.int8)
-        df["RSI5_BullZone"] = (rsi5 > 50).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="RSI5_Overbought",
+            values=pd.Series((rsi5 >= 70).astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="RSI5_Oversold",
+            values=pd.Series((rsi5 <= 30).astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="RSI5_BullZone",
+            values=pd.Series((rsi5 > 50).astype(np.int8), index=df.index),
+        )
 
-        df["RSI5_NearExtreme"] = ((rsi5 >= 80) | (rsi5 <= 20)).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="RSI5_NearExtreme",
+            values=pd.Series(
+                ((rsi5 >= 80) | (rsi5 <= 20)).astype(np.int8), index=df.index
+            ),
+        )
 
         ##############################################################
         # RSI 7
@@ -762,11 +842,29 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         rsi7 = df["RSI_7"]
 
-        df["RSI7_Overbought"] = (rsi7 >= 70).astype(np.int8)
-        df["RSI7_Oversold"] = (rsi7 <= 30).astype(np.int8)
-        df["RSI7_BullZone"] = (rsi7 > 50).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="RSI7_Overbought",
+            values=pd.Series((rsi7 >= 70).astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="RSI7_Oversold",
+            values=pd.Series((rsi7 <= 30).astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="RSI7_BullZone",
+            values=pd.Series((rsi7 > 50).astype(np.int8), index=df.index),
+        )
 
-        df["RSI7_NearExtreme"] = ((rsi7 >= 80) | (rsi7 <= 20)).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="RSI7_NearExtreme",
+            values=pd.Series(
+                ((rsi7 >= 80) | (rsi7 <= 20)).astype(np.int8), index=df.index
+            ),
+        )
 
         ##############################################################
         # Stochastic
@@ -775,18 +873,42 @@ class MomentumFeatures(BaseFeatureGenerator):
         k = df["STOCH_K_14"]
         d = df["STOCH_D_14"]
 
-        df["STOCH_Overbought"] = (k >= 80).astype(np.int8)
-        df["STOCH_Oversold"] = (k <= 20).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="STOCH_Overbought",
+            values=pd.Series((k >= 80).astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="STOCH_Oversold",
+            values=pd.Series((k <= 20).astype(np.int8), index=df.index),
+        )
 
         bull_cross = (k > d) & (k.shift(1) <= d.shift(1))
         bear_cross = (k < d) & (k.shift(1) >= d.shift(1))
 
-        df["STOCH_BullCross"] = bull_cross.astype(np.int8)
-        df["STOCH_BearCross"] = bear_cross.astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="STOCH_BullCross",
+            values=pd.Series(bull_cross.astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="STOCH_BearCross",
+            values=pd.Series(bear_cross.astype(np.int8), index=df.index),
+        )
 
-        df["STOCH_KAboveD"] = (k > d).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="STOCH_KAboveD",
+            values=pd.Series((k > d).astype(np.int8), index=df.index),
+        )
 
-        df["STOCH_Spread"] = (k - d).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="STOCH_Spread",
+            values=pd.Series((k - d).astype(np.float32), index=df.index),
+        )
 
         ##############################################################
         # ROC
@@ -795,14 +917,30 @@ class MomentumFeatures(BaseFeatureGenerator):
         roc3 = df["ROC_3"]
         roc5 = df["ROC_5"]
 
-        df["ROC3_Positive"] = (roc3 > 0).astype(np.int8)
-        df["ROC5_Positive"] = (roc5 > 0).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="ROC3_Positive",
+            values=pd.Series((roc3 > 0).astype(np.int8), index=df.index),
+        )
+        self.add_feature(
+            df=df,
+            name="ROC5_Positive",
+            values=pd.Series((roc5 > 0).astype(np.int8), index=df.index),
+        )
 
-        df["ROC3_Acceleration"] = (roc3 > roc5).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="ROC3_Acceleration",
+            values=pd.Series((roc3 > roc5).astype(np.int8), index=df.index),
+        )
 
         roc5_median = roc5.rolling(20, min_periods=20).median()
 
-        df["ROC5_Strong"] = (roc5 > roc5_median).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="ROC5_Strong",
+            values=pd.Series((roc5 > roc5_median).astype(np.int8), index=df.index),
+        )
 
         ##############################################################
         # Momentum
@@ -811,16 +949,26 @@ class MomentumFeatures(BaseFeatureGenerator):
         mom5 = df["MOM_5"]
         mom10 = df["MOM_10"]
 
-        df["MOM_Bullish"] = ((mom5 > 0) & (mom10 > 0)).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="MOM_Bullish",
+            values=pd.Series(
+                ((mom5 > 0) & (mom10 > 0)).astype(np.int8), index=df.index
+            ),
+        )
 
-        df["MOM_Acceleration"] = (mom5 > mom10).astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="MOM_Acceleration",
+            values=pd.Series((mom5 > mom10).astype(np.int8), index=df.index),
+        )
 
         return df
 
     ##############################################################################
     # Momentum Divergence
     ##############################################################################
-    
+
     def _momentum_divergence(
         self,
         df: pd.DataFrame,
@@ -866,13 +1014,29 @@ class MomentumFeatures(BaseFeatureGenerator):
         # Divergence Features
         # ------------------------------------------------------------------
 
-        df["RSI5_PriceDivergence"] = divergence(df["RSI_5"])
+        self.add_feature(
+            df=df,
+            name="RSI5_PriceDivergence",
+            values=pd.Series(divergence(df["RSI_5"]), index=df.index),
+        )
 
-        df["RSI7_PriceDivergence"] = divergence(df["RSI_7"])
+        self.add_feature(
+            df=df,
+            name="RSI7_PriceDivergence",
+            values=pd.Series(divergence(df["RSI_7"]), index=df.index),
+        )
 
-        df["STOCH_PriceDivergence"] = divergence(df["STOCH_K_14"])
+        self.add_feature(
+            df=df,
+            name="STOCH_PriceDivergence",
+            values=pd.Series(divergence(df["STOCH_K_14"]), index=df.index),
+        )
 
-        df["ROC_PriceDivergence"] = divergence(df["ROC_3"])
+        self.add_feature(
+            df=df,
+            name="ROC_PriceDivergence",
+            values=pd.Series(divergence(df["ROC_3"]), index=df.index),
+        )
 
         # ------------------------------------------------------------------
         # Momentum Consensus
@@ -887,7 +1051,13 @@ class MomentumFeatures(BaseFeatureGenerator):
             ]
         )
 
-        df["MomentumConsensus"] = np.nanmean(consensus, axis=1).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumConsensus",
+            values=pd.Series(
+                np.nanmean(consensus, axis=1).astype(np.float32), index=df.index
+            ),
+        )
 
         return df
 
@@ -926,8 +1096,13 @@ class MomentumFeatures(BaseFeatureGenerator):
             ]
         )
 
-        df["MomentumStrength"] = np.nanmean(strength_components, axis=1).astype(
-            np.float32
+        self.add_feature(
+            df=df,
+            name="MomentumStrength",
+            values=pd.Series(
+                np.nanmean(strength_components, axis=1).astype(np.float32),
+                index=df.index,
+            ),
         )
 
         ##################################################################
@@ -946,8 +1121,12 @@ class MomentumFeatures(BaseFeatureGenerator):
             ]
         )
 
-        df["MomentumAgreement"] = np.abs(np.nanmean(direction, axis=1)).astype(
-            np.float32
+        self.add_feature(
+            df=df,
+            name="MomentumAgreement",
+            values=pd.Series(
+                np.abs(np.nanmean(direction, axis=1)).astype(np.float32), index=df.index
+            ),
         )
 
         ##################################################################
@@ -966,7 +1145,13 @@ class MomentumFeatures(BaseFeatureGenerator):
             ]
         )
 
-        df["MomentumPersistence"] = np.nanmean(improving, axis=1).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumPersistence",
+            values=pd.Series(
+                np.nanmean(improving, axis=1).astype(np.float32), index=df.index
+            ),
+        )
 
         ##################################################################
         # 4. Momentum Stability
@@ -983,7 +1168,13 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         volatility = np.nanmean(variability, axis=1)
 
-        df["MomentumStability"] = (1.0 / (1.0 + volatility)).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumStability",
+            values=pd.Series(
+                (1.0 / (1.0 + volatility)).astype(np.float32), index=df.index
+            ),
+        )
 
         ##################################################################
         # 5. Composite Regime Score
@@ -996,7 +1187,11 @@ class MomentumFeatures(BaseFeatureGenerator):
             + 0.20 * df["MomentumStability"]
         )
 
-        df["MomentumRegimeScore"] = regime.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumRegimeScore",
+            values=pd.Series(regime.clip(0.0, 1.0).astype(np.float32), index=df.index),
+        )
 
         return df
 
@@ -1030,7 +1225,13 @@ class MomentumFeatures(BaseFeatureGenerator):
             + 0.30 * df["MomentumPersistence"]
         )
 
-        df["MomentumConfidence"] = confidence.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumConfidence",
+            values=pd.Series(
+                confidence.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
         ##################################################################
         # 2. Momentum Quality
@@ -1040,7 +1241,11 @@ class MomentumFeatures(BaseFeatureGenerator):
             df["MomentumStrength"] * df["MomentumAgreement"] * df["MomentumStability"]
         )
 
-        df["MomentumQuality"] = quality.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumQuality",
+            values=pd.Series(quality.clip(0.0, 1.0).astype(np.float32), index=df.index),
+        )
 
         ##################################################################
         # 3. Momentum Exhaustion
@@ -1062,7 +1267,13 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         exhaustion = 0.50 * overbought + 0.50 * divergence
 
-        df["MomentumExhaustion"] = exhaustion.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumExhaustion",
+            values=pd.Series(
+                exhaustion.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
         ##################################################################
         # 4. Momentum Timing
@@ -1070,7 +1281,11 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         timing = df["MomentumConfidence"] * (1.0 - df["MomentumExhaustion"])
 
-        df["MomentumTiming"] = timing.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumTiming",
+            values=pd.Series(timing.clip(0.0, 1.0).astype(np.float32), index=df.index),
+        )
 
         ##################################################################
         # 5. Final Composite Score
@@ -1083,8 +1298,12 @@ class MomentumFeatures(BaseFeatureGenerator):
             + 0.15 * (1.0 - df["MomentumExhaustion"])
         )
 
-        df["MomentumCompositeScore"] = composite.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MomentumCompositeScore",
+            values=pd.Series(
+                composite.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
         return df
-
-

@@ -122,7 +122,7 @@ class Pipeline:
                 try:
                     if fit_stages:
                         stage.mark_unfitted()
-                        stage.fit(current)
+                        self._fit_stage(stage, current)
                         stage.mark_fitted()
                         metadata.fitted = True
 
@@ -176,9 +176,9 @@ class Pipeline:
         metadata: StageMetadata,
     ) -> Any:
         if not stage.cache_enabled:
-            return stage.transform(data)
+            return self._invoke_transform(stage, data)
 
-        identity: CacheIdentity = stage.cache_identity(data)
+        identity = self._cache_identity(stage, data)
         metadata.cache_identity = identity.digest
         metadata.cache_namespace = identity.namespace
         metadata.cache_name = identity.name
@@ -187,7 +187,7 @@ class Pipeline:
             result = self.cache.load(identity)
         except CacheMissError:
             metadata.cache_status = "miss"
-            result = stage.transform(data)
+            result = self._invoke_transform(stage, data)
             self.cache.save(identity, result)
         except CacheCorruptionError as error:
             metadata.cache_status = "regenerated"
@@ -198,9 +198,25 @@ class Pipeline:
                 identity.digest,
             )
             self.cache.invalidate(identity)
-            result = stage.transform(data)
+            result = self._invoke_transform(stage, data)
             self.cache.save(identity, result)
         else:
             metadata.cached = True
             metadata.cache_status = "hit"
         return result
+
+    def _fit_stage(self, stage: PipelineStage, data: Any) -> None:
+        """Fit one stage; subclasses may supply a domain runtime context."""
+        stage.fit(data)
+
+    def _invoke_transform(self, stage: PipelineStage, data: Any) -> Any:
+        """Invoke one transform; subclasses may adapt the stage call contract."""
+        return stage.transform(data)
+
+    def _cache_identity(
+        self,
+        stage: PipelineStage,
+        data: Any,
+    ) -> CacheIdentity:
+        """Return the cache identity used for one stage invocation."""
+        return stage.cache_identity(data)

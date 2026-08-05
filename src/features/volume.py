@@ -41,7 +41,8 @@ from config.constants import (
     VOLUME,
 )
 
-from .base import FeatureGenerator
+from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
+from .configuration import resolve_feature_config, validate_common_config
 
 
 ###############################################################################
@@ -71,7 +72,8 @@ CMF_LENGTH = 20
 # Configuration
 ###############################################################################
 
-@dataclass(slots=True)
+
+@dataclass(frozen=True, slots=True)
 class VolumeConfig:
     """
     Configuration of the volume feature engine.
@@ -85,10 +87,14 @@ class VolumeConfig:
 
     copy: bool = True
 
+    def __post_init__(self) -> None:
+        validate_common_config(self)
+
 
 ###############################################################################
 # Cache
 ###############################################################################
+
 
 @dataclass(slots=True)
 class VolumeCache:
@@ -117,7 +123,8 @@ class VolumeCache:
 # Feature Generator
 ###############################################################################
 
-class VolumeFeatures(FeatureGenerator):
+
+class VolumeFeatures(BaseFeatureGenerator):
     """
     Production-quality volume feature generator.
 
@@ -145,10 +152,17 @@ class VolumeFeatures(FeatureGenerator):
         self,
         config: VolumeConfig | None = None,
     ) -> None:
-
-        super().__init__()
-
-        self.config = config or VolumeConfig()
+        self.config = resolve_feature_config(config, VolumeConfig)
+        super().__init__(
+            FeatureMetadata(
+                name="VolumeFeatures",
+                category="volume",
+                description="Volume and money-flow feature generator.",
+                feature_prefix="Volume",
+                tags=("volume", "liquidity", "money_flow"),
+            ),
+            configuration=self.config,
+        )
 
         self._indicator_columns: list[str] = []
 
@@ -159,6 +173,7 @@ class VolumeFeatures(FeatureGenerator):
     def transform(
         self,
         df: pd.DataFrame,
+        context: FeatureContext | None = None,
     ) -> pd.DataFrame:
         """
         Construct all volume features.
@@ -172,6 +187,9 @@ class VolumeFeatures(FeatureGenerator):
         DataFrame
         """
 
+        if not self.enabled:
+            return self.disabled_frame(df)
+        source_columns = tuple(df.columns)
         self._validate(df)
 
         data = df.copy() if self.config.copy else df
@@ -192,7 +210,7 @@ class VolumeFeatures(FeatureGenerator):
         if self.config.fillna:
             data = self._fill_missing(data)
 
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation
@@ -211,16 +229,10 @@ class VolumeFeatures(FeatureGenerator):
             VOLUME,
         )
 
-        missing = [
-            column
-            for column in required
-            if column not in df.columns
-        ]
+        missing = [column for column in required if column not in df.columns]
 
         if missing:
-            raise ValueError(
-                f"Missing required columns: {missing}"
-            )
+            raise ValueError(f"Missing required columns: {missing}")
 
     ###########################################################################
     # Cache
@@ -272,11 +284,7 @@ class VolumeFeatures(FeatureGenerator):
             min_periods=window,
         ).std()
 
-        return (
-            (series - mean)
-            /
-            (std + EPS)
-        )
+        return (series - mean) / (std + EPS)
 
     @staticmethod
     def slope(
@@ -292,7 +300,7 @@ class VolumeFeatures(FeatureGenerator):
         x = np.arange(window, dtype=np.float64)
         x_mean = x.mean()
         x_centered = x - x_mean
-        denom = np.sum(x_centered ** 2)
+        denom = np.sum(x_centered**2)
 
         def _slope(values: np.ndarray) -> float:
             y = np.asarray(values, dtype=np.float64)
@@ -300,8 +308,7 @@ class VolumeFeatures(FeatureGenerator):
             return np.sum((y - y_mean) * x_centered) / denom
 
         return (
-            series
-            .rolling(window, min_periods=window)
+            series.rolling(window, min_periods=window)
             .apply(_slope, raw=True)
             .astype(np.float32)
         )
@@ -320,8 +327,7 @@ class VolumeFeatures(FeatureGenerator):
             return np.mean(values <= last)
 
         return (
-            series
-            .rolling(window, min_periods=window)
+            series.rolling(window, min_periods=window)
             .apply(_percentile, raw=True)
             .astype(np.float32)
         )
@@ -366,45 +372,70 @@ class VolumeFeatures(FeatureGenerator):
         # Money Flow Index
         ###############################################################
 
-        df["MFI_14"] = ta.mfi(
-            high=cache.high,
-            low=cache.low,
-            close=cache.close,
-            volume=cache.volume,
-            length=MFI_LENGTH,
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MFI_14",
+            values=pd.Series(
+                ta.mfi(
+                    high=cache.high,
+                    low=cache.low,
+                    close=cache.close,
+                    volume=cache.volume,
+                    length=MFI_LENGTH,
+                ).astype(np.float32),
+                index=df.index,
+            ),
+        )
 
         ###############################################################
         # Chaikin Money Flow
         ###############################################################
 
-        df["CMF_20"] = ta.cmf(
-            high=cache.high,
-            low=cache.low,
-            close=cache.close,
-            volume=cache.volume,
-            length=CMF_LENGTH,
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="CMF_20",
+            values=pd.Series(
+                ta.cmf(
+                    high=cache.high,
+                    low=cache.low,
+                    close=cache.close,
+                    volume=cache.volume,
+                    length=CMF_LENGTH,
+                ).astype(np.float32),
+                index=df.index,
+            ),
+        )
 
         ###############################################################
         # On Balance Volume
         ###############################################################
 
-        df["OBV"] = ta.obv(
-            close=cache.close,
-            volume=cache.volume,
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="OBV",
+            values=pd.Series(
+                ta.obv(close=cache.close, volume=cache.volume).astype(np.float32),
+                index=df.index,
+            ),
+        )
 
         ###############################################################
         # Accumulation / Distribution Line
         ###############################################################
 
-        df["AD"] = ta.ad(
-            high=cache.high,
-            low=cache.low,
-            close=cache.close,
-            volume=cache.volume,
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="AD",
+            values=pd.Series(
+                ta.ad(
+                    high=cache.high,
+                    low=cache.low,
+                    close=cache.close,
+                    volume=cache.volume,
+                ).astype(np.float32),
+                index=df.index,
+            ),
+        )
 
         ###############################################################
         # Register indicator columns for later iterations
@@ -457,27 +488,45 @@ class VolumeFeatures(FeatureGenerator):
             min_periods=20,
         ).mean()
 
-        df["RelativeVolume5"] = (volume / (sma5 + EPS)).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="RelativeVolume5",
+            values=pd.Series(
+                (volume / (sma5 + EPS)).astype(np.float32), index=df.index
+            ),
+        )
 
-        df["RelativeVolume20"] = (volume / (sma20 + EPS)).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="RelativeVolume20",
+            values=pd.Series(
+                (volume / (sma20 + EPS)).astype(np.float32), index=df.index
+            ),
+        )
 
         ###############################################################
         # Rolling Z-score
         ###############################################################
 
-        df["VolumeZScore20"] = self.rolling_zscore(
-            volume,
-            20,
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumeZScore20",
+            values=pd.Series(
+                self.rolling_zscore(volume, 20).astype(np.float32), index=df.index
+            ),
+        )
 
         ###############################################################
         # Rolling Percentile
         ###############################################################
 
-        df["VolumePercentile20"] = self.rolling_percentile(
-            volume,
-            20,
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumePercentile20",
+            values=pd.Series(
+                self.rolling_percentile(volume, 20).astype(np.float32), index=df.index
+            ),
+        )
 
         ###############################################################
         # Abnormal Volume Detection
@@ -490,7 +539,11 @@ class VolumeFeatures(FeatureGenerator):
 
         spike = (df["RelativeVolume20"] > 2.0) | (df["VolumeZScore20"] > 2.0)
 
-        df["VolumeSpike"] = spike.astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="VolumeSpike",
+            values=pd.Series(spike.astype(np.int8), index=df.index),
+        )
 
         return df
 
@@ -531,8 +584,15 @@ class VolumeFeatures(FeatureGenerator):
 
         relative_volume = df["RelativeVolume20"]
 
-        df["PriceVolumeCorrelation20"] = (
-            returns.rolling(20, min_periods=20).corr(relative_volume).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="PriceVolumeCorrelation20",
+            values=pd.Series(
+                returns.rolling(20, min_periods=20)
+                .corr(relative_volume)
+                .astype(np.float32),
+                index=df.index,
+            ),
         )
 
         ###############################################################
@@ -549,9 +609,16 @@ class VolumeFeatures(FeatureGenerator):
             min_periods=20,
         ).sum()
 
-        df["UpVolumeRatio20"] = (
-            up_volume.rolling(20, min_periods=20).sum() / (total_volume + EPS)
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="UpVolumeRatio20",
+            values=pd.Series(
+                (
+                    up_volume.rolling(20, min_periods=20).sum() / (total_volume + EPS)
+                ).astype(np.float32),
+                index=df.index,
+            ),
+        )
 
         ###############################################################
         # 3. Down Volume Ratio
@@ -562,16 +629,28 @@ class VolumeFeatures(FeatureGenerator):
             0.0,
         )
 
-        df["DownVolumeRatio20"] = (
-            down_volume.rolling(20, min_periods=20).sum() / (total_volume + EPS)
-        ).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="DownVolumeRatio20",
+            values=pd.Series(
+                (
+                    down_volume.rolling(20, min_periods=20).sum() / (total_volume + EPS)
+                ).astype(np.float32),
+                index=df.index,
+            ),
+        )
 
         ###############################################################
         # 4. Price-Volume Efficiency
         ###############################################################
 
-        df["PriceVolumeEfficiency"] = (returns.abs() / (relative_volume + EPS)).astype(
-            np.float32
+        self.add_feature(
+            df=df,
+            name="PriceVolumeEfficiency",
+            values=pd.Series(
+                (returns.abs() / (relative_volume + EPS)).astype(np.float32),
+                index=df.index,
+            ),
         )
 
         ###############################################################
@@ -588,7 +667,11 @@ class VolumeFeatures(FeatureGenerator):
 
         confirmation = (returns.abs() > 0.0) & (relative_volume > 1.20)
 
-        df["PriceConfirmedByVolume"] = confirmation.astype(np.int8)
+        self.add_feature(
+            df=df,
+            name="PriceConfirmedByVolume",
+            values=pd.Series(confirmation.astype(np.int8), index=df.index),
+        )
 
         return df
 
@@ -624,7 +707,11 @@ class VolumeFeatures(FeatureGenerator):
             VOLUME_SLOPE_WINDOW,
         )
 
-        df["VolumeSlope5"] = slope.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumeSlope5",
+            values=pd.Series(slope.astype(np.float32), index=df.index),
+        )
 
         ##################################################################
         # 2. Relative to EMA(5)
@@ -635,7 +722,13 @@ class VolumeFeatures(FeatureGenerator):
             adjust=False,
         ).mean()
 
-        df["VolumeEMA5Ratio"] = (volume / (ema5 + EPS)).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumeEMA5Ratio",
+            values=pd.Series(
+                (volume / (ema5 + EPS)).astype(np.float32), index=df.index
+            ),
+        )
 
         ##################################################################
         # 3. Consecutive Higher Volume
@@ -649,13 +742,21 @@ class VolumeFeatures(FeatureGenerator):
 
         consecutive = consecutive.where(higher, 0)
 
-        df["ConsecutiveHigherVolume"] = consecutive.astype(np.int16)
+        self.add_feature(
+            df=df,
+            name="ConsecutiveHigherVolume",
+            values=pd.Series(consecutive.astype(np.int16), index=df.index),
+        )
 
         ##################################################################
         # 4. Volume Acceleration
         ##################################################################
 
-        df["VolumeAcceleration"] = (slope.diff()).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumeAcceleration",
+            values=pd.Series(slope.diff().astype(np.float32), index=df.index),
+        )
 
         return df
 
@@ -709,7 +810,13 @@ class VolumeFeatures(FeatureGenerator):
             ]
         )
 
-        df["MoneyFlowStrength"] = np.nanmean(strength, axis=1).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MoneyFlowStrength",
+            values=pd.Series(
+                np.nanmean(strength, axis=1).astype(np.float32), index=df.index
+            ),
+        )
 
         ###############################################################
         # 2. Money Flow Agreement
@@ -724,8 +831,12 @@ class VolumeFeatures(FeatureGenerator):
             ]
         )
 
-        df["MoneyFlowAgreement"] = np.abs(np.nanmean(direction, axis=1)).astype(
-            np.float32
+        self.add_feature(
+            df=df,
+            name="MoneyFlowAgreement",
+            values=pd.Series(
+                np.abs(np.nanmean(direction, axis=1)).astype(np.float32), index=df.index
+            ),
         )
 
         ###############################################################
@@ -741,7 +852,13 @@ class VolumeFeatures(FeatureGenerator):
             ]
         )
 
-        df["MoneyFlowPersistence"] = np.nanmean(improving, axis=1).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MoneyFlowPersistence",
+            values=pd.Series(
+                np.nanmean(improving, axis=1).astype(np.float32), index=df.index
+            ),
+        )
 
         ###############################################################
         # 4. Money Flow Quality
@@ -753,7 +870,13 @@ class VolumeFeatures(FeatureGenerator):
             * (0.5 + 0.5 * df["MoneyFlowPersistence"])
         )
 
-        df["MoneyFlowQuality"] = quality.clip(-1.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="MoneyFlowQuality",
+            values=pd.Series(
+                quality.clip(-1.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
         return df
 
@@ -813,7 +936,13 @@ class VolumeFeatures(FeatureGenerator):
             + 0.20 * (trend + 1.0) / 2.0
         )
 
-        df["VolumeConfidence"] = confidence.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumeConfidence",
+            values=pd.Series(
+                confidence.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
         ####################################################################
         # 2. Final Composite Score
@@ -827,6 +956,12 @@ class VolumeFeatures(FeatureGenerator):
             + 0.15 * df["PriceVolumeCorrelation20"].fillna(0).clip(-1, 1).add(1).div(2)
         )
 
-        df["VolumeCompositeScore"] = composite.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolumeCompositeScore",
+            values=pd.Series(
+                composite.clip(0.0, 1.0).astype(np.float32), index=df.index
+            ),
+        )
 
         return df

@@ -29,7 +29,7 @@ class FeatureRegistry:
         feature: BaseFeatureGenerator,
     ) -> bool:
 
-        if not self.settings.is_enabled(feature.category):
+        if not feature.enabled or not self.settings.is_enabled(feature.category):
             return False
 
         name = feature.name

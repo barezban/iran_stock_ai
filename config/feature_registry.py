@@ -9,6 +9,12 @@ from typing import Final, Mapping
 
 FEATURE_GROUP_NAMES: Final[tuple[str, ...]] = (
     "price_action",
+    "consecutive",
+    "statistical",
+    "expansion_contraction",
+    "gap",
+    "rolling_position",
+    "swing_structure",
     "volume",
     "trend",
     "momentum",

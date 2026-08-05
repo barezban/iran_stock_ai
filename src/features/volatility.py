@@ -39,7 +39,8 @@ from config.constants import (
     CLOSE,
 )
 
-from .base import FeatureGenerator
+from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
+from .configuration import resolve_feature_config, validate_common_config
 
 
 ###############################################################################
@@ -59,7 +60,8 @@ REGIME_WINDOW = 20
 # Configuration
 ###############################################################################
 
-@dataclass(slots=True)
+
+@dataclass(frozen=True, slots=True)
 class VolatilityConfig:
     """
     Configuration of the volatility feature engine.
@@ -73,10 +75,14 @@ class VolatilityConfig:
 
     fillna: bool = False
 
+    def __post_init__(self) -> None:
+        validate_common_config(self)
+
 
 ###############################################################################
 # Cache
 ###############################################################################
+
 
 @dataclass(slots=True)
 class VolatilityCache:
@@ -105,7 +111,8 @@ class VolatilityCache:
 # Feature Generator
 ###############################################################################
 
-class VolatilityFeatures(FeatureGenerator):
+
+class VolatilityFeatures(BaseFeatureGenerator):
     """
     Production-quality volatility feature generator.
     """
@@ -118,10 +125,17 @@ class VolatilityFeatures(FeatureGenerator):
         self,
         config: VolatilityConfig | None = None,
     ) -> None:
-
-        super().__init__()
-
-        self.config = config or VolatilityConfig()
+        self.config = resolve_feature_config(config, VolatilityConfig)
+        super().__init__(
+            FeatureMetadata(
+                name="VolatilityFeatures",
+                category="volatility",
+                description="Volatility and volatility-regime feature generator.",
+                feature_prefix="Volatility",
+                tags=("price", "volatility", "risk"),
+            ),
+            configuration=self.config,
+        )
 
     ###########################################################################
     # Public API
@@ -130,11 +144,15 @@ class VolatilityFeatures(FeatureGenerator):
     def transform(
         self,
         df: pd.DataFrame,
+        context: FeatureContext | None = None,
     ) -> pd.DataFrame:
         """
         Generate all volatility features.
         """
 
+        if not self.enabled:
+            return self.disabled_frame(df)
+        source_columns = tuple(df.columns)
         self._validate(df)
 
         data = df.copy() if self.config.copy else df
@@ -153,7 +171,7 @@ class VolatilityFeatures(FeatureGenerator):
         if self.config.fillna:
             data = self._fill_missing(data)
 
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation
@@ -171,16 +189,10 @@ class VolatilityFeatures(FeatureGenerator):
             CLOSE,
         )
 
-        missing = [
-            c
-            for c in required
-            if c not in df.columns
-        ]
+        missing = [c for c in required if c not in df.columns]
 
         if missing:
-            raise ValueError(
-                f"Missing required columns: {missing}"
-            )
+            raise ValueError(f"Missing required columns: {missing}")
 
     ###########################################################################
     # Cache Builder
@@ -245,11 +257,7 @@ class VolatilityFeatures(FeatureGenerator):
             min_periods=window,
         ).std()
 
-        return (
-            (series - mean)
-            /
-            (std + EPS)
-        ).astype(np.float32)
+        return ((series - mean) / (std + EPS)).astype(np.float32)
 
     @staticmethod
     def rolling_percentile(
@@ -262,8 +270,7 @@ class VolatilityFeatures(FeatureGenerator):
             return np.mean(x <= x[-1])
 
         return (
-            series
-            .rolling(window, min_periods=window)
+            series.rolling(window, min_periods=window)
             .apply(func, raw=True)
             .astype(np.float32)
         )
@@ -281,7 +288,7 @@ class VolatilityFeatures(FeatureGenerator):
 
         x_center = x - x.mean()
 
-        denom = np.sum(x_center ** 2)
+        denom = np.sum(x_center**2)
 
         def calc(y):
 
@@ -292,8 +299,7 @@ class VolatilityFeatures(FeatureGenerator):
             return np.sum(yc * x_center) / denom
 
         return (
-            series
-            .rolling(window, min_periods=window)
+            series.rolling(window, min_periods=window)
             .apply(calc, raw=True)
             .astype(np.float32)
         )
@@ -330,8 +336,7 @@ class VolatilityFeatures(FeatureGenerator):
             return 1.0 - ss_res / ss_tot
 
         return (
-            series
-            .rolling(window, min_periods=window)
+            series.rolling(window, min_periods=window)
             .apply(calc, raw=True)
             .astype(np.float32)
         )
@@ -345,22 +350,16 @@ class VolatilityFeatures(FeatureGenerator):
         Scale-invariant normalization.
         """
 
-        return (
-            series
-            /
-            (reference + EPS)
-        ).astype(np.float32)
+        return (series / (reference + EPS)).astype(np.float32)
 
     @staticmethod
     def _fill_missing(
         df: pd.DataFrame,
     ) -> pd.DataFrame:
 
-        return (
-            df.replace(
-                [np.inf, -np.inf],
-                np.nan,
-            )
+        return df.replace(
+            [np.inf, -np.inf],
+            np.nan,
         )
 
     ###############################################################################
@@ -405,13 +404,23 @@ class VolatilityFeatures(FeatureGenerator):
         # Store ATR internally
         ####################################################################
 
-        df["ATR14"] = atr
+        self.add_feature(
+            df=df,
+            name="ATR14",
+            values=pd.Series(atr, index=df.index),
+        )
 
         ####################################################################
         # ATR normalized by price
         ####################################################################
 
-        df["ATRRatio14"] = (atr / (cache.close + EPS)).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="ATRRatio14",
+            values=pd.Series(
+                (atr / (cache.close + EPS)).astype(np.float32), index=df.index
+            ),
+        )
 
         return df
 
@@ -459,7 +468,11 @@ class VolatilityFeatures(FeatureGenerator):
             min_periods=HV_WINDOW,
         ).std()
 
-        df["HistoricalVolatility20"] = hv.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="HistoricalVolatility20",
+            values=pd.Series(hv.astype(np.float32), index=df.index),
+        )
 
         ####################################################################
         # Relative ATR
@@ -476,7 +489,13 @@ class VolatilityFeatures(FeatureGenerator):
             .mean()
         )
 
-        df["RelativeATR"] = (df["ATR14"] / (atr_mean + EPS)).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="RelativeATR",
+            values=pd.Series(
+                (df["ATR14"] / (atr_mean + EPS)).astype(np.float32), index=df.index
+            ),
+        )
 
         return df
 
@@ -549,7 +568,11 @@ class VolatilityFeatures(FeatureGenerator):
 
         expansion = np.tanh(expansion)
 
-        df["VolatilityExpansion"] = expansion.astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolatilityExpansion",
+            values=pd.Series(expansion.astype(np.float32), index=df.index),
+        )
 
         return df
 
@@ -628,6 +651,10 @@ class VolatilityFeatures(FeatureGenerator):
 
         score = (score - np.nanmin(score)) / (np.nanmax(score) - np.nanmin(score) + EPS)
 
-        df["VolatilityCompositeScore"] = score.clip(0.0, 1.0).astype(np.float32)
+        self.add_feature(
+            df=df,
+            name="VolatilityCompositeScore",
+            values=pd.Series(score.clip(0.0, 1.0).astype(np.float32), index=df.index),
+        )
 
         return df

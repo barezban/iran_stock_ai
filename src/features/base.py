@@ -1,176 +1,255 @@
+"""Validated feature-generator contracts integrated with the core pipeline."""
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Self
 
 import pandas as pd
+from pandas.api.types import is_float_dtype, pandas_dtype
+
+from src.core.stage import PipelineStage
 
 
-# ==========================================================
-# Feature Metadata
-# ==========================================================
+def _canonical_category(value: str) -> str:
+    return value.strip().lower().replace("-", " ").replace(" ", "_")
 
-@dataclass
+
+@dataclass(frozen=True, slots=True)
 class FeatureMetadata:
-    """
-    Metadata describing one feature generator.
-    """
+    """Stable identity and dependency metadata for one feature generator."""
 
     name: str
-
     version: str = "1.0.0"
-
     description: str = ""
-
     category: str = ""
-
     feature_prefix: str = ""
+    dependencies: Sequence[str] = ()
+    tags: Sequence[str] = ()
 
-    dependencies: List[str] = field(default_factory=list)
+    def __post_init__(self) -> None:
+        name = self.name.strip()
+        version = self.version.strip()
+        category = _canonical_category(self.category)
+        prefix = self.feature_prefix.strip()
+        description = self.description.strip()
+        dependencies = tuple(item.strip() for item in self.dependencies)
+        tags = tuple(item.strip().lower() for item in self.tags)
+        if not name:
+            raise ValueError("Feature generator name cannot be blank.")
+        if not version:
+            raise ValueError("Feature generator version cannot be blank.")
+        if not category:
+            raise ValueError("Feature generator category cannot be blank.")
+        if any(not item for item in dependencies):
+            raise ValueError("Feature dependencies must be non-blank strings.")
+        if name in dependencies:
+            raise ValueError("A feature generator cannot depend on itself.")
+        if len(set(dependencies)) != len(dependencies):
+            raise ValueError("Feature dependencies must be unique.")
+        if any(not item for item in tags) or len(set(tags)) != len(tags):
+            raise ValueError("Feature tags must be non-blank and unique.")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "version", version)
+        object.__setattr__(self, "description", description)
+        object.__setattr__(self, "category", category)
+        object.__setattr__(self, "feature_prefix", prefix)
+        object.__setattr__(self, "dependencies", dependencies)
+        object.__setattr__(self, "tags", tags)
 
-    tags: List[str] = field(default_factory=list)
 
-# ==========================================================
-# FeatureSet
-# ==========================================================
-
-@dataclass
+@dataclass(slots=True)
 class FeatureSet:
-    """
-    Container holding the feature matrix and feature metadata.
-
-    The pipeline owns this object and updates it after each
-    feature generator finishes.
-    """
+    """Generated feature matrix and its unambiguous category membership."""
 
     dataframe: pd.DataFrame
+    feature_groups: dict[str, list[str]] = field(default_factory=dict)
+    feature_owners: dict[str, str] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-    feature_groups: Dict[str, List[str]] = field(default_factory=dict)
-
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    def __post_init__(self) -> None:
+        if not isinstance(self.dataframe, pd.DataFrame):
+            raise TypeError("FeatureSet dataframe must be a pandas DataFrame.")
 
     def add_feature_group(
         self,
         group_name: str,
-        columns: List[str],
+        columns: Sequence[str],
+        *,
+        owner_name: str | None = None,
     ) -> None:
+        """Register existing output columns under exactly one category."""
+        group = _canonical_category(group_name)
+        if not group:
+            raise ValueError("Feature group name cannot be blank.")
+        normalized = tuple(dict.fromkeys(column.strip() for column in columns))
+        if any(not column for column in normalized):
+            raise ValueError("Feature column names cannot be blank.")
+        missing = [column for column in normalized if column not in self.dataframe]
+        if missing:
+            raise ValueError(f"Feature columns are absent from the dataframe: {missing}.")
+        owners = {
+            column: owner
+            for owner, owned_columns in self.feature_groups.items()
+            for column in owned_columns
+        }
+        conflicts = {
+            column: owners[column]
+            for column in normalized
+            if column in owners and owners[column] != group
+        }
+        if conflicts:
+            raise ValueError(f"Feature columns already belong to another group: {conflicts}.")
+        owner = owner_name.strip() if owner_name is not None else group
+        if not owner:
+            raise ValueError("Feature owner name cannot be blank.")
+        owner_conflicts = {
+            column: self.feature_owners[column]
+            for column in normalized
+            if column in self.feature_owners and self.feature_owners[column] != owner
+        }
+        if owner_conflicts:
+            raise ValueError(
+                f"Feature columns already belong to another generator: {owner_conflicts}."
+            )
+        current = self.feature_groups.setdefault(group, [])
+        current.extend(normalized)
+        self.feature_groups[group] = list(dict.fromkeys(current))
+        self.feature_owners.update(dict.fromkeys(normalized, owner))
 
-        if group_name not in self.feature_groups:
-            self.feature_groups[group_name] = []
-
-        self.feature_groups[group_name].extend(columns)
-
-        # Remove duplicates while preserving insertion order.
-        self.feature_groups[group_name] = list(
-            dict.fromkeys(self.feature_groups[group_name])
+    @property
+    def feature_columns(self) -> list[str]:
+        return list(
+            dict.fromkeys(
+                column
+                for columns in self.feature_groups.values()
+                for column in columns
+            )
         )
 
     @property
-    def feature_columns(self) -> List[str]:
-
-        columns = []
-
-        for group in self.feature_groups.values():
-            columns.extend(group)
-
-        return columns
-
-    @property
     def num_features(self) -> int:
-
         return len(self.feature_columns)
 
     @property
     def num_groups(self) -> int:
-
         return len(self.feature_groups)
 
-# ==========================================================
-# Runtime Context
-# ==========================================================
 
-@dataclass
+@dataclass(slots=True)
 class FeatureContext:
+    """Explicit runtime data shared between compatible generators.
+
+    ``cache`` is per-pipeline scratch space and ``metadata`` is observational.
+    Values that can change generated output must be placed in ``identity`` so
+    persistent feature caches cannot be reused across different contexts.
     """
-    Shared runtime context.
 
-    Allows feature generators to access
-    previously-computed information.
-    """
+    cache: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    identity: dict[str, Any] = field(default_factory=dict)
 
-    cache: Dict[str, Any] = field(default_factory=dict)
 
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-# ==========================================================
-# Base Feature Generator
-# ==========================================================
-
-class BaseFeatureGenerator(ABC):
-    """
-    Base class for all feature generators.
-    """
+class BaseFeatureGenerator(
+    PipelineStage[pd.DataFrame, pd.DataFrame],
+    ABC,
+):
+    """Core-compatible contract for a single-stock DataFrame generator."""
 
     def __init__(
         self,
         metadata: FeatureMetadata,
+        *,
+        configuration: object | None = None,
+        cache: bool = False,
     ) -> None:
-
+        if not isinstance(metadata, FeatureMetadata):
+            raise TypeError("metadata must be FeatureMetadata.")
         self._metadata = metadata
-        self.generated_features: List[str] = []
+        self.generated_features: list[str] = []
+        configured_enabled = getattr(configuration, "enabled", True)
+        if not isinstance(configured_enabled, bool):
+            raise TypeError("Feature configuration enabled must be boolean.")
+        configured_dtype = getattr(configuration, "dtype", None)
+        if configured_dtype is not None:
+            configured_dtype = pandas_dtype(configured_dtype).name
+            if configured_dtype not in ("float32", "float64"):
+                raise ValueError("Feature output dtype must be float32 or float64.")
+        self.enabled = configured_enabled
+        self.copy_input = bool(getattr(configuration, "copy", True))
+        self.output_dtype: str | None = configured_dtype
+        identity_config: dict[str, object] = {
+            "category": metadata.category,
+            "feature_prefix": metadata.feature_prefix,
+            "tags": metadata.tags,
+        }
+        if configuration is not None:
+            identity_config["configuration"] = configuration
+        super().__init__(
+            name=metadata.name,
+            dependencies=metadata.dependencies,
+            cache=cache,
+            cache_version=metadata.version,
+            cache_config=identity_config,
+        )
 
     @property
     def metadata(self) -> FeatureMetadata:
-
         return self._metadata
 
     @property
-    def name(self) -> str:
-
-        return self._metadata.name
-
-    @property
     def category(self) -> str:
-
         return self._metadata.category
 
     @abstractmethod
     def transform(
         self,
         df: pd.DataFrame,
-        context: Optional[FeatureContext] = None,
+        context: FeatureContext | None = None,
     ) -> pd.DataFrame:
-        """
-        Generate features.
-
-        Returns
-        -------
-        pd.DataFrame
-            DataFrame containing all original columns
-            plus newly generated features.
-        """
+        """Return source columns plus features derived without future data."""
+        raise NotImplementedError
 
     def fit(
         self,
         df: pd.DataFrame,
-        context: Optional[FeatureContext] = None,
-    ):
-        """
-        Most feature generators are stateless.
-        Override if needed.
-        """
+        context: FeatureContext | None = None,
+    ) -> Self:
+        """Validate the generic frame contract for a stateless generator."""
+        self._validate_frame_contract(df)
         return self
 
     def fit_transform(
         self,
         df: pd.DataFrame,
-        context: Optional[FeatureContext] = None,
+        context: FeatureContext | None = None,
     ) -> pd.DataFrame:
-
+        self.mark_unfitted()
         self.fit(df, context)
-
+        self.mark_fitted()
         return self.transform(df, context)
+
+    def validate_context(self, context: FeatureContext) -> None:
+        """Validate generator-specific external inputs before cache lookup.
+
+        Generators whose output depends on context data should override this
+        hook. The feature pipeline invokes it before computing or loading a
+        persistent cache entry, preventing stale contextual inputs from being
+        hidden by an otherwise valid cache hit.
+        """
+        if not isinstance(context, FeatureContext):
+            raise TypeError("context must be FeatureContext.")
+
+    @staticmethod
+    def _validate_frame_contract(df: pd.DataFrame) -> None:
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError("Feature generators require a pandas DataFrame.")
+        if not df.columns.is_unique:
+            raise ValueError("Feature input columns must be unique.")
+        if not df.index.is_unique:
+            raise ValueError("Feature input index must be unique.")
 
     def add_feature(
         self,
@@ -178,12 +257,42 @@ class BaseFeatureGenerator(ABC):
         name: str,
         values: pd.Series,
     ) -> None:
-        df[name] = values
-        self.generated_features.append(name)
+        """Add one aligned, non-colliding feature and record its identity."""
+        normalized_name = name.strip()
+        if not normalized_name:
+            raise ValueError("Feature name cannot be blank.")
+        if normalized_name in df:
+            raise ValueError(f"Feature column {normalized_name!r} already exists.")
+        if not isinstance(values, pd.Series):
+            raise TypeError("Feature values must be a pandas Series.")
+        if not values.index.equals(df.index):
+            raise ValueError(f"Feature {normalized_name!r} index does not match input.")
+        df[normalized_name] = values
+        if normalized_name not in self.generated_features:
+            self.generated_features.append(normalized_name)
+
+    def disabled_frame(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Return a no-op result for a directly invoked disabled generator."""
+        self._validate_frame_contract(df)
+        return df.copy(deep=True) if self.copy_input else df
+
+    def finalize_frame(
+        self,
+        df: pd.DataFrame,
+        source_columns: Sequence[object],
+    ) -> pd.DataFrame:
+        """Apply configured floating precision to newly generated columns."""
+        if self.output_dtype is None:
+            return df
+        source = set(source_columns)
+        dtype = pandas_dtype(self.output_dtype)
+        for column in df.columns:
+            if column not in source and is_float_dtype(df[column].dtype):
+                df[column] = df[column].astype(dtype)
+        return df
 
     def __repr__(self) -> str:
-
         return (
-            f"{self.__class__.__name__}"
-            f"(category='{self.category}')"
+            f"{type(self).__name__}(name={self.name!r}, "
+            f"category={self.category!r}, version={self.metadata.version!r})"
         )
