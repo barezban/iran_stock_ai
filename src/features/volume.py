@@ -32,7 +32,6 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import pandas_ta as ta
-from parso.python import prefix
 
 from config.constants import (
     OPEN,
@@ -183,7 +182,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         context: FeatureContext | None = None,
     ) -> pd.DataFrame:
         """
-        Constructe volume features.
+        Construct volume features.
         """
 
         if not self.enabled:
@@ -203,14 +202,19 @@ class VolumeFeatures(BaseFeatureGenerator):
 
         data = self._classical_indicators(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._relative_volume(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._volume_trend(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._price_volume_interaction(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._money_flow_intelligence(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._volume_intelligence(data)
 
         if self._config.fillna:

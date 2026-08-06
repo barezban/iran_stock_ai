@@ -30,7 +30,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-import pandas_ta as ta
 
 from config.constants import (
     OPEN,
@@ -82,9 +81,10 @@ class VolatilityCache:
     high: pd.Series
     low: pd.Series
     close: pd.Series
+
     returns: pd.Series
     log_returns: pd.Series
-    typical_price: pd.Series
+
     true_range: pd.Series
 
 ###############################################################################
@@ -145,10 +145,13 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         data = self._atr_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._historical_volatility(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._volatility_regime(data)
+
+        data = self._volatility_regime(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._volatility_intelligence(data)
 
         if self._config.fillna:
@@ -184,19 +187,16 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _build_cache(
         df: pd.DataFrame,
     ) -> VolatilityCache:
+        
         close = df[CLOSE]
-
         high = df[HIGH]
-
         low = df[LOW]
-
         open_ = df[OPEN]
 
-        returns = close.pct_change()
-
-        log_returns = np.log(close / close.shift(1))
-
         previous_close = close.shift(1)
+        
+        returns = close.pct_change()
+        log_returns = pd.Series(np.log(close / close.shift(1)), index=close.index)
 
         true_range = pd.concat(
             [
@@ -214,7 +214,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
             close=close,
             returns=returns,
             log_returns=log_returns,
-            typical_price=(high + low + close) / 3.0,
             true_range=true_range,
         )
 
@@ -363,27 +362,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Average True Range (ATR)
         ####################################################################
 
-        atr = ta.atr(
-            high=cache.high,
-            low=cache.low,
-            close=cache.close,
-            length=self._config.atr_length,
-        )
-
-        if atr is None:
-            raise RuntimeError("pandas-ta returned None while computing ATR.")
-
-        atr = atr.astype(np.float32)
-
-        ####################################################################
-        # Store ATR internally
-        ####################################################################
-
-        self.add_feature(
-            df=df,
-            name="ATR14",
-            values=pd.Series(atr, index=df.index),
-        )
+        atr = cache.true_range.rolling(self._config.atr_length).mean()
 
         ####################################################################
         # ATR normalized by price
@@ -391,10 +370,11 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name="ATRRatio14",
+            name="ATRRatio",
             values=pd.Series(
                 (atr / (cache.close + EPS)).astype(np.float32), index=df.index
             ),
+            postfix=str(self._config.atr_length)
         )
 
         return df
@@ -423,13 +403,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
         """
 
         ####################################################################
-        # Safety check
-        ####################################################################
-
-        if "ATR14" not in df.columns:
-            raise RuntimeError("ATR14 must be computed before Historical Volatility.")
-
-        ####################################################################
         # Historical Volatility
         #
         # Standard deviation of log returns.
@@ -445,8 +418,9 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name="HistoricalVolatility20",
+            name="HistoricalVolatility",
             values=pd.Series(hv.astype(np.float32), index=df.index),
+            postfix=str(self._config.hv_window)
         )
 
         ####################################################################
@@ -455,9 +429,10 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # ATR compared to its own recent average.
         ####################################################################
 
+        atr = cache.true_range.rolling(self._config.atr_length).mean()
+
         atr_mean = (
-            df["ATR14"]
-            .rolling(
+            atr.rolling(
                 self._config.regime_window,
                 min_periods=self._config.regime_window,
             )
@@ -468,7 +443,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df=df,
             name="RelativeATR",
             values=pd.Series(
-                (df["ATR14"] / (atr_mean + EPS)).astype(np.float32), index=df.index
+                (atr / (atr_mean + EPS)).astype(np.float32),
+                index=df.index
             ),
         )
 
@@ -482,6 +458,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _volatility_regime(
         self,
         df: pd.DataFrame,
+        cache: VolatilityCache,
     ) -> pd.DataFrame:
         """
         Construct volatility regime features.
@@ -500,19 +477,13 @@ class VolatilityFeatures(BaseFeatureGenerator):
         """
 
         ####################################################################
-        # Safety check
-        ####################################################################
-
-        if "ATR14" not in df.columns:
-            raise RuntimeError("ATR14 must be computed before volatility regime.")
-
-        ####################################################################
         # Short-term and long-term ATR averages
         ####################################################################
 
+        atr = cache.true_range.rolling(self._config.atr_length).mean()
+
         atr_short = (
-            df["ATR14"]
-            .rolling(
+            atr.rolling(
                 5,
                 min_periods=5,
             )
@@ -520,10 +491,9 @@ class VolatilityFeatures(BaseFeatureGenerator):
         )
 
         atr_long = (
-            df["ATR14"]
-            .rolling(
-                self._config.regime_window,
-                min_periods=self._config.regime_window,
+            atr.rolling(
+                20,
+                min_periods=20,
             )
             .mean()
         )
@@ -580,32 +550,19 @@ class VolatilityFeatures(BaseFeatureGenerator):
         """
 
         ####################################################################
-        # Required features
-        ####################################################################
-
-        required = (
-            "ATRRatio14",
-            "HistoricalVolatility20",
-            "RelativeATR",
-            "VolatilityExpansion",
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise RuntimeError(f"Missing required volatility features: {missing}")
-
-        ####################################################################
         # Robust normalization
         ####################################################################
 
-        atr = np.tanh(10.0 * df["ATRRatio14"])
+        atr_ratio = self.get_feature(df, "ATRRatio", str(self._config.atr_length))
+        historical_volatility = self.get_feature(df, "HistoricalVolatility", str(self._config.hv_window))
+        relative_atr = self.get_feature(df, "RelativeATR")
+        volatility_expansion = self.get_feature(df, "VolatilityExpansion")
 
-        hv = np.tanh(100.0 * df["HistoricalVolatility20"])
 
-        relative_atr = np.tanh(df["RelativeATR"] - 1.0)
-
-        regime = (df["VolatilityExpansion"] + 1.0) / 2.0
+        atr = np.tanh(10.0 * atr_ratio)
+        hv = np.tanh(100.0 * historical_volatility)
+        relative_atr = np.tanh(relative_atr - 1.0)
+        regime = (volatility_expansion + 1.0) / 2.0
 
         ####################################################################
         # Composite score
@@ -624,7 +581,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Normalize to [0, 1]
         ####################################################################
 
-        score = (score - np.nanmin(score)) / (np.nanmax(score) - np.nanmin(score) + EPS)
+        score = (score - min(score)) / (max(score) - min(score) + EPS)
 
         self.add_feature(
             df=df,
