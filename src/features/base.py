@@ -170,28 +170,42 @@ class BaseFeatureGenerator(
     ) -> None:
         if not isinstance(metadata, FeatureMetadata):
             raise TypeError("metadata must be FeatureMetadata.")
+
         self._metadata = metadata
+
         self.generated_features: list[str] = []
+
         self._feature_batches: dict[int, dict[str, pd.Series]] = {}
+
         self.batch_feature_assembly = True
+
         configured_enabled = getattr(configuration, "enabled", True)
+
         if not isinstance(configured_enabled, bool):
             raise TypeError("Feature configuration enabled must be boolean.")
+
         configured_dtype = getattr(configuration, "dtype", None)
+
         if configured_dtype is not None:
             configured_dtype = pandas_dtype(configured_dtype).name
             if configured_dtype not in ("float32", "float64"):
                 raise ValueError("Feature output dtype must be float32 or float64.")
+
         self.enabled = configured_enabled
+
         self.copy_input = bool(getattr(configuration, "copy", True))
+
         self.output_dtype: str | None = configured_dtype
+
         identity_config: dict[str, object] = {
             "category": metadata.category,
             "feature_prefix": metadata.feature_prefix,
             "tags": metadata.tags,
         }
+
         if configuration is not None:
             identity_config["configuration"] = configuration
+
         super().__init__(
             name=metadata.name,
             dependencies=metadata.dependencies,
@@ -264,24 +278,23 @@ class BaseFeatureGenerator(
         postfix: str = "",
     ) -> None:
         """Add one aligned, non-colliding feature and record its identity."""
+
         normalized_name = self._metadata.feature_prefix + "_" + name.strip() + ("" if postfix == "" else "_" + postfix)
+
         if not normalized_name:
             raise ValueError("Feature name cannot be blank.")
-        pending = self._feature_batches.get(id(df))
-        if normalized_name in df or (
-            pending is not None and normalized_name in pending
-        ):
+
+        if normalized_name in df.columns:
             raise ValueError(f"Feature column {normalized_name!r} already exists.")
+
         if not isinstance(values, pd.Series):
             raise TypeError("Feature values must be a pandas Series.")
+
         if not values.index.equals(df.index):
             raise ValueError(f"Feature {normalized_name!r} index does not match input.")
-        if pending is None:
-            # Preserve the public direct-call behavior. Managed feature
-            # pipelines call ``begin_feature_batch`` before transformation.
-            df[normalized_name] = values
-        else:
-            pending[normalized_name] = values
+
+        df[normalized_name] = values
+
         if normalized_name not in self.generated_features:
             self.generated_features.append(normalized_name)
 
@@ -296,7 +309,7 @@ class BaseFeatureGenerator(
         normalized_name = self._metadata.feature_prefix + "_" + name.strip() + ("" if postfix == "" else "_" + postfix)
 
         if not normalized_name:
-            raise ValueError("Feature name cannot be blank.")
+            raise ValueError(f"Feature {name} cannot be blank.")
 
         if normalized_name not in df.columns:
             raise ValueError(f"Feature column {name} doesn't exist.")
@@ -305,10 +318,14 @@ class BaseFeatureGenerator(
 
     def begin_feature_batch(self, df: pd.DataFrame) -> None:
         """Start collecting feature columns for one managed transformation."""
+
         self._validate_frame_contract(df)
+
         frame_id = id(df)
+
         if frame_id in self._feature_batches:
             raise RuntimeError("A feature batch is already active for this frame.")
+
         self._feature_batches[frame_id] = {}
 
     def discard_feature_batch(self, df: pd.DataFrame) -> None:
@@ -322,23 +339,34 @@ class BaseFeatureGenerator(
         continue_batch: bool = False,
     ) -> pd.DataFrame:
         """Append pending columns once, optionally opening the next batch."""
+
         frame_id = id(df)
+
         pending = self._feature_batches.pop(frame_id, None)
+
         if not pending:
             return df
+
         dtype = pandas_dtype(self.output_dtype) if self.output_dtype else None
+
         columns: dict[str, pd.Series] = {}
+
         for name, values in pending.items():
             columns[name] = (
                 values.astype(dtype, copy=False)
                 if dtype is not None and is_float_dtype(values.dtype)
                 else values
             )
+
         feature_frame = pd.DataFrame(columns, index=df.index)
+
         result = pd.concat((df, feature_frame), axis=1, copy=False)
+
         result.attrs.update(df.attrs)
+
         if continue_batch:
             self.begin_feature_batch(result)
+
         return result
 
     def disabled_frame(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -358,8 +386,10 @@ class BaseFeatureGenerator(
         writable, isolated view, so generators must not deep-copy it again.
         """
         self._validate_frame_contract(df)
+
         if context is not None and context._pipeline_owns_dataframe:
             return df
+
         return df.copy(deep=True) if self.copy_input else df
 
     def finalize_frame(
@@ -368,15 +398,22 @@ class BaseFeatureGenerator(
         source_columns: Sequence[object],
     ) -> pd.DataFrame:
         """Assemble pending columns once and enforce configured precision."""
+
         assembled_pending = bool(self._feature_batches.get(id(df)))
+
         df = self.flush_feature_batch(df)
+
         if self.output_dtype is None or assembled_pending:
             return df
+
         source = set(source_columns)
+
         dtype = pandas_dtype(self.output_dtype)
+
         for column in df.columns:
             if column not in source and is_float_dtype(df[column].dtype):
                 df[column] = df[column].astype(dtype)
+
         return df
 
     def __repr__(self) -> str:

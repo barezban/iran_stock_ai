@@ -60,9 +60,9 @@ class VolatilityConfig:
     copy: bool = True
     fillna: bool = False
 
-    atr_length = 14
-    hv_window = 20
-    regime_window = 20
+    atr_length: int = 14
+    hv_window: int = 20
+    regime_window: int = 20
 
     def __post_init__(self) -> None:
         validate_common_config(self)
@@ -129,35 +129,28 @@ class VolatilityFeatures(BaseFeatureGenerator):
         """Generate all volatility features."""
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
 
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         ###################################################################
         # Feature generation
         ###################################################################
 
-        data = self._atr_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._atr_features(df, cache)
 
-        data = self._historical_volatility(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._historical_volatility(df, cache)
 
-        data = self._volatility_regime(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._volatility_regime(df, cache)
 
-        data = self._volatility_intelligence(data)
+        self._volatility_intelligence(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     df = self._fill_missing(df)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -345,7 +338,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolatilityCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Compute ATR-based volatility features.
 
@@ -377,7 +370,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             postfix=str(self._config.atr_length)
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 3
@@ -388,7 +381,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolatilityCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct statistical volatility features.
 
@@ -448,7 +441,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 4
@@ -459,7 +452,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolatilityCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct volatility regime features.
 
@@ -519,7 +512,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             values=pd.Series(expansion.astype(np.float32), index=df.index),
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 5
@@ -529,7 +522,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _volatility_intelligence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct the final volatility intelligence feature.
 
@@ -589,4 +582,4 @@ class VolatilityFeatures(BaseFeatureGenerator):
             values=pd.Series(score.clip(0.0, 1.0).astype(np.float32), index=df.index),
         )
 
-        return df
+

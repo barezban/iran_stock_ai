@@ -64,29 +64,29 @@ class VolumeConfig:
     fillna: bool = False
     copy: bool = True
 
-    volume_z_window = (5, 10, 20)
-    relative_volume_windows = (5, 10, 20)
-    volume_percentile_windows = (20,)
-    volume_slope_windows = (5,)
-    money_flow_windows = (10, 20)
-    volume_ema_windows = (5,)
+    volume_z_window: tuple[int, ...] = (5, 10, 20)
+    relative_volume_windows: tuple[int, ...] = (5, 10, 20)
+    volume_percentile_windows: tuple[int, ...] = (20,)
+    volume_slope_windows: tuple[int, ...] = (5,)
+    money_flow_windows: tuple[int, ...] = (10, 20)
+    volume_ema_windows: tuple[int, ...] = (5,)
     
-    spike_width= 20
-    spike_threshold = 2.0
+    spike_width: int = 20
+    spike_threshold: int = 2.0
 
-    price_volume_correlation_window = 20
+    price_volume_correlation_window: int = 20
 
-    up_volume_window = 20
+    up_volume_window: int= 20
 
-    normalize_relative_volume = 20
-    normalize_trend_volume= 5
+    normalize_relative_volume: int = 20
+    normalize_trend_volume: int = 5
 
     ###############################################################################
     # Classical Indicator Parameters
     ###############################################################################
 
-    mfi_length = 14
-    cmf_length = 20
+    mfi_length: int = 14
+    cmf_length: int = 20
 
     def __post_init__(self) -> None:
         validate_common_config(self)
@@ -186,41 +186,32 @@ class VolumeFeatures(BaseFeatureGenerator):
         """
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
 
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         ###################################################################
         # Future iterations
         ###################################################################
 
-        data = self._classical_indicators(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._classical_indicators(df, cache)
 
-        data = self._relative_volume(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._relative_volume(df, cache)
 
-        data = self._volume_trend(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._volume_trend(df, cache)
 
-        data = self._price_volume_interaction(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._price_volume_interaction(df, cache)
 
-        data = self._money_flow_intelligence(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
+        self._money_flow_intelligence(df, cache)
 
-        data = self._volume_intelligence(data)
+        self._volume_intelligence(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     df = self._fill_missing(df)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -360,7 +351,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolumeCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Compute the classical volume indicators using pandas-ta.
 
@@ -446,7 +437,7 @@ class VolumeFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 3
@@ -457,7 +448,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolumeCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct relative volume features.
 
@@ -554,7 +545,7 @@ class VolumeFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 4
@@ -565,7 +556,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolumeCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct price-volume interaction features.
 
@@ -700,7 +691,7 @@ class VolumeFeatures(BaseFeatureGenerator):
             )
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 5
@@ -711,7 +702,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolumeCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct volume trend features.
 
@@ -796,7 +787,7 @@ class VolumeFeatures(BaseFeatureGenerator):
             )
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 6
@@ -807,7 +798,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: VolumeCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         High-level money flow intelligence.
 
@@ -922,7 +913,7 @@ class VolumeFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
+
 
     ###############################################################################
     # Iteration 7
@@ -932,7 +923,7 @@ class VolumeFeatures(BaseFeatureGenerator):
     def _volume_intelligence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct the final high-level volume features.
 
@@ -995,12 +986,14 @@ class VolumeFeatures(BaseFeatureGenerator):
         # 2. Final Composite Score
         ####################################################################
 
+        window = self._config.price_volume_correlation_window
+
         composite = (
             0.35 * volume_confidence
             + 0.20 * self.get_feature(df, "MoneyFlowStrength").clip(-1, 1).add(1).div(2)
             + 0.15 * self.get_feature(df, "MoneyFlowAgreement")
             + 0.15 * self.get_feature(df, "MoneyFlowPersistence")
-            + 0.15 * self.get_feature(df, "PriceVolumeCorrelation20").fillna(0).clip(-1, 1).add(1).div(2)
+            + 0.15 * self.get_feature(df, "PriceVolumeCorrelation", str(window)).fillna(0).clip(-1, 1).add(1).div(2)
         )
 
         self.add_feature(
@@ -1011,4 +1004,4 @@ class VolumeFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
+

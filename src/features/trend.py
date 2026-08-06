@@ -38,7 +38,9 @@ EPS = 1e-10
 
 @dataclass(frozen=True, slots=True)
 class TrendConfig:
-    """Configuration for the Trend feature engine."""
+    """
+    Configuration for the Trend feature engine.
+    """
 
     enabled: bool = True
     copy: bool = True
@@ -71,7 +73,7 @@ class TrendConfig:
 @dataclass(slots=True)
 class TrendCache:
     """
-    Frequently reused series in TrendFeatures.
+    Frequently reused series in trend features generator engine.
     """
 
     open: pd.Series
@@ -119,7 +121,7 @@ class TrendFeatures(BaseFeatureGenerator):
             version="1.0.0",
             description="Trend feature generator.",
             feature_prefix="Trend",
-            tags=("trend")
+            tags="trend"
         )
         
         super().__init__(
@@ -136,29 +138,25 @@ class TrendFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
-        """Generate all trend features."""
+        """
+        Generate all trend features.
+        """
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
-        
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
 
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        data = self._trend_regression_features(data)
+        self._trend_regression_features(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     # df = self._fill_missing(df)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -251,9 +249,7 @@ class TrendFeatures(BaseFeatureGenerator):
     def _trend_regression_features(
             self,
             df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        feature_prefix = self._config.feature_prefix
-        prefix = feature_prefix + "_"
+    ) -> None:
 
         close = df[CLOSE]
 
@@ -325,85 +321,97 @@ class TrendFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Slope_{window}",
+                name= "Slope",
                 values=pd.Series(slope, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Intercept_{window}",
+                name= "Intercept",
                 values=pd.Series(intercept, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"R2_{window}",
+                name= "R2",
                 values=pd.Series(r2, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"RMSE_{window}",
+                name= "RMSE",
                 values=pd.Series(rmse, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Angle_{window}",
+                name= "Angle",
                 values=pd.Series(angle, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Velocity_{window}",
+                name= "Velocity",
                 values=pd.Series(velocity, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Acceleration_{window}",
+                name= "Acceleration",
                 values=pd.Series(acceleration, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Quadratic_{window}",
+                name= "Quadratic",
                 values=pd.Series(quad, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"ResidualStd_{window}",
+                name= "ResidualStd",
                 values=pd.Series(residual_std, index=df.index),
+                postfix=str(window),
             )
             self.add_feature(
                 df=df,
-                name= prefix + f"MaxResidual_{window}",
+                name= "MaxResidual",
                 values=pd.Series(max_residual, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Efficiency_{window}",
+                name= "Efficiency",
                 values=pd.Series(efficiency, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Distance_{window}",
+                name= "Distance",
                 values=pd.Series(distance, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"UpperChannel_{window}",
+                name= "UpperChannel",
                 values=pd.Series(upper, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"LowerChannel_{window}",
+                name= "LowerChannel",
                 values=pd.Series(lower, index=df.index),
+                postfix=str(window),
             )
-
-        return df

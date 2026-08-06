@@ -140,26 +140,22 @@ class SwingStructureFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
-        
-        data = self.prepare_frame(df, context)
 
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._swing_structure_features(data)
+        self._swing_structure_features(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     # df = self._fill_missing(df)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -240,13 +236,11 @@ class SwingStructureFeatures(BaseFeatureGenerator):
     def _swing_structure_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
+
         high = df[HIGH]
         low = df[LOW]
         close = df[CLOSE]
-
-        feature_prefix = self._config.feature_prefix
-        prefix = f"{feature_prefix}_"
 
         ###############################################################
         # Classical Candle Structure
@@ -257,7 +251,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}InsideBar",
+            name="InsideBar",
             values=pd.Series(
                 ((high <= prev_high) & (low >= prev_low)).astype(np.int8),
                 index=df.index,
@@ -266,7 +260,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}OutsideBar",
+            name="OutsideBar",
             values=pd.Series(
                 ((high >= prev_high) & (low <= prev_low)).astype(np.int8),
                 index=df.index,
@@ -281,9 +275,10 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}NR4",
+            name="NR4",
             values=pd.Series(
-                (rng == rng.rolling(4).min()).astype(np.int8), index=df.index
+                (rng == rng.rolling(4).min()).astype(np.int8), 
+                index=df.index
             ),
         )
 
@@ -293,9 +288,10 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}NR7",
+            name="NR7",
             values=pd.Series(
-                (rng == rng.rolling(7).min()).astype(np.int8), index=df.index
+                (rng == rng.rolling(7).min()).astype(np.int8), 
+                index=df.index
             ),
         )
 
@@ -305,17 +301,19 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}WR4",
+            name="WR4",
             values=pd.Series(
-                (rng == rng.rolling(4).max()).astype(np.int8), index=df.index
+                (rng == rng.rolling(4).max()).astype(np.int8), 
+                index=df.index
             ),
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}WR7",
+            name="WR7",
             values=pd.Series(
-                (rng == rng.rolling(7).max()).astype(np.int8), index=df.index
+                (rng == rng.rolling(7).max()).astype(np.int8), 
+                index=df.index
             ),
         )
 
@@ -323,7 +321,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # Swing Windows
         ###############################################################
 
-        for w in self._config.swing_windows:
+        for window in self._config.swing_windows:
 
             ###########################################################
             # Pivot High / Low
@@ -331,26 +329,28 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             pivot_high = self._pivot(
                 high,
-                w,
+                window,
                 "high",
             )
 
             pivot_low = self._pivot(
                 low,
-                w,
+                window,
                 "low",
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"PivotHigh_W{w}",
+                name="PivotHigh",
                 values=pd.Series(pivot_high, index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"PivotLow_W{w}",
+                name="PivotLow",
                 values=pd.Series(pivot_low, index=df.index),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -359,9 +359,9 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             # The signal is stamped on its confirmation row, while the level
             # belongs to the candidate observed ``w`` bars earlier.
-            last_high = high.shift(w).where(pivot_high == 1).ffill()
+            last_high = high.shift(window).where(pivot_high == 1).ffill()
 
-            last_low = low.shift(w).where(pivot_low == 1).ffill()
+            last_low = low.shift(window).where(pivot_low == 1).ffill()
 
             prev_pivot_high = last_high.shift(1)
             prev_pivot_low = last_low.shift(1)
@@ -372,20 +372,22 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"HigherHigh_W{w}",
+                name="HigherHigh",
                 values=pd.Series(
                     ((pivot_high == 1) & (last_high > prev_pivot_high)).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"LowerHigh_W{w}",
+                name="LowerHigh",
                 values=pd.Series(
                     ((pivot_high == 1) & (last_high < prev_pivot_high)).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -394,20 +396,22 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"HigherLow_W{w}",
+                name="HigherLow",
                 values=pd.Series(
                     ((pivot_low == 1) & (last_low > prev_pivot_low)).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"LowerLow_W{w}",
+                name="LowerLow",
                 values=pd.Series(
                     ((pivot_low == 1) & (last_low < prev_pivot_low)).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -416,10 +420,11 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"SwingAmplitude_W{w}",
+                name="SwingAmplitude",
                 values=pd.Series(
                     (last_high - last_low) / (close + EPS), index=df.index
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -428,10 +433,11 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"SwingPosition_W{w}",
+                name="SwingPosition",
                 values=pd.Series(
                     (close - last_low) / (last_high - last_low + EPS), index=df.index
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -440,52 +446,64 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BreakStructureUp_W{w}",
+                name="BreakStructureUp",
                 values=pd.Series(
                     (close > prev_pivot_high).astype(np.int8), index=df.index
                 ),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BreakStructureDown_W{w}",
+                name="BreakStructureDown",
                 values=pd.Series(
                     (close < prev_pivot_low).astype(np.int8), index=df.index
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
             # Change of Character
             ###########################################################
+            self.flush_feature_batch(df, continue_batch=True)
+
+            break_structure_up = self.get_feature(df, "BreakStructureUp", str(window))
+            break_structure_down = self.get_feature(df, "BreakStructureDown", str(window))
 
             self.add_feature(
                 df=df,
-                name=prefix + f"CHoCH_W{w}",
+                name="CHoCH",
                 values=pd.Series(
                     (
-                        df[prefix + f"BreakStructureUp_W{w}"]
+                        break_structure_up
                         & (last_low < prev_pivot_low)
-                        | df[prefix + f"BreakStructureDown_W{w}"]
+                        | break_structure_down
                         & (last_high > prev_pivot_high)
                     ).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
             # Market Structure Shift
             ###########################################################
+            
+            self.flush_feature_batch(df, continue_batch=True)
+
+            cHoCH = self.get_feature(df, "CHoCH", str(window))
 
             self.add_feature(
                 df=df,
-                name=prefix + f"MSS_W{w}",
+                name="MSS",
                 values=pd.Series(
                     (
-                        df[prefix + f"CHoCH_W{w}"]
+                        cHoCH
                         & (close.diff().abs() > rng.rolling(10).mean())
                     ).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -494,29 +512,34 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"DistanceSwingHigh_W{w}",
+                name="DistanceSwingHigh",
                 values=pd.Series((last_high - close) / (close + EPS), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"DistanceSwingLow_W{w}",
+                name="DistanceSwingLow",
                 values=pd.Series((close - last_low) / (close + EPS), index=df.index),
+                postfix=str(window),
             )
 
             ###########################################################
             # Swing Compression
             ###########################################################
 
-            rolling_amp = df[prefix + f"SwingAmplitude_W{w}"].rolling(20).mean()
+            swing_amplitude = self.get_feature(df, "SwingAmplitude", str(window))
+
+            rolling_amp = swing_amplitude.rolling(20).mean()
 
             self.add_feature(
                 df=df,
-                name=prefix + f"SwingCompression_W{w}",
+                name="SwingCompression",
                 values=pd.Series(
-                    df[prefix + f"SwingAmplitude_W{w}"] / (rolling_amp + EPS),
+                    swing_amplitude / (rolling_amp + EPS),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ###########################################################
@@ -525,10 +548,9 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"PivotDensity_W{w}",
+                name="PivotDensity",
                 values=pd.Series(
                     (pivot_high + pivot_low).rolling(20).sum(), index=df.index
                 ),
+                postfix=str(window),
             )
-
-        return df

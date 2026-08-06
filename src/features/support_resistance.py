@@ -50,7 +50,7 @@ class SupportResistanceConfig:
     touch_tolerance: float = 0.005
     minimum_touches: int = 2
     breakout_atr_multiplier: float = 0.25
-    breakout_volume_feature: str = "RelativeVolume20"
+    breakout_volume_feature: str = "Volume_RelativeVolume_20"
     breakout_volume_multiplier: float = 1.20
     require_volume_confirmation: bool = True
     touch_decay: float = 0.90
@@ -105,13 +105,17 @@ class SupportResistanceCache:
     high: pd.Series
     low: pd.Series
     close: pd.Series
+
     true_range: pd.Series
     atr: dict[int, pd.Series]
+
     support: dict[int, pd.Series]
     resistance: dict[int, pd.Series]
 
 class SupportResistanceFeatures(BaseFeatureGenerator):
-    """Generate lagged level, breakout, range, and level-quality signals."""
+    """
+    Generate lagged level, breakout, range, and level-quality signals.
+    """
 
     def __init__(
             self, 
@@ -146,57 +150,48 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
-        """Generate all support/resistance features."""
+        """
+        Generate all support/resistance features.
+        """
 
         if not self.enabled:
-            return self.disabled_frame(df)
+            return df
 
         self._validate_input(df)
 
-        feature_names = self._expected_feature_names()
-
-        collisions = sorted(set(feature_names).intersection(df.columns))
-
-        if collisions:
-            raise ValueError(
-                "Support/resistance feature columns already exist: " f"{collisions}."
-            )
-
-        source_columns = tuple(df.columns)
-
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         ###################################################################
         # Feature Generation iterations
         ###################################################################
 
-        self._distance_features(data, cache)
-        self._breakout_features(data, cache)
-        self._range_features(data, cache)
-        self._touch_features(data, cache)
-        self._sr_intelligence(data)
+        self._distance_features(df, cache)
+        self._breakout_features(df, cache)
+        self._range_features(df, cache)
+        self._touch_features(df, cache)
+        self._sr_intelligence(df)
 
         if self._config.fillna:
-            data.loc[:, feature_names] = data.loc[:, feature_names].fillna(0.0)
-        data.loc[:, feature_names] = data.loc[:, feature_names].replace(
-            [np.inf, -np.inf], np.nan
-        )
+            df[self.generated_features] = df[self.generated_features].fillna(0.0)
 
-        return self.finalize_frame(data, source_columns)
+        df[self.generated_features] = df[self.generated_features].replace([np.inf, -np.inf], np.nan)
+
+        return df
 
     ###########################################################################
     # Validation
     ###########################################################################
 
     @staticmethod
-    def _validate_input(self, df: pd.DataFrame) -> None:
-        self._validate_frame_contract(df)
+    def _validate_input(df: pd.DataFrame) -> None:
+
         required = (OPEN, HIGH, LOW, CLOSE)
+
         missing = [column for column in required if column not in df]
+
         if missing:
             raise ValueError(f"SupportResistanceFeatures requires columns: {missing}.")
+
         non_numeric = [
             column for column in required if not is_numeric_dtype(df[column].dtype)
         ]
@@ -204,6 +199,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             raise TypeError(
                 "Support/resistance price columns must be numeric: " f"{non_numeric}."
             )
+
         if np.isinf(df.loc[:, required].to_numpy(dtype=np.float64)).any():
             raise ValueError(
                 "Support/resistance price columns cannot contain infinity."
@@ -242,7 +238,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         high = df[HIGH].astype(np.float64, copy=False)
         low = df[LOW].astype(np.float64, copy=False)
         close = df[CLOSE].astype(np.float64, copy=False)
+
         previous_close = close.shift(1)
+
         true_range = pd.concat(
             (
                 high - low,
@@ -253,8 +251,11 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         ).max(axis=1)
 
         atr: dict[int, pd.Series] = {}
+
         support: dict[int, pd.Series] = {}
+
         resistance: dict[int, pd.Series] = {}
+
         for window in self._config.sr_windows:
             # The shift is the core identity contract: today's observation may
             # test a level, but it cannot create that same level.
@@ -317,94 +318,126 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         return decayed_event_strength(touches, decay, lookback)
 
     def _volume_confirmation(self, df: pd.DataFrame) -> pd.Series:
+
         if not self._config.require_volume_confirmation:
             return pd.Series(True, index=df.index, dtype=bool)
+
         column = self._config.breakout_volume_feature
+
         if column not in df:
             raise RuntimeError(
                 f"Required volume feature {column!r} is missing. Run "
                 "VolumeFeatures before SupportResistanceFeatures."
             )
+
         if not is_numeric_dtype(df[column].dtype):
             raise TypeError(f"Required volume feature {column!r} must be numeric.")
+
         return df[column].ge(self._config.breakout_volume_multiplier).fillna(False)
+
 
     def _distance_features(
         self,
         df: pd.DataFrame,
         cache: SupportResistanceCache,
     ) -> None:
+
         for window in self._config.sr_windows:
+
             atr = cache.atr[window]
+
             support_distance = (cache.close - cache.support[window]) / (atr + EPS)
+
             resistance_distance = (cache.resistance[window] - cache.close) / (atr + EPS)
+
             self.add_feature(
                 df=df,
-                name=f"DistanceToSupport{window}",
+                name="DistanceToSupport",
                 values=pd.Series(self.compress(support_distance, 3.0), index=df.index),
+                postfix=str(window),
             )
+
             self.add_feature(
                 df=df,
-                name=f"DistanceToResistance{window}",
+                name="DistanceToResistance",
                 values=pd.Series(
                     self.compress(resistance_distance, 3.0), index=df.index
                 ),
+                postfix=str(window),
             )
+
 
     def _breakout_features(
         self,
         df: pd.DataFrame,
         cache: SupportResistanceCache,
     ) -> None:
+
         volume_ok = self._volume_confirmation(df)
+
         for window in self._config.sr_windows:
+
             atr = cache.atr[window]
+
             threshold = self._config.breakout_atr_multiplier * atr
+
             bullish_excess = (cache.close - cache.resistance[window] - threshold) / (
                 atr + EPS
             )
             bearish_excess = (cache.support[window] - cache.close - threshold) / (
                 atr + EPS
             )
+
             price_break_up = bullish_excess.gt(0.0).fillna(False)
+
             price_break_down = bearish_excess.gt(0.0).fillna(False)
+
             breakout_up = (
                 price_break_up & ~price_break_up.shift(1, fill_value=False) & volume_ok
             )
+
             breakout_down = (
                 price_break_down
                 & ~price_break_down.shift(1, fill_value=False)
                 & volume_ok
             )
+
             self.add_feature(
                 df=df,
-                name=f"BreakAboveResistance{window}",
+                name="BreakAboveResistance",
                 values=pd.Series(breakout_up.astype(np.int8), index=df.index),
+                postfix=str(window),
             )
+
             self.add_feature(
                 df=df,
-                name=f"BreakBelowSupport{window}",
+                name="BreakBelowSupport",
                 values=pd.Series(breakout_down.astype(np.int8), index=df.index),
+                postfix=str(window),
             )
+
             self.add_feature(
                 df=df,
-                name=f"ResistanceBreakStrength{window}",
+                name="ResistanceBreakStrength",
                 values=pd.Series(
                     self.compress(
                         bullish_excess.clip(lower=0.0).where(volume_ok, 0.0), 2.0
                     ),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
+
             self.add_feature(
                 df=df,
-                name=f"SupportBreakStrength{window}",
+                name="SupportBreakStrength",
                 values=pd.Series(
                     self.compress(
                         bearish_excess.clip(lower=0.0).where(volume_ok, 0.0), 2.0
                     ),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
     def _range_features(
@@ -412,36 +445,51 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         cache: SupportResistanceCache,
     ) -> None:
+
         for window in self._config.sr_windows:
+
             support = cache.support[window]
+
             resistance = cache.resistance[window]
+
             width = resistance - support
+
             valid_width = width.where(width.gt(EPS))
+
             position = (2.0 * (cache.close - support) / valid_width - 1.0).clip(
                 -1.0, 1.0
             )
+
             self.add_feature(
                 df=df,
-                name=f"RangePosition{window}",
+                name="RangePosition",
                 values=pd.Series(position.astype(np.float32), index=df.index),
+                postfix=str(window),
             )
+
             self.add_feature(
                 df=df,
-                name=f"RangeWidth{window}",
+                name="RangeWidth",
                 values=pd.Series(
                     self.compress(width / (cache.atr[window] + EPS), 5.0),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
+
             nearest_distance = pd.concat(
                 (cache.close - support, resistance - cache.close), axis=1
             ).min(axis=1)
+
             edge = (1.0 - nearest_distance / (0.5 * valid_width)).clip(0.0, 1.0)
+
             edge = edge.where(valid_width.notna())
+
             self.add_feature(
                 df=df,
-                name=f"NearRangeEdge{window}",
+                name="NearRangeEdge",
                 values=pd.Series(edge.astype(np.float32), index=df.index),
+                postfix=str(window),
             )
 
     def _touch_features(
@@ -449,7 +497,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         cache: SupportResistanceCache,
     ) -> None:
+
         tolerance = self._config.touch_tolerance * cache.close.abs()
+
         for window in self._config.sr_windows:
             support = cache.support[window]
             resistance = cache.resistance[window]
@@ -476,38 +526,49 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 self._config.touch_decay,
                 self._config.touch_lookback,
             ).where(resistance_count.ge(self._config.minimum_touches), 0.0)
+
             self.add_feature(
                 df=df,
-                name=f"SupportStrength{window}",
+                name="SupportStrength",
                 values=pd.Series(support_strength.astype(np.float32), index=df.index),
+                postfix=str(window),
             )
+
             self.add_feature(
                 df=df,
-                name=f"ResistanceStrength{window}",
+                name="ResistanceStrength",
                 values=pd.Series(
                     resistance_strength.astype(np.float32), index=df.index
                 ),
+                postfix=str(window),
             )
 
     def _sr_intelligence(self, df: pd.DataFrame) -> None:
+
         windows = self._config.sr_windows
+
         position = pd.concat(
-            [df[f"RangePosition{window}"] for window in windows], axis=1
+            [self.get_feature(df, "RangePosition", str(window)) for window in windows], axis=1
         ).mean(axis=1)
+
         width = pd.concat(
-            [df[f"RangeWidth{window}"] for window in windows], axis=1
+            [self.get_feature(df, "RangeWidth", str(window)) for window in windows], axis=1
         ).mean(axis=1)
+
         support_quality = pd.concat(
-            [df[f"SupportStrength{window}"] for window in windows], axis=1
+            [self.get_feature(df, "SupportStrength", str(window)) for window in windows], axis=1
         ).mean(axis=1)
+
         resistance_quality = pd.concat(
-            [df[f"ResistanceStrength{window}"] for window in windows], axis=1
+            [self.get_feature(df, "ResistanceStrength", str(window)) for window in windows], axis=1
         ).mean(axis=1)
+
         bullish_break = pd.concat(
-            [df[f"ResistanceBreakStrength{window}"] for window in windows], axis=1
+            [self.get_feature(df, "ResistanceBreakStrength", str(window)) for window in windows], axis=1
         ).mean(axis=1)
+
         bearish_break = pd.concat(
-            [df[f"SupportBreakStrength{window}"] for window in windows], axis=1
+            [self.get_feature(df, "SupportBreakStrength", str(window)) for window in windows], axis=1
         ).mean(axis=1)
 
         trend_bias = position.clip(-1.0, 1.0)
