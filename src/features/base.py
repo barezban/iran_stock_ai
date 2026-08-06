@@ -275,11 +275,11 @@ class BaseFeatureGenerator(
         df: pd.DataFrame,
         name: str,
         values: pd.Series,
-        postfix: str = "",
+        postfix: str | None = None
     ) -> None:
         """Add one aligned, non-colliding feature and record its identity."""
 
-        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + ("" if postfix == "" else "_" + postfix)
+        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + (postfix if postfix is not None else "")
 
         if not normalized_name:
             raise ValueError("Feature name cannot be blank.")
@@ -302,11 +302,11 @@ class BaseFeatureGenerator(
         self,
         df: pd.DataFrame,
         name: str,
-        postfix: str = ""
+        postfix: str | None = None
     ) -> pd.Series:
         """Get one feature ."""
         
-        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + ("" if postfix == "" else "_" + postfix)
+        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + (postfix if postfix is not None else "")
 
         if not normalized_name:
             raise ValueError(f"Feature {name} cannot be blank.")
@@ -315,6 +315,29 @@ class BaseFeatureGenerator(
             raise ValueError(f"Feature column {name} doesn't exist.")
 
         return df[normalized_name]
+
+    def get_features(
+            self,
+            df: pd.DataFrame,
+            names: list[str],
+            postfixes: list[str] | None = None
+    ) -> pd.DataFrame:
+        """Get a batch of feature ."""
+
+        normalized_names = [(
+            self._metadata.feature_prefix
+            + "_"
+            + name.strip()
+            + (postfixes[i] if postfixes is not None else "")
+        ) for i, name in enumerate(names)]
+
+        if not normalized_names:
+            raise ValueError("Features cannot be blank.")
+
+        if not all(col in df.columns for col in normalized_names):
+            raise ValueError("One of feature column doesn't exist.")
+
+        return df[normalized_names]
 
     def begin_feature_batch(self, df: pd.DataFrame) -> None:
         """Start collecting feature columns for one managed transformation."""

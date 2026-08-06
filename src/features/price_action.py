@@ -122,26 +122,22 @@ class PriceActionFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
         
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._candle_geometry(data)
+        self._candle_geometry(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     data = self._fill_missing(data)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -199,15 +195,11 @@ class PriceActionFeatures(BaseFeatureGenerator):
     def _candle_geometry(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        prefix = self._config.feature_prefix
+    ) -> None:
 
         o = df[OPEN]
-
         h = df[HIGH]
-
         l = df[LOW]  # noqa: E741
-
         c = df[CLOSE]
 
         ################################################################
@@ -230,31 +222,31 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_Body",
+            name="Body",
             values=body
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_AbsBody",
+            name="AbsBody",
             values=abs_body
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_Range",
+            name="Range",
             values=candle_range
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_UpperShadow",
+            name="UpperShadow",
             values=upper_shadow
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerShadow",
+            name="LowerShadow",
             values=lower_shadow
         )
 
@@ -264,19 +256,19 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_Bullish",
+            name="Bullish",
             values=(body > 0).astype(np.int8)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_Bearish",
+            name="Bearish",
             values=(body < 0).astype(np.int8)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_DojiLike",
+            name="DojiLike",
             values=(abs_body < candle_range * self._config.dojiLike_bodyToRange_ratio).astype(np.int8)
         )
 
@@ -288,25 +280,25 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BodyRatio",
+            name="BodyRatio",
             values=(abs_body / rng)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_UpperRatio",
+            name="UpperRatio",
             values=(upper_shadow / rng)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerRatio",
+            name="LowerRatio",
             values=(lower_shadow / rng)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ShadowRatio",
+            name="ShadowRatio",
             values=(upper_shadow + lower_shadow) / rng
         )
 
@@ -318,19 +310,19 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_MidPoint",
+            name="MidPoint",
             values=midpoint
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_CloseAboveMid",
+            name="CloseAboveMid",
             values=(c > midpoint).astype(np.int8)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_OpenAboveMid",
+            name="OpenAboveMid",
             values=(o > midpoint).astype(np.int8)
         )
 
@@ -340,19 +332,19 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_CloseLocation",
+            name="CloseLocation",
             values=(c - l) / rng
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_OpenLocation",
+            name="OpenLocation",
             values=(o - l) / rng
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BodyCenterLocation",
+            name="BodyCenterLocation",
             values=((o + c) / 2 - l) / rng
         )
 
@@ -362,13 +354,13 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_UpperDominant",
+            name="UpperDominant",
             values=(upper_shadow > lower_shadow).astype(np.int8)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerDominant",
+            name="LowerDominant",
             values=(lower_shadow > upper_shadow).astype(np.int8)
         )
 
@@ -386,7 +378,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_MarubozuScore",
+            name="MarubozuScore",
             values=marubozu_score
         )
 
@@ -410,7 +402,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ShadowSymmetry",
+            name="ShadowSymmetry",
             values=pd.Series(shadow_symmetry)
         )
 
@@ -425,7 +417,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_WickBalance",
+            name="WickBalance",
             values=wick_balance
         )
 
@@ -450,7 +442,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_RangeCompression",
+            name="RangeCompression",
             values=range_compression
         )
 
@@ -475,7 +467,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BodyCompression",
+            name="BodyCompression",
             values=body_compression
         )
 
@@ -505,8 +497,6 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ShadowCompression",
+            name="ShadowCompression",
             values=shadow_compression
         )
-
-        return df

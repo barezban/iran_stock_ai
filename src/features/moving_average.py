@@ -112,6 +112,8 @@ class MovingAverageCache:
     returns: pd.Series
     log_returns: pd.Series
 
+    ema: pd.DataFrame
+
 ###############################################################################
 # Rolling Regression Result
 ###############################################################################
@@ -167,38 +169,28 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
 
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(self, df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._build_emas(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._trend_position(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._trend_alignment(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._trend_slopes(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._crossovers(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._distance_features(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._trend_intelligence(data)
+        self._build_emas(df, cache)
+        self._trend_position(df, cache)
+        self._trend_alignment(df)
+        self._trend_slopes(df)
+        self._crossovers(df)
+        self._distance_features(df)
+        self._trend_intelligence(df)
 
-        if self.config.fillna:
-            data = self._fill_missing(data)
+        # if self.config.fillna:
+        #     data = self._fill_missing(data)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -222,11 +214,13 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     # Cache Builder
     ###########################################################################
 
-    @staticmethod
     def _build_cache(
+        self,
         df: pd.DataFrame,
     ) -> MovingAverageCache:
+
         close = df[CLOSE]
+        ema = self._build_emas(df)
 
         return MovingAverageCache(
             open=df[OPEN],
@@ -234,7 +228,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             low=df[LOW],
             close=close,
             returns=close.pct_change(),
-            log_returns=np.log(close / close.shift(1)),
+            log_returns=pd.Series(np.log(close / close.shift(1)), index=close.index),
+            ema=ema,
         )
 
     ###########################################################################
@@ -375,7 +370,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _build_emas(
         self,
         df: pd.DataFrame,
-        cache: MovingAverageCache,
     ) -> pd.DataFrame:
         """
         Construct all exponential moving averages defined in the configuration.
@@ -389,14 +383,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         No model-ready features are produced in this iteration.
         """
 
-        close = cache.close
+        close = df[CLOSE]
+        ema_all = pd.DataFrame()
 
-        # Optional registry of internal columns
-        if not hasattr(self, "_internal_columns"):
-            self._internal_columns = []
-
-        for period in self.config.ema_periods:
-            column = f"EMA{period}"
+        for period in self._config.ema_periods:
 
             ema = ta.ema(
                 close=close,
@@ -406,15 +396,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             if ema is None:
                 raise RuntimeError(f"Unable to compute EMA({period}) using pandas-ta.")
 
-            self.add_feature(
-                df=df,
-                name=column,
-                values=pd.Series(ema.astype(np.float32), index=df.index),
-            )
+            ema_all[f"EMA{period}"] = pd.Series(ema.astype(np.float32), index=df.index)
 
-            self._internal_columns.append(column)
-
-        return df
+        return ema_all
+            
 
     ###############################################################################
     # Iteration 3
@@ -425,7 +410,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: MovingAverageCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct trend-position features.
 
@@ -449,55 +434,37 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         """
 
         close = cache.close
+        emas = cache.ema
 
-        # Optional registry of model features
-        if not hasattr(self, "_feature_columns"):
-            self._feature_columns = []
-
-        for period in self.config.ema_periods:
-            ema_column = f"EMA{period}"
-
-            if ema_column not in df.columns:
-                raise RuntimeError(f"{ema_column} has not been constructed.")
-
-            ema = df[ema_column]
+        for period in self._config.ema_periods:
+            
+            ema = emas[f"EMA{period}"]
 
             ####################################################################
             # Binary feature
             ####################################################################
 
-            above_column = f"PriceAboveEMA{period}"
-
             self.add_feature(
                 df=df,
-                name=above_column,
+                name="PriceAboveEMA",
                 values=pd.Series((close > ema).astype(np.int8), index=df.index),
+                postfix=str(period),
             )
 
             ####################################################################
             # Continuous feature
             ####################################################################
 
-            position_column = f"PricePositionEMA{period}"
-
             position = (close - ema) / (ema + EPS)
 
             self.add_feature(
                 df=df,
-                name=position_column,
+                name="PricePositionEMA",
                 values=pd.Series(
                     np.tanh(5.0 * position).astype(np.float32), index=df.index
                 ),
+                postfix=str(period),
             )
-
-            self._feature_columns.extend(
-                [
-                    above_column,
-                    position_column,
-                ]
-            )
-
-        return df
 
     ###############################################################################
     # Iteration 4
@@ -507,7 +474,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _trend_alignment(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+        cache: MovingAverageCache,
+    ) -> None:
         """
         Construct trend alignment features.
 
@@ -518,13 +486,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         TrendExpansion
         """
 
-        periods = self.config.ema_periods
-
-        ema_columns = [f"EMA{p}" for p in periods]
-
-        for col in ema_columns:
-            if col not in df.columns:
-                raise RuntimeError(f"{col} has not been computed.")
+        periods = self._config.ema_periods
+        emas = cache.ema
 
         ####################################################################
         # 1. EMA Alignment Score
@@ -532,14 +495,14 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         bullish = np.column_stack(
             [
-                (df[f"EMA{periods[i]}"] > df[f"EMA{periods[i + 1]}"]).astype(np.float32)
+                (emas[f"EMA{periods[i]}"] > emas[f"EMA{periods[i+1]}"]).astype(np.float32)
                 for i in range(len(periods) - 1)
             ]
         ).mean(axis=1)
 
         bearish = np.column_stack(
             [
-                (df[f"EMA{periods[i]}"] < df[f"EMA{periods[i + 1]}"]).astype(np.float32)
+                (emas[f"EMA{periods[i]}"] < emas[f"EMS{periods[i+1]}"]).astype(np.float32)
                 for i in range(len(periods) - 1)
             ]
         ).mean(axis=1)
@@ -557,13 +520,9 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Large values indicate well-separated EMAs.
         ####################################################################
 
-        ema_matrix = np.column_stack(
-            [df[col].to_numpy(dtype=np.float32) for col in ema_columns]
-        )
+        ema_mean = emas.mean(axis=1)
 
-        ema_mean = ema_matrix.mean(axis=1)
-
-        compression = ema_matrix.std(axis=1) / (ema_mean + EPS)
+        compression = emas.std(axis=1) / (ema_mean + EPS)
 
         self.add_feature(
             df=df,
@@ -579,9 +538,9 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Distance between shortest and longest EMA.
         ####################################################################
 
-        shortest = df[f"EMA{periods[0]}"]
+        shortest = emas[f"EMA{periods[0]}"]
 
-        longest = df[f"EMA{periods[-1]}"]
+        longest = emas[f"EMA{periods[-1]}"]
 
         expansion = (shortest - longest) / (longest + EPS)
 
@@ -589,26 +548,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             df=df,
             name="TrendExpansion",
             values=pd.Series(
-                np.tanh(5.0 * expansion).astype(np.float32), index=df.index
+                np.tanh(5.0 * expansion).astype(np.float32),
+                index=df.index
             ),
         )
-
-        ####################################################################
-        # Register ML features
-        ####################################################################
-
-        if not hasattr(self, "_feature_columns"):
-            self._feature_columns = []
-
-        self._feature_columns.extend(
-            [
-                "EMAAlignmentScore",
-                "TrendCompression",
-                "TrendExpansion",
-            ]
-        )
-
-        return df
 
     ###############################################################################
     # Iteration 5
@@ -618,7 +561,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _trend_slopes(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+        cache: MovingAverageCache,
+    ) -> None:
         """
         Construct normalized EMA slope features.
 
@@ -638,8 +582,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         Values are compressed into [-1, 1] using tanh().
         """
 
-        if not hasattr(self, "_feature_columns"):
-            self._feature_columns = []
+        emas = cache.ema
 
         ####################################################################
         # Regression cache
@@ -654,15 +597,15 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Compute regression for every EMA
         ####################################################################
 
-        for period in self.config.ema_periods:
+        for period in self._config.ema_periods:
             ema_column = f"EMA{period}"
 
-            if ema_column not in df.columns:
+            if ema_column not in emas.columns:
                 raise RuntimeError(f"{ema_column} has not been computed.")
 
             reg = self.rolling_regression(
                 df[ema_column],
-                window=self.config.slope_window,
+                window=self._config.slope_window,
             )
 
             ####################################################################
@@ -675,20 +618,14 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             # Expose only normalized slope
             ####################################################################
 
-            feature = f"EMA{period}Slope"
-
             self.add_feature(
                 df=df,
-                name=feature,
+                name=f"EMA{period}Slope",
                 values=pd.Series(
                     np.tanh(100.0 * reg.normalized_slope).astype(np.float32),
                     index=df.index,
                 ),
             )
-
-            self._feature_columns.append(feature)
-
-        return df
 
     ###############################################################################
     # Iteration 6
@@ -698,7 +635,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _crossovers(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+        cache: MovingAverageCache,
+    ) -> None:
         """
         Construct EMA crossover features.
 
@@ -718,23 +656,22 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         This implementation automatically supports any number of EMA periods.
         """
 
-        if not hasattr(self, "_feature_columns"):
-            self._feature_columns = []
+        emas = cache.ema
 
-        periods = self.config.ema_periods
+        periods = self._config.ema_periods
 
         for fast_period, slow_period in zip(periods[:-1], periods[1:]):
             fast_col = f"EMA{fast_period}"
             slow_col = f"EMA{slow_period}"
 
-            if fast_col not in df.columns:
+            if fast_col not in emas.columns:
                 raise RuntimeError(f"{fast_col} not found.")
 
-            if slow_col not in df.columns:
+            if slow_col not in emas.columns:
                 raise RuntimeError(f"{slow_col} not found.")
 
-            fast = df[fast_col]
-            slow = df[slow_col]
+            fast = emas[fast_col]
+            slow = emas[slow_col]
 
             ####################################################################
             # Bullish crossover
@@ -774,19 +711,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 df=df,
                 name=strength_col,
                 values=pd.Series(
-                    self._normalized_ema_distance(fast, slow, 5.0), index=df.index
+                    self._normalized_ema_distance(fast, slow, 5.0),
+                    index=df.index
                 ),
             )
-
-            self._feature_columns.extend(
-                [
-                    bullish_col,
-                    bearish_col,
-                    strength_col,
-                ]
-            )
-
-        return df
 
     ###############################################################################
     # Iteration 7
@@ -796,7 +724,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _distance_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+        cache: MovingAverageCache,
+    ) -> None:
         """
         Construct normalized inter-EMA distance features.
 
@@ -817,23 +746,22 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         Values are compressed into [-1, 1] using tanh().
         """
 
-        if not hasattr(self, "_feature_columns"):
-            self._feature_columns = []
+        emas = cache.ema
 
-        periods = self.config.ema_periods
+        periods = self._config.ema_periods
 
         for fast_period, slow_period in zip(periods[:-1], periods[1:]):
             fast_column = f"EMA{fast_period}"
             slow_column = f"EMA{slow_period}"
 
-            if fast_column not in df.columns:
+            if fast_column not in emas.columns:
                 raise RuntimeError(f"{fast_column} not found.")
 
-            if slow_column not in df.columns:
+            if slow_column not in emas.columns:
                 raise RuntimeError(f"{slow_column} not found.")
 
-            fast = df[fast_column]
-            slow = df[slow_column]
+            fast = emas[fast_column]
+            slow = emas[slow_column]
 
             feature_name = f"EMA{fast_period}_{slow_period}Distance"
 
@@ -845,10 +773,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 ),
             )
 
-            self._feature_columns.append(feature_name)
-
-        return df
-
     ###############################################################################
     # Iteration 8
     # Trend Intelligence
@@ -857,7 +781,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     def _trend_intelligence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct the final moving-average intelligence features.
 
@@ -876,31 +800,13 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         """
 
         ###########################################################################
-        # Required columns
-        ###########################################################################
-
-        required = [
-            "EMAAlignmentScore",
-            "TrendCompression",
-            "TrendExpansion",
-        ]
-
-        for p in self.config.ema_periods:
-            required.append(f"PricePositionEMA{p}")
-            required.append(f"EMA{p}Slope")
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise RuntimeError(f"Missing moving-average features: {missing}")
-
-        ###########################################################################
         # Collect slope features
         ###########################################################################
+        col_names = [f"EMA{p}Slope" for p in self._config.ema_periods]
 
-        slope_columns = [f"EMA{p}Slope" for p in self.config.ema_periods]
+        slopes_dataframe = self.get_features(df, col_names)
 
-        slopes = df[slope_columns].to_numpy(dtype=np.float32)
+        slopes = slopes_dataframe.to_numpy(dtype=np.float32)
 
         ###########################################################################
         # Internal R² weighting
@@ -916,7 +822,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             r2_matrix = np.column_stack(
                 [
                     self._regression_cache[f"EMA{p}"].r2.to_numpy(dtype=np.float32)
-                    for p in self.config.ema_periods
+                    for p in self._config.ema_periods
                 ]
             )
 
@@ -947,7 +853,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             axis=1,
         )
 
-        alignment = np.abs(df["EMAAlignmentScore"]).to_numpy(dtype=np.float32)
+        alignment = abs(self.get_feature(df, "EMAAlignmentScore")).to_numpy(dtype=np.float32)
 
         confidence = 0.60 * slope_strength + 0.40 * alignment
 
@@ -967,15 +873,17 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Composite Score
         ###########################################################################
 
-        position_columns = [f"PricePositionEMA{p}" for p in self.config.ema_periods]
+        position_columns = [f"PricePositionEMA{p}" for p in self._config.ema_periods]
 
-        position = df[position_columns].mean(axis=1)
+        price_position_emas = self.get_features(df, position_columns)
 
-        alignment = df["EMAAlignmentScore"]
+        position = price_position_emas.mean(axis=1)
 
-        expansion = df["TrendExpansion"]
+        alignment = self.get_feature(df, "EMAAlignmentScore")
 
-        compression = 1.0 - df["TrendCompression"]
+        expansion = self.get_feature(df, "TrendExpansion")
+
+        compression = 1.0 - self.get_feature(df, "TrendCompression")
 
         score = (
             0.30 * position
@@ -996,19 +904,3 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             name="MovingAverageCompositeScore",
             values=pd.Series(score.astype(np.float32), index=df.index),
         )
-
-        ###########################################################################
-        # Register features
-        ###########################################################################
-
-        if not hasattr(self, "_feature_columns"):
-            self._feature_columns = []
-
-        self._feature_columns.extend(
-            [
-                "MovingAverageTrendConfidence",
-                "MovingAverageCompositeScore",
-            ]
-        )
-
-        return df
