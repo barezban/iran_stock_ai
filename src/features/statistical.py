@@ -133,26 +133,22 @@ class StatisticalFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
+            return df
 
-        source_columns = tuple(df.columns)
-
-        self._validate(df)
+        # self._validate(df)
         
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        # cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._statistical_features(data)
+        self._statistical_features(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     data = self._fill_missing(data)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###############################################################################
     # Cache Builder
@@ -190,7 +186,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
     def _statistical_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         close = df[CLOSE]
 
         returns = close.pct_change()
@@ -199,8 +195,6 @@ class StatisticalFeatures(BaseFeatureGenerator):
         log_returns = pd.Series(log_returns, index=close.index)
 
         for window in self._config.statistical_windows:
-            features_prefix = self._config.feature_prefix
-            prefix = f"{features_prefix}_"
 
             ############################################################
             # Distribution Statistics
@@ -210,38 +204,44 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"MeanReturn_W{window}",
+                name="MeanReturn",
                 values=pd.Series(rolling.mean(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"MedianReturn_W{window}",
+                name="MedianReturn",
                 values=pd.Series(rolling.median(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"StdReturn_W{window}",
+                name="StdReturn",
                 values=pd.Series(rolling.std(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Variance_W{window}",
+                name="Variance",
                 values=pd.Series(rolling.var(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Skewness_W{window}",
+                name="Skewness",
                 values=pd.Series(rolling.skew(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Kurtosis_W{window}",
+                name="Kurtosis",
                 values=pd.Series(rolling.kurt(), index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -253,8 +253,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"IQR_W{window}",
+                name="IQR",
                 values=pd.Series(q75 - q25, index=df.index),
+                postfix=str(window),
             )
 
             mad = rolling.apply(
@@ -264,8 +265,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"MAD_W{window}",
+                name="MAD",
                 values=pd.Series(mad, index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -280,8 +282,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"CoeffVariation_W{window}",
+                name="CoeffVariation",
                 values=pd.Series(std_price / (mean_price + EPS), index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -292,10 +295,13 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             volatility = close.diff().abs().rolling(window).sum()
 
+            efficiency_ratio = pd.Series(change / (volatility + EPS), index=df.index)
+
             self.add_feature(
                 df=df,
-                name=prefix + f"EfficiencyRatio_W{window}",
-                values=pd.Series(change / (volatility + EPS), index=df.index),
+                name="EfficiencyRatio",
+                values=efficiency_ratio,
+                postfix=str(window),
             )
 
             ############################################################
@@ -304,10 +310,11 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"NoiseRatio_W{window}",
+                name="NoiseRatio",
                 values=pd.Series(
-                    1.0 - df[prefix + f"EfficiencyRatio_W{window}"], index=df.index
+                    1.0 - efficiency_ratio, index=df.index
                 ),
+                postfix=str(window),
             )
 
             ############################################################
@@ -325,8 +332,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Entropy_W{window}",
+                name="Entropy",
                 values=pd.Series(entropy, index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -335,10 +343,11 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"PositiveRatio_W{window}",
+                name="PositiveRatio",
                 values=pd.Series(
                     rolling.apply(lambda x: np.mean(x > 0), raw=True), index=df.index
                 ),
+                postfix=str(window),
             )
 
             ############################################################
@@ -347,10 +356,11 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"NegativeRatio_W{window}",
+                name="NegativeRatio",
                 values=pd.Series(
                     rolling.apply(lambda x: np.mean(x < 0), raw=True), index=df.index
                 ),
+                postfix=str(window),
             )
 
             ############################################################
@@ -363,8 +373,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Persistence_W{window}",
+                name="Persistence",
                 values=pd.Series(persistence.rolling(window).mean(), index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -377,8 +388,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"DirectionalBalance_W{window}",
+                name="DirectionalBalance",
                 values=pd.Series(pos_sum / (neg_sum + EPS), index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -391,10 +403,11 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"HurstProxy_W{window}",
+                name="HurstProxy",
                 values=pd.Series(
                     rolling_std_price / (rolling_std_returns + EPS), index=df.index
                 ),
+                postfix=str(window),
             )
 
             ############################################################
@@ -403,13 +416,14 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"VaR95_W{window}",
+                name="VaR95",
                 values=pd.Series(rolling.quantile(0.05), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"CVaR95_W{window}",
+                name="CVaR95",
                 values=pd.Series(
                     rolling.apply(
                         lambda x: (
@@ -421,6 +435,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
                     ),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ############################################################
@@ -434,8 +449,9 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"OutlierFrequency_W{window}",
+                name="OutlierFrequency",
                 values=pd.Series((z.abs() > 2).rolling(window).mean(), index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -444,20 +460,22 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"TrendingRegime_W{window}",
+                name="TrendingRegime",
                 values=pd.Series(
-                    (df[prefix + f"EfficiencyRatio_W{window}"] > 0.6).astype(np.int8),
+                    (efficiency_ratio > 0.6).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"RangingRegime_W{window}",
+                name="RangingRegime",
                 values=pd.Series(
-                    (df[prefix + f"EfficiencyRatio_W{window}"] < 0.3).astype(np.int8),
+                    (efficiency_ratio < 0.3).astype(np.int8),
                     index=df.index,
                 ),
+                postfix=str(window),
             )
 
             ############################################################
@@ -468,20 +486,23 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"LogMean_W{window}",
+                name="LogMean",
                 values=pd.Series(log_roll.mean(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"LogStd_W{window}",
+                name="LogStd",
                 values=pd.Series(log_roll.std(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"LogSkew_W{window}",
+                name="LogSkew",
                 values=pd.Series(log_roll.skew(), index=df.index),
+                postfix=str(window),
             )
 
             ############################################################
@@ -490,14 +511,14 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"MaxGain_W{window}",
+                name="MaxGain",
                 values=pd.Series(rolling.max(), index=df.index),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"MaxLoss_W{window}",
+                name="MaxLoss",
                 values=pd.Series(rolling.min(), index=df.index),
+                postfix=str(window),
             )
-
-        return df
