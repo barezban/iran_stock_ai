@@ -128,24 +128,20 @@ class RollingPositionFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
         
-        data = self.prepare_frame(df, context)
-
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        data = self._rolling_position_features(data)
+        self._rolling_position_features(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     df = self._fill_missing(df)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -203,14 +199,10 @@ class RollingPositionFeatures(BaseFeatureGenerator):
     def _rolling_position_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        feature_prefix = self._config.feature_prefix
-        prefix = feature_prefix + "_"
+    ) -> None:
 
         close = df[CLOSE]
-
         high = df[HIGH]
-
         low = df[LOW]
 
         for window in self._config.position_windows:
@@ -235,10 +227,12 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             # Position
             ############################################################
 
+            position = (close - rolling_low) / (rolling_range + EPS)
             self.add_feature(
                 df=df,
-                name= prefix + f"Position_{window}",
-                values= (close - rolling_low) / (rolling_range + EPS)
+                name= "Position",
+                values= position,
+                postfix=str(window)
             )
 
             ############################################################
@@ -247,18 +241,22 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"DistanceToMean_{window}",
-                values= (close - rolling_mean) / (rolling_mean + EPS)
+                name= "DistanceToMean",
+                values= (close - rolling_mean) / (rolling_mean + EPS),
+                postfix=str(window)
             )
 
             ############################################################
             # Z-score
             ############################################################
 
+            zscore = (close - rolling_mean) / (rolling_std + EPS)
+
             self.add_feature(
                 df=df,
-                name= prefix + f"ZScore_{window}",
-                values= (close - rolling_mean) / (rolling_std + EPS)
+                name= "ZScore",
+                values= zscore,
+                postfix=str(window)
             )
 
             ############################################################
@@ -267,8 +265,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Percentile_{window}",
-                values= close.rolling(window).rank(pct=True)
+                name= "Percentile",
+                values= close.rolling(window).rank(pct=True),
+                postfix=str(window)
             )
 
             ############################################################
@@ -277,8 +276,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"HighRank_{window}",
-                values= rolling_high.rank(pct=True)
+                name= "HighRank",
+                values= rolling_high.rank(pct=True),
+                postfix=str(window)
             )
 
             ############################################################
@@ -287,8 +287,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"LowRank_{window}",
-                values= rolling_low.rank(pct=True)
+                name= "LowRank",
+                values= rolling_low.rank(pct=True),
+                postfix=str(window)
             )
 
             ############################################################
@@ -297,8 +298,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"NewHigh_{window}",
-                values= (close > rolling_high).astype(np.int8)
+                name= "NewHigh",
+                values= (close > rolling_high).astype(np.int8),
+                postfix=str(window)
             )
 
             ############################################################
@@ -307,8 +309,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"NewLow_{window}",
-                values= (close < rolling_low).astype(np.int8)
+                name= "NewLow",
+                values= (close < rolling_low).astype(np.int8),
+                postfix=str(window)
             )
 
             ############################################################
@@ -321,14 +324,16 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"HighestClose_{window}",
-                values= (close >= highest_close).astype(np.int8)
+                name= "HighestClose",
+                values= (close >= highest_close).astype(np.int8),
+                postfix=str(window)
             )
 
             self.add_feature(
                 df=df,
-                name= prefix + f"LowestClose_{window}",
-                values= (close <= lowest_close).astype(np.int8)
+                name= "LowestClose",
+                values= (close <= lowest_close).astype(np.int8),
+                postfix=str(window)
             )
 
             ############################################################
@@ -337,8 +342,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"RangeWidth_{window}",
-                values= (rolling_range / (rolling_mean + EPS)).astype(np.float32)
+                name= "RangeWidth",
+                values= (rolling_range / (rolling_mean + EPS)).astype(np.float32),
+                postfix=str(window)
             )
 
             ############################################################
@@ -347,8 +353,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"Compression_{window}",
-                values= rolling_std / (rolling_mean + EPS)
+                name= "Compression",
+                values= rolling_std / (rolling_mean + EPS),
+                postfix=str(window)
             )
 
             ############################################################
@@ -357,8 +364,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"BreakoutStrength_{window}",
-                values= df[prefix + f"Position_{window}"] * df[prefix + f"ZScore_{window}"]
+                name= "BreakoutStrength",
+                values= position * zscore,
+                postfix=str(window)
             )
 
             ############################################################
@@ -367,9 +375,10 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name= prefix + f"PullbackStrength_{window}",
-                values=(1.0 - df[prefix + f"Position_{window}"])
-                * (-df[prefix + f"ZScore_{window}"]),
+                name= "PullbackStrength",
+                values=(1.0 - position)
+                * (-zscore),
+                postfix=str(window)
             )
 
         return df
