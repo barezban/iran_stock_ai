@@ -332,12 +332,9 @@ class TimeFeatures(BaseFeatureGenerator):
         # Trading index
         ###########################################################################
 
-        trading_day_index = pd.Series(
-            np.arange(
-                len(df),
-                dtype=np.int32,
-            ),
-            index=df.index,
+        trading_day_index = np.arange(
+            len(df),
+            dtype=np.int32,
         )
 
         days_in_month = month.map(lambda m: jdatetime.j_days_in_month[m - 1]).astype(
@@ -440,8 +437,8 @@ class TimeFeatures(BaseFeatureGenerator):
         angle = 2.0 * np.pi * values.astype(np.float32) / period
 
         return (
-            pd.Series(np.sin(angle).astype(np.float32)),
-            pd.Series(np.cos(angle).astype(np.float32)),
+            np.sin(angle).astype(np.float32),
+            np.cos(angle).astype(np.float32),
         )
 
     ###############################################################################
@@ -485,7 +482,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliYear",
-            values=pd.Series(cache.year.astype(np.int8), index=df.index),
+            values=cache.year.astype(np.int8),
         )
 
         ###########################################################################
@@ -495,7 +492,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliMonth",
-            values=pd.Series(cache.month.astype(np.int8), index=df.index),
+            values=cache.month.astype(np.int8),
         )
 
         ###########################################################################
@@ -505,7 +502,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliDayOfMonth",
-            values=pd.Series(cache.day.astype(np.int8), index=df.index),
+            values=cache.day.astype(np.int8),
         )
 
         ###########################################################################
@@ -519,7 +516,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliDayOfWeek",
-            values=pd.Series(cache.weekday.astype(np.int8), index=df.index),
+            values=cache.weekday.astype(np.int8),
         )
 
         ###########################################################################
@@ -529,7 +526,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliWeekOfYear",
-            values=pd.Series(cache.week_of_year.astype(np.int8), index=df.index),
+            values=cache.week_of_year.astype(np.int8),
         )
 
         ###########################################################################
@@ -539,7 +536,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="IsMonthStart",
-            values=pd.Series(cache.is_month_start.astype(np.int8), index=df.index),
+            values=cache.is_month_start.astype(np.int8),
         )
 
         ###########################################################################
@@ -549,7 +546,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="IsMonthEnd",
-            values=pd.Series(cache.is_month_end.astype(np.int8), index=df.index),
+            values=cache.is_month_end.astype(np.int8),
         )
 
     ###############################################################################
@@ -598,13 +595,13 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliMonthSin",
-            values=pd.Series(month_sin, index=df.index),
+            values=month_sin,
         )
 
         self.add_feature(
             df=df,
             name="JalaliMonthCos",
-            values=pd.Series(month_cos, index=df.index),
+            values=month_cos,
         )
 
         ###########################################################################
@@ -619,13 +616,13 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="JalaliWeekdaySin",
-            values=pd.Series(weekday_sin, index=df.index),
+            values=weekday_sin,
         )
 
         self.add_feature(
             df=df,
             name="JalaliWeekdayCos",
-            values=pd.Series(weekday_cos, index=df.index),
+            values=weekday_cos,
         )
 
     ###############################################################################
@@ -667,7 +664,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TradingDayIndex",
-            values=pd.Series(trading_index, index=df.index),
+            values=trading_index,
         )
 
         ###########################################################################
@@ -681,7 +678,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TradingProgress",
-            values=pd.Series(progress.astype(np.float32), index=df.index),
+            values=progress.astype(np.float32),
         )
 
         ###########################################################################
@@ -693,7 +690,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TradingProgressCentered",
-            values=pd.Series(centered_progress.astype(np.float32), index=df.index),
+            values=centered_progress.astype(np.float32),
         )
 
         ###########################################################################
@@ -707,7 +704,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="YearsSinceListing",
-            values=pd.Series(years.astype(np.float32), index=df.index),
+            values=years.astype(np.float32),
         )
 
     ###############################################################################
@@ -744,7 +741,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="IsQuarterStart",
-            values=pd.Series(cache.is_quarter_start.astype(np.int8), index=df.index),
+            values=cache.is_quarter_start.astype(np.int8),
         )
 
         ###########################################################################
@@ -754,7 +751,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="IsQuarterEnd",
-            values=pd.Series(cache.is_quarter_end.astype(np.int8), index=df.index),
+            values=cache.is_quarter_end.astype(np.int8),
         )
 
         ###########################################################################
@@ -772,7 +769,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="NearMonthBoundary",
-            values=pd.Series((near_start | near_end).astype(np.int8), index=df.index),
+            values=(near_start | near_end).astype(np.int8),
         )
 
     ###############################################################################
@@ -814,7 +811,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MonthlyCycleProgress",
-            values=pd.Series(monthly_progress.astype(np.float32), index=df.index),
+            values=monthly_progress.astype(np.float32),
         )
 
         ###########################################################################
@@ -830,7 +827,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="QuarterCycleProgress",
-            values=pd.Series(quarter_progress.astype(np.float32), index=df.index),
+            values=quarter_progress.astype(np.float32),
         )
 
         ###########################################################################
@@ -844,7 +841,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="YearCycleProgress",
-            values=pd.Series(year_progress.astype(np.float32), index=df.index),
+            values=year_progress.astype(np.float32),
         )
 
         ###########################################################################
@@ -860,7 +857,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TradingLifecycle",
-            values=pd.Series(lifecycle.astype(np.float32), index=df.index),
+            values=lifecycle.astype(np.float32),
         )
 
         ###########################################################################
@@ -888,5 +885,5 @@ class TimeFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="SeasonalTransitionScore",
-            values=pd.Series(transition.astype(np.float32), index=df.index),
+            values=transition.astype(np.float32),
         )

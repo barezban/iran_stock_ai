@@ -61,10 +61,10 @@ class ConsecutiveCache:
     Frequently reused series in ConsecutiveFeatures.
     """
 
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
+    open: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
 
 ###############################################################################
 # Feature Generator
@@ -111,22 +111,18 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
-
-        data = self.prepare_frame(df, context)
+            return df
 
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        data = self._consecutive_features(data)
+        self._consecutive_features(df)
 
         if self._config.fillna:
-            data = self._fill_missing(data)
+            df[self.generated_features] = self._fill_missing(df[self.generated_features])
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###############################################################################
     # Cache Builder
@@ -137,17 +133,17 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> ConsecutiveCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open = df[OPEN]
+        close = df[CLOSE].to_numpy()
+        high = df[HIGH].to_numpy()
+        low = df[LOW].to_numpy()
+        open_ = df[OPEN].to_numpy()
 
         ###########################################################################
         # Build cache
         ###########################################################################
 
         return ConsecutiveCache(
-            open=open,
+            open=open_,
             high=high,
             low=low,
             close=close,
@@ -182,8 +178,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     def _consecutive_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        prefix = self._config.feature_prefix
+    ) -> None:
 
         close = df[CLOSE]
         open_ = df[OPEN]
@@ -191,7 +186,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         low = df[LOW]
 
         body = close - open_
-        body_abs = body.abs()
+        body_abs = abs(body)
         rng = high - low
         upper_shadow = high - np.maximum(open_, close)
         lower_shadow = np.minimum(open_, close) - low
@@ -223,49 +218,49 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_HigherCloseStreak",
+            name="HigherCloseStreak",
             values= self._consecutive_count(higher_close)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerCloseStreak",
+            name="LowerCloseStreak",
             values= self._consecutive_count(lower_close)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_HigherOpenStreak",
+            name="HigherOpenStreak",
             values= self._consecutive_count(higher_open)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerOpenStreak",
+            name="LowerOpenStreak",
             values= self._consecutive_count(lower_open)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_HigherHighStreak",
+            name="HigherHighStreak",
             values= self._consecutive_count(higher_high)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerHighStreak",
+            name="LowerHighStreak",
             values= self._consecutive_count(lower_high)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_HigherLowStreak",
+            name="HigherLowStreak",
             values= self._consecutive_count(higher_low)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LowerLowStreak",
+            name="LowerLowStreak",
             values= self._consecutive_count(lower_low)
         )
 
@@ -278,13 +273,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BullishStreak",
+            name="BullishStreak",
             values= self._consecutive_count(bullish)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BearishStreak",
+            name="BearishStreak",
             values= self._consecutive_count(bearish)
         )
 
@@ -297,13 +292,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_GrowingBodyStreak",
+            name="GrowingBodyStreak",
             values= self._consecutive_count(larger_body)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ShrinkingBodyStreak",
+            name="ShrinkingBodyStreak",
             values= self._consecutive_count(smaller_body)
         )
 
@@ -316,13 +311,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ExpandingRangeStreak",
+            name="ExpandingRangeStreak",
             values= self._consecutive_count(expanding)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ContractingRangeStreak",
+            name="ContractingRangeStreak",
             values= self._consecutive_count(contracting)
         )
 
@@ -336,13 +331,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BreakoutStreak",
+            name="BreakoutStreak",
             values= self._consecutive_count(breakout.fillna(False))
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_BreakdownStreak",
+            name="BreakdownStreak",
             values= self._consecutive_count(breakdown.fillna(False))
         )
 
@@ -356,13 +351,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_TrendUpStreak",
+            name="TrendUpStreak",
             values= self._consecutive_count(trend_up.fillna(False))
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_TrendDownStreak",
+            name="TrendDownStreak",
             values= self._consecutive_count(trend_down.fillna(False))
         )
 
@@ -375,13 +370,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_PositiveReturnStreak",
+            name="PositiveReturnStreak",
             values= self._consecutive_count(positive_return.fillna(False))
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_NegativeReturnStreak",
+            name="NegativeReturnStreak",
             values= self._consecutive_count(negative_return.fillna(False))
         )
 
@@ -393,7 +388,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_MarubozuStreak",
+            name="MarubozuStreak",
             values= self._consecutive_count(marubozu.fillna(False))
         )
 
@@ -405,7 +400,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LargeBodyStreak",
+            name="LargeBodyStreak",
             values= self._consecutive_count(large_body.fillna(False))
         )
 
@@ -419,14 +414,12 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LongUpperShadowStreak",
+            name="LongUpperShadowStreak",
             values= self._consecutive_count(long_upper.fillna(False))
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LongLowerShadowStreak",
+            name="LongLowerShadowStreak",
             values= self._consecutive_count(long_lower.fillna(False))
         )
-
-        return df

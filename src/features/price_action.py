@@ -212,9 +212,9 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         candle_range = h - l
 
-        upper_shadow = h - pd.Series(np.maximum(o, c))
+        upper_shadow = h - np.maximum(o, c)
 
-        lower_shadow = pd.Series(np.minimum(o, c)) - l
+        lower_shadow = np.minimum(o, c) - l
 
         ################################################################
         # Basic
@@ -403,7 +403,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ShadowSymmetry",
-            values=pd.Series(shadow_symmetry)
+            values=shadow_symmetry
         )
 
         ################################################################

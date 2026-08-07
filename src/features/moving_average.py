@@ -228,7 +228,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             low=df[LOW],
             close=close,
             returns=close.pct_change(),
-            log_returns=pd.Series(np.log(close / close.shift(1)), index=close.index),
+            log_returns=np.log(close / close.shift(1)),
             ema=ema,
         )
 
@@ -305,19 +305,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             r2[i] = np.clip(score, 0.0, 1.0)
 
         return RollingRegressionResult(
-            slope=pd.Series(slope, index=series.index),
-            normalized_slope=pd.Series(
-                normalized,
-                index=series.index,
-            ),
-            intercept=pd.Series(
-                intercept,
-                index=series.index,
-            ),
-            r2=pd.Series(
-                r2,
-                index=series.index,
-            ),
+            slope=slope,
+            normalized_slope=normalized,
+            intercept=intercept,
+            r2=r2,
         )
 
     @staticmethod
@@ -396,7 +387,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             if ema is None:
                 raise RuntimeError(f"Unable to compute EMA({period}) using pandas-ta.")
 
-            ema_all[f"EMA{period}"] = pd.Series(ema.astype(np.float32), index=df.index)
+            ema_all[f"EMA{period}"] = ema.astype(np.float32),
 
         return ema_all
             
@@ -447,7 +438,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="PriceAboveEMA",
-                values=pd.Series((close > ema).astype(np.int8), index=df.index),
+                values=(close > ema).astype(np.int8),
                 postfix=str(period),
             )
 
@@ -460,9 +451,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="PricePositionEMA",
-                values=pd.Series(
-                    np.tanh(5.0 * position).astype(np.float32), index=df.index
-                ),
+                values=np.tanh(5.0 * position).astype(np.float32),
                 postfix=str(period),
             )
 
@@ -510,7 +499,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="EMAAlignmentScore",
-            values=pd.Series((bullish - bearish).astype(np.float32), index=df.index),
+            values=(bullish - bearish).astype(np.float32),
         )
 
         ####################################################################
@@ -527,9 +516,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TrendCompression",
-            values=pd.Series(
-                np.tanh(20.0 * compression).astype(np.float32), index=df.index
-            ),
+            values=np.tanh(20.0 * compression).astype(np.float32),
         )
 
         ####################################################################
@@ -547,10 +534,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TrendExpansion",
-            values=pd.Series(
-                np.tanh(5.0 * expansion).astype(np.float32),
-                index=df.index
-            ),
+            values=np.tanh(5.0 * expansion).astype(np.float32),
         )
 
     ###############################################################################
@@ -621,10 +605,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name=f"EMA{period}Slope",
-                values=pd.Series(
-                    np.tanh(100.0 * reg.normalized_slope).astype(np.float32),
-                    index=df.index,
-                ),
+                values=np.tanh(100.0 * reg.normalized_slope).astype(np.float32),
             )
 
     ###############################################################################
@@ -684,7 +665,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name=bullish_col,
-                values=pd.Series(bullish.astype(np.int8), index=df.index),
+                values=bullish.astype(np.int8),
             )
 
             ####################################################################
@@ -698,7 +679,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name=bearish_col,
-                values=pd.Series(bearish.astype(np.int8), index=df.index),
+                values=bearish.astype(np.int8),
             )
 
             ####################################################################
@@ -710,10 +691,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name=strength_col,
-                values=pd.Series(
-                    self._normalized_ema_distance(fast, slow, 5.0),
-                    index=df.index
-                ),
+                values=self._normalized_ema_distance(fast, slow, 5.0),
             )
 
     ###############################################################################
@@ -768,9 +746,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name=feature_name,
-                values=pd.Series(
-                    self._normalized_ema_distance(fast, slow, 5.0), index=df.index
-                ),
+                values=self._normalized_ema_distance(fast, slow, 5.0),
             )
 
     ###############################################################################
@@ -866,7 +842,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MovingAverageTrendConfidence",
-            values=pd.Series(confidence.astype(np.float32), index=df.index),
+            values=confidence.astype(np.float32),
         )
 
         ###########################################################################
@@ -902,5 +878,5 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MovingAverageCompositeScore",
-            values=pd.Series(score.astype(np.float32), index=df.index),
+            values=score.astype(np.float32),
         )

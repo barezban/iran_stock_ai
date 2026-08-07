@@ -77,29 +77,29 @@ class CandleCache:
     low: pd.Series
     close: pd.Series
 
-    body: pd.Series
-    abs_body: pd.Series
+    body: np.ndarray
+    abs_body: np.ndarray
 
-    range: pd.Series
+    range: np.ndarray
 
-    upper_shadow: pd.Series
-    lower_shadow: pd.Series
+    upper_shadow: np.ndarray
+    lower_shadow: np.ndarray
 
-    body_ratio: pd.Series
-    upper_ratio: pd.Series
-    lower_ratio: pd.Series
+    body_ratio: np.ndarray
+    upper_ratio: np.ndarray
+    lower_ratio: np.ndarray
 
-    body_center: pd.Series
+    body_center: np.ndarray
 
-    bullish: pd.Series
-    bearish: pd.Series
+    bullish: np.ndarray
+    bearish: np.ndarray
 
-    doji_ratio: pd.Series
+    doji_ratio: np.ndarray
 
-    prev_open: pd.Series
-    prev_high: pd.Series
-    prev_low: pd.Series
-    prev_close: pd.Series
+    prev_open: np.ndarray
+    prev_high: np.ndarray
+    prev_low: np.ndarray
+    prev_close: np.ndarray
 
 ##############################################################################
 # Candlestick Feature Generator
@@ -140,32 +140,25 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
+            return df
 
-        source_columns = tuple(df.columns)
+        self._validate_input(df)
 
-        data = self.prepare_frame(df, context)
-
-        self._validate_input(data)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._single_candle_patterns(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._double_candle_patterns(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._triple_candle_patterns(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._pattern_intelligence(data)
+        self._single_candle_patterns(df, cache)
+        self._double_candle_patterns(df, cache)
+        self._triple_candle_patterns(df, cache)
+        self._pattern_intelligence(df)
 
         if self._config.fillna:
-            data = data.replace([np.inf, -np.inf], np.nan)
+            df[self.generated_features] = df[self.generated_features].replace([np.inf, -np.inf], np.nan)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ##########################################################################
     # Validation
@@ -191,59 +184,45 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _build_cache(df: pd.DataFrame) -> CandleCache:
-        o = df[OPEN]
+        open_ = df[OPEN]
+        high = df[HIGH]
+        low = df[LOW]
+        close = df[CLOSE]
 
-        h = df[HIGH]
-
-        l = df[LOW]
-
-        c = df[CLOSE]
-
-        body = c - o
-
+        body = close - open_
         abs_body = body.abs()
-
-        candle_range = h - l
-
-        upper_shadow = h - np.maximum(o, c)
-
-        lower_shadow = np.minimum(o, c) - l
-
+        candle_range = high - low
+        upper_shadow = high - np.maximum(open_, close)
+        lower_shadow = np.minimum(open_, close) - low
         body_ratio = abs_body / (candle_range + EPS)
-
         upper_ratio = upper_shadow / (candle_range + EPS)
-
         lower_ratio = lower_shadow / (candle_range + EPS)
-
-        body_center = ((o + c) / 2 - l) / (candle_range + EPS)
-
+        body_center = ((open_ + close) / 2 - low) / (candle_range + EPS)
         bullish = body > 0
-
         bearish = body < 0
-
         doji_ratio = abs_body / (candle_range + EPS)
 
         return CandleCache(
-            open=o,
-            high=h,
-            low=l,
-            close=c,
-            body=body,
-            abs_body=abs_body,
-            range=candle_range,
-            upper_shadow=upper_shadow,
-            lower_shadow=lower_shadow,
-            body_ratio=body_ratio,
-            upper_ratio=upper_ratio,
-            lower_ratio=lower_ratio,
-            body_center=body_center,
-            bullish=bullish,
-            bearish=bearish,
-            doji_ratio=doji_ratio,
-            prev_open=o.shift(1),
-            prev_high=h.shift(1),
-            prev_low=l.shift(1),
-            prev_close=c.shift(1),
+            open=open_,
+            high=high,
+            low=low,
+            close=close,
+            body=body.to_numpy(),
+            abs_body=abs_body.to_numpy(),
+            range=candle_range.to_numpy(),
+            upper_shadow=upper_shadow.to_numpy(),
+            lower_shadow=lower_shadow.to_numpy(),
+            body_ratio=body_ratio.to_numpy(),
+            upper_ratio=upper_ratio.to_numpy(),
+            lower_ratio=lower_ratio.to_numpy(),
+            body_center=body_center.to_numpy(),
+            bullish=bullish.to_numpy(),
+            bearish=bearish.to_numpy(),
+            doji_ratio=doji_ratio.to_numpy(),
+            prev_open=open_.shift(1).to_numpy(),
+            prev_high=high.shift(1).to_numpy(),
+            prev_low=low.shift(1).to_numpy(),
+            prev_close=close.shift(1).to_numpy(),
         )
 
     ##########################################################################
@@ -252,10 +231,10 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _normalize(
-        value: pd.Series,
+        value: np.ndarray,
         minimum: float,
         maximum: float,
-    ) -> pd.Series:
+    ) -> np.ndarray:
         """
         Normalize values into [0, 1].
         """
@@ -268,9 +247,9 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _inverse_score(
-        value: pd.Series,
+        value: np.ndarray,
         threshold: float,
-    ) -> pd.Series:
+    ) -> np.ndarray:
         """
         High score when value approaches zero.
 
@@ -289,9 +268,9 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _direct_score(
-        value: pd.Series,
+        value: np.ndarray,
         threshold: float,
-    ) -> pd.Series:
+    ) -> np.ndarray:
         """
         High score when value exceeds threshold.
         """
@@ -303,13 +282,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ##########################################################################
 
     @staticmethod
-    def _binary(score: pd.Series, threshold: float = 0.70) -> pd.Series:
+    def _binary(score: np.ndarray, threshold: float = 0.70) -> np.ndarray:
         return (score >= threshold).astype(np.int8)
 
     ##########################################################################
 
     @staticmethod
-    def _weighted_mean(*scores: pd.Series) -> pd.Series:
+    def _weighted_mean(*scores: np.ndarray) -> np.ndarray:
         stack = np.column_stack(scores)
 
         return np.nanmean(stack, axis=1)
@@ -317,7 +296,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ##########################################################################
 
     @staticmethod
-    def _weighted_product(*scores: pd.Series) -> pd.Series:
+    def _weighted_product(*scores: np.ndarray) -> np.ndarray:
         stack = np.column_stack(scores)
 
         return np.prod(stack, axis=1)
@@ -325,27 +304,27 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ##########################################################################
 
     @staticmethod
-    def _safe_shift(series: pd.Series, periods: int) -> pd.Series:
+    def _safe_shift(series: np.ndarray, periods: int) -> np.ndarray:
         return series.shift(periods)
 
     ##########################################################################
 
     @staticmethod
     def _rolling_percentile(
-        series: pd.Series,
+        series: np.ndarray,
         window: int,
-    ) -> pd.Series:
+    ) -> np.ndarray:
         return series.rolling(window).rank(pct=True)
 
     ##########################################################################
 
     @staticmethod
     def _score_from_interval(
-        value: pd.Series,
+        value: np.ndarray,
         optimum_low: float,
         optimum_high: float,
         tolerance: float,
-    ) -> pd.Series:
+    ) -> np.ndarray:
         """
         Score values based on proximity to an optimal interval.
 
@@ -362,7 +341,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         score.loc[above] = 1.0 - (value.loc[above] - optimum_high) / tolerance
 
-        return score.clip(0.0, 1.0)
+        return score.clip(0.0, 1.0).to_numpy()
 
     ##############################################################################
     # Consecutive Pair Score
@@ -370,9 +349,9 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _pair_strength(
-        current: pd.Series,
-        previous: pd.Series,
-    ) -> pd.Series:
+        current: np.ndarray,
+        previous: np.ndarray,
+    ) -> np.ndarray:
         """
         Relative size of current candle compared to previous candle.
 
@@ -388,7 +367,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ##############################################################################
 
     @staticmethod
-    def _triple_score(*scores: pd.Series) -> pd.Series:
+    def _triple_score(*scores: np.ndarray) -> np.ndarray:
         """
         Combine multiple normalized scores into a single confidence score.
         """
@@ -402,7 +381,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ##############################################################################
 
     @staticmethod
-    def _ewm(series: pd.Series, span: int) -> pd.Series:
+    def _ewm(series: np.ndarray, span: int) -> np.ndarray:
         return series.ewm(
             span=span,
             adjust=False,
@@ -416,7 +395,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         c: CandleCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         ###############################################################
         # Frequently reused scores
         ###############################################################
@@ -481,12 +460,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="DojiScore",
-            values=pd.Series(doji.astype(np.float32), index=df.index),
+            values=doji.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="Doji",
-            values=pd.Series(self._binary(doji), index=df.index),
+            values=self._binary(doji),
         )
 
         ####################################################################
@@ -503,12 +482,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="DragonflyDojiScore",
-            values=pd.Series(dragonfly.astype(np.float32), index=df.index),
+            values=dragonfly.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="DragonflyDoji",
-            values=pd.Series(self._binary(dragonfly), index=df.index),
+            values=self._binary(dragonfly),
         )
 
         ####################################################################
@@ -525,12 +504,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="GravestoneDojiScore",
-            values=pd.Series(gravestone.astype(np.float32), index=df.index),
+            values=gravestone.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="GravestoneDoji",
-            values=pd.Series(self._binary(gravestone), index=df.index),
+            values=self._binary(gravestone),
         )
 
         ####################################################################
@@ -547,12 +526,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="LongLeggedDojiScore",
-            values=pd.Series(long_legged.astype(np.float32), index=df.index),
+            values=long_legged.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="LongLeggedDoji",
-            values=pd.Series(self._binary(long_legged), index=df.index),
+            values=self._binary(long_legged),
         )
 
         ####################################################################
@@ -571,12 +550,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="HammerScore",
-            values=pd.Series(hammer.astype(np.float32), index=df.index),
+            values=hammer.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="Hammer",
-            values=pd.Series(self._binary(hammer), index=df.index),
+            values=self._binary(hammer),
         )
 
         ####################################################################
@@ -595,12 +574,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="HangingManScore",
-            values=pd.Series(hanging.astype(np.float32), index=df.index),
+            values=hanging.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="HangingMan",
-            values=pd.Series(self._binary(hanging), index=df.index),
+            values=self._binary(hanging),
         )
 
         ####################################################################
@@ -619,12 +598,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="InvertedHammerScore",
-            values=pd.Series(inverted.astype(np.float32), index=df.index),
+            values=inverted.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="InvertedHammer",
-            values=pd.Series(self._binary(inverted), index=df.index),
+            values=self._binary(inverted),
         )
 
         ####################################################################
@@ -643,12 +622,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ShootingStarScore",
-            values=pd.Series(shooting.astype(np.float32), index=df.index),
+            values=shooting.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ShootingStar",
-            values=pd.Series(self._binary(shooting), index=df.index),
+            values=self._binary(shooting),
         )
 
         ####################################################################
@@ -664,12 +643,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MarubozuScore",
-            values=pd.Series(marubozu.astype(np.float32), index=df.index),
+            values=marubozu.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="Marubozu",
-            values=pd.Series(self._binary(marubozu), index=df.index),
+            values=self._binary(marubozu),
         )
 
         ####################################################################
@@ -686,52 +665,42 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="SpinningTopScore",
-            values=pd.Series(spinning.astype(np.float32), index=df.index),
+            values=spinning.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="SpinningTop",
-            values=pd.Series(self._binary(spinning), index=df.index),
+            values=self._binary(spinning),
         )
 
         ####################################################################
         # Confidence
         ####################################################################
 
-        df = self.flush_feature_batch(df, continue_batch=True)
-
         self.add_feature(
             df=df,
             name="BullishSinglePatternScore",
-            values=pd.Series(
-                np.maximum.reduce(
+            values=np.maximum.reduce(
                     [
-                        df["HammerScore"].values,
-                        df["DragonflyDojiScore"].values,
-                        df["InvertedHammerScore"].values,
-                        df["MarubozuScore"].values,
+                        self.get_feature(df, "HammerScore").values,
+                        self.get_feature(df, "DragonflyDojiScore").values,
+                        self.get_feature(df, "InvertedHammerScore").values,
+                        self.get_feature(df, "MarubozuScore").values,
                     ]
                 ).astype(np.float32),
-                index=df.index,
-            ),
         )
 
         self.add_feature(
             df=df,
             name="BearishSinglePatternScore",
-            values=pd.Series(
-                np.maximum.reduce(
+            values=np.maximum.reduce(
                     [
-                        df["HangingManScore"].values,
-                        df["GravestoneDojiScore"].values,
-                        df["ShootingStarScore"].values,
+                        self.get_feature(df, "HangingManScore").values,
+                        self.get_feature(df, "GravestoneDojiScore").values,
+                        self.get_feature(df, "ShootingStarScore").values,
                     ]
                 ).astype(np.float32),
-                index=df.index,
-            ),
         )
-
-        return df
 
     ##############################################################################
     # Two Candle Patterns
@@ -741,7 +710,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         c: CandleCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         prev_body = (c.prev_close - c.prev_open).abs()
 
         body_strength = self._pair_strength(
@@ -776,12 +745,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishEngulfingScore",
-            values=pd.Series(bullish_engulfing.astype(np.float32), index=df.index),
+            values=bullish_engulfing.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="BullishEngulfing",
-            values=pd.Series(self._binary(bullish_engulfing), index=df.index),
+            values=self._binary(bullish_engulfing),
         )
 
         ###############################################################
@@ -800,12 +769,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BearishEngulfingScore",
-            values=pd.Series(bearish_engulfing.astype(np.float32), index=df.index),
+            values=bearish_engulfing.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="BearishEngulfing",
-            values=pd.Series(self._binary(bearish_engulfing), index=df.index),
+            values=self._binary(bearish_engulfing),
         )
 
         ###############################################################
@@ -829,12 +798,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishHaramiScore",
-            values=pd.Series(bullish_harami.astype(np.float32), index=df.index),
+            values=bullish_harami.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="BullishHarami",
-            values=pd.Series(self._binary(bullish_harami), index=df.index),
+            values=self._binary(bullish_harami),
         )
 
         ###############################################################
@@ -851,12 +820,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BearishHaramiScore",
-            values=pd.Series(bearish_harami.astype(np.float32), index=df.index),
+            values=bearish_harami.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="BearishHarami",
-            values=pd.Series(self._binary(bearish_harami), index=df.index),
+            values=self._binary(bearish_harami),
         )
 
         ###############################################################
@@ -883,12 +852,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PiercingScore",
-            values=pd.Series(piercing_score.astype(np.float32), index=df.index),
+            values=piercing_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="Piercing",
-            values=pd.Series(self._binary(piercing_score), index=df.index),
+            values=self._binary(piercing_score),
         )
 
         ###############################################################
@@ -913,12 +882,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="DarkCloudScore",
-            values=pd.Series(dark_score.astype(np.float32), index=df.index),
+            values=dark_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="DarkCloud",
-            values=pd.Series(self._binary(dark_score), index=df.index),
+            values=self._binary(dark_score),
         )
 
         ###############################################################
@@ -936,12 +905,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TweezerTopScore",
-            values=pd.Series(tweezer_top.astype(np.float32), index=df.index),
+            values=tweezer_top.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="TweezerTop",
-            values=pd.Series(self._binary(tweezer_top), index=df.index),
+            values=self._binary(tweezer_top),
         )
 
         ###############################################################
@@ -959,12 +928,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TweezerBottomScore",
-            values=pd.Series(tweezer_bottom.astype(np.float32), index=df.index),
+            values=tweezer_bottom.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="TweezerBottom",
-            values=pd.Series(self._binary(tweezer_bottom), index=df.index),
+            values=self._binary(tweezer_bottom),
         )
 
         ###############################################################
@@ -978,12 +947,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MatchingLowScore",
-            values=pd.Series(matching_low.astype(np.float32), index=df.index),
+            values=matching_low.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="MatchingLow",
-            values=pd.Series(self._binary(matching_low), index=df.index),
+            values=self._binary(matching_low),
         )
 
         ###############################################################
@@ -997,12 +966,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MatchingHighScore",
-            values=pd.Series(matching_high.astype(np.float32), index=df.index),
+            values=matching_high.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="MatchingHigh",
-            values=pd.Series(self._binary(matching_high), index=df.index),
+            values=self._binary(matching_high),
         )
 
         ###############################################################
@@ -1018,55 +987,47 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MeetingLineScore",
-            values=pd.Series(meeting.astype(np.float32), index=df.index),
+            values=meeting.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="MeetingLine",
-            values=pd.Series(self._binary(meeting), index=df.index),
+            values=self._binary(meeting),
         )
 
         ###############################################################
         # Composite Scores
         ###############################################################
 
-        df = self.flush_feature_batch(df, continue_batch=True)
-
         bullish_scores = np.column_stack(
             [
-                df["BullishEngulfingScore"],
-                df["BullishHaramiScore"],
-                df["PiercingScore"],
-                df["TweezerBottomScore"],
+                self.get_feature(df, "BullishEngulfingScore"),
+                self.get_feature(df, "BullishHaramiScore"),
+                self.get_feature(df, "PiercingScore"),
+                self.get_feature(df, "TweezerBottomScore"),
             ]
         )
 
         bearish_scores = np.column_stack(
             [
-                df["BearishEngulfingScore"],
-                df["BearishHaramiScore"],
-                df["DarkCloudScore"],
-                df["TweezerTopScore"],
+                self.get_feature(df, "BearishEngulfingScore"),
+                self.get_feature(df, "BearishHaramiScore"),
+                self.get_feature(df, "DarkCloudScore"),
+                self.get_feature(df, "TweezerTopScore"),
             ]
         )
 
         self.add_feature(
             df=df,
             name="BullishDoublePatternScore",
-            values=pd.Series(
-                np.nanmax(bullish_scores, axis=1).astype(np.float32), index=df.index
-            ),
+            values=np.nanmax(bullish_scores, axis=1).astype(np.float32),
         )
 
         self.add_feature(
             df=df,
             name="BearishDoublePatternScore",
-            values=pd.Series(
-                np.nanmax(bearish_scores, axis=1).astype(np.float32), index=df.index
-            ),
+            values=np.nanmax(bearish_scores, axis=1).astype(np.float32),
         )
-
-        return df
 
     ##############################################################################
     # Three Candle Patterns
@@ -1076,7 +1037,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         c: CandleCache,
-    ) -> pd.DataFrame:
+    ) -> None:
         ###################################################################
         # Previous candles
         ###################################################################
@@ -1162,12 +1123,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="MorningStarScore",
-            values=pd.Series(morning.astype(np.float32), index=df.index),
+            values=morning.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="MorningStar",
-            values=pd.Series(self._binary(morning), index=df.index),
+            values=self._binary(morning),
         )
 
         ###################################################################
@@ -1186,12 +1147,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="EveningStarScore",
-            values=pd.Series(evening.astype(np.float32), index=df.index),
+            values=evening.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="EveningStar",
-            values=pd.Series(self._binary(evening), index=df.index),
+            values=self._binary(evening),
         )
 
         ###################################################################
@@ -1213,12 +1174,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ThreeWhiteSoldiersScore",
-            values=pd.Series(soldiers.astype(np.float32), index=df.index),
+            values=soldiers.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ThreeWhiteSoldiers",
-            values=pd.Series(self._binary(soldiers), index=df.index),
+            values=self._binary(soldiers),
         )
 
         ###################################################################
@@ -1240,12 +1201,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ThreeBlackCrowsScore",
-            values=pd.Series(crows.astype(np.float32), index=df.index),
+            values=crows.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ThreeBlackCrows",
-            values=pd.Series(self._binary(crows), index=df.index),
+            values=self._binary(crows),
         )
 
         ###################################################################
@@ -1265,12 +1226,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ThreeInsideUpScore",
-            values=pd.Series(inside_up_score.astype(np.float32), index=df.index),
+            values=inside_up_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ThreeInsideUp",
-            values=pd.Series(self._binary(inside_up_score), index=df.index),
+            values=self._binary(inside_up_score),
         )
 
         ###################################################################
@@ -1290,12 +1251,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ThreeInsideDownScore",
-            values=pd.Series(inside_down_score.astype(np.float32), index=df.index),
+            values=inside_down_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ThreeInsideDown",
-            values=pd.Series(self._binary(inside_down_score), index=df.index),
+            values=self._binary(inside_down_score),
         )
 
         ###################################################################
@@ -1303,11 +1264,11 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ###################################################################
 
         outside_up = (
-            df["BullishEngulfing"].shift(1).fillna(0).astype(bool) & bull3 & (c3 > c2)
+            self.get_feature(df, "BullishEngulfing").shift(1).fillna(0).astype(bool) & bull3 & (c3 > c2)
         )
 
         outside_up_score = self._triple_score(
-            df["BullishEngulfingScore"].shift(1),
+            self.get_feature(df, "BullishEngulfingScore").shift(1),
             long3,
         )
 
@@ -1316,12 +1277,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ThreeOutsideUpScore",
-            values=pd.Series(outside_up_score.astype(np.float32), index=df.index),
+            values=outside_up_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ThreeOutsideUp",
-            values=pd.Series(self._binary(outside_up_score), index=df.index),
+            values=self._binary(outside_up_score),
         )
 
         ###################################################################
@@ -1329,11 +1290,11 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ###################################################################
 
         outside_down = (
-            df["BearishEngulfing"].shift(1).fillna(0).astype(bool) & bear3 & (c3 < c2)
+            self.get_feature(df, "BearishEngulfing").shift(1).fillna(0).astype(bool) & bear3 & (c3 < c2)
         )
 
         outside_down_score = self._triple_score(
-            df["BearishEngulfingScore"].shift(1),
+            self.get_feature(df, "BearishEngulfingScore").shift(1),
             long3,
         )
 
@@ -1342,12 +1303,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ThreeOutsideDownScore",
-            values=pd.Series(outside_down_score.astype(np.float32), index=df.index),
+            values=outside_down_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="ThreeOutsideDown",
-            values=pd.Series(self._binary(outside_down_score), index=df.index),
+            values=self._binary(outside_down_score),
         )
 
         ###################################################################
@@ -1369,12 +1330,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="AdvanceBlockScore",
-            values=pd.Series(advance_score.astype(np.float32), index=df.index),
+            values=advance_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="AdvanceBlock",
-            values=pd.Series(self._binary(advance_score), index=df.index),
+            values=self._binary(advance_score),
         )
 
         ###################################################################
@@ -1394,12 +1355,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="DeliberationScore",
-            values=pd.Series(deliberation_score.astype(np.float32), index=df.index),
+            values=deliberation_score.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="Deliberation",
-            values=pd.Series(self._binary(deliberation_score), index=df.index),
+            values=self._binary(deliberation_score),
         )
 
         ###################################################################
@@ -1410,39 +1371,33 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         bullish = np.column_stack(
             [
-                df["MorningStarScore"],
-                df["ThreeWhiteSoldiersScore"],
-                df["ThreeInsideUpScore"],
-                df["ThreeOutsideUpScore"],
+                self.get_feature(df, "MorningStarScore"),
+                self.get_feature(df, "ThreeWhiteSoldiersScore"),
+                self.get_feature(df, "ThreeInsideUpScore"),
+                self.get_feature(df, "ThreeOutsideUpScore"),
             ]
         )
 
         bearish = np.column_stack(
             [
-                df["EveningStarScore"],
-                df["ThreeBlackCrowsScore"],
-                df["ThreeInsideDownScore"],
-                df["ThreeOutsideDownScore"],
+                self.get_feature(df, "EveningStarScore"),
+                self.get_feature(df, "ThreeBlackCrowsScore"),
+                self.get_feature(df, "ThreeInsideDownScore"),
+                self.get_feature(df, "ThreeOutsideDownScore"),
             ]
         )
 
         self.add_feature(
             df=df,
             name="BullishTriplePatternScore",
-            values=pd.Series(
-                np.nanmax(bullish, axis=1).astype(np.float32), index=df.index
-            ),
+            values=np.nanmax(bullish, axis=1).astype(np.float32),
         )
 
         self.add_feature(
             df=df,
             name="BearishTriplePatternScore",
-            values=pd.Series(
-                np.nanmax(bearish, axis=1).astype(np.float32), index=df.index
-            ),
+            values=np.nanmax(bearish, axis=1).astype(np.float32),
         )
-
-        return df
 
     ##############################################################################
     # Pattern Intelligence Layer
@@ -1451,7 +1406,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
     def _pattern_intelligence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         ##################################################################
         # Pattern Lists
         ##################################################################
@@ -1518,13 +1473,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishPatternCount",
-            values=pd.Series(bull.gt(0.7).sum(axis=1).astype(np.int16), index=df.index),
+            values=bull.gt(0.7).sum(axis=1).astype(np.int16),
         )
 
         self.add_feature(
             df=df,
             name="BearishPatternCount",
-            values=pd.Series(bear.gt(0.7).sum(axis=1).astype(np.int16), index=df.index),
+            values=bear.gt(0.7).sum(axis=1).astype(np.int16),
         )
 
         ##################################################################
@@ -1534,13 +1489,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishPatternMean",
-            values=pd.Series(bull.mean(axis=1).astype(np.float32), index=df.index),
+            values=bull.mean(axis=1).astype(np.float32),
         )
 
         self.add_feature(
             df=df,
             name="BearishPatternMean",
-            values=pd.Series(bear.mean(axis=1).astype(np.float32), index=df.index),
+            values=bear.mean(axis=1).astype(np.float32),
         )
 
         ##################################################################
@@ -1550,13 +1505,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishPatternMax",
-            values=pd.Series(bull.max(axis=1).astype(np.float32), index=df.index),
+            values=bull.max(axis=1).astype(np.float32),
         )
 
         self.add_feature(
             df=df,
             name="BearishPatternMax",
-            values=pd.Series(bear.max(axis=1).astype(np.float32), index=df.index),
+            values=bear.max(axis=1).astype(np.float32),
         )
 
         ##################################################################
@@ -1566,13 +1521,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishPatternStrength",
-            values=pd.Series(bull.sum(axis=1).astype(np.float32), index=df.index),
+            values=bull.sum(axis=1).astype(np.float32),
         )
 
         self.add_feature(
             df=df,
             name="BearishPatternStrength",
-            values=pd.Series(bear.sum(axis=1).astype(np.float32), index=df.index),
+            values=bear.sum(axis=1).astype(np.float32),
         )
 
         df = self.flush_feature_batch(df, continue_batch=True)
@@ -1584,10 +1539,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CandlestickSentiment",
-            values=pd.Series(
-                df["BullishPatternStrength"] - df["BearishPatternStrength"],
-                index=df.index,
-            ),
+            values=df["BullishPatternStrength"] - df["BearishPatternStrength"],
         )
 
         ##################################################################
@@ -1597,10 +1549,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullBearRatio",
-            values=pd.Series(
-                df["BullishPatternStrength"] / (df["BearishPatternStrength"] + EPS),
-                index=df.index,
-            ),
+            values=df["BullishPatternStrength"] / (df["BearishPatternStrength"] + EPS),
         )
 
         ##################################################################
@@ -1617,7 +1566,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PatternAgreement",
-            values=pd.Series(agreement / (total_patterns + EPS), index=df.index),
+            values=agreement / (total_patterns + EPS),
         )
 
         ##################################################################
@@ -1632,7 +1581,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PatternConflict",
-            values=pd.Series(conflict / (total_patterns + EPS), index=df.index),
+            values=conflict / (total_patterns + EPS),
         )
 
         ##################################################################
@@ -1642,23 +1591,17 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishDominant",
-            values=pd.Series(
-                (df["BullishPatternStrength"] > df["BearishPatternStrength"]).astype(
+            values=(df["BullishPatternStrength"] > df["BearishPatternStrength"]).astype(
                     np.int8
                 ),
-                index=df.index,
-            ),
         )
 
         self.add_feature(
             df=df,
             name="BearishDominant",
-            values=pd.Series(
-                (df["BearishPatternStrength"] > df["BullishPatternStrength"]).astype(
+            values=(df["BearishPatternStrength"] > df["BullishPatternStrength"]).astype(
                     np.int8
                 ),
-                index=df.index,
-            ),
         )
 
         ##################################################################
@@ -1706,23 +1649,17 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BestBullishFamily",
-            values=pd.Series(
-                np.argmax(
+            values=np.argmax(
                     np.column_stack([single_bull, double_bull, triple_bull]), axis=1
                 ).astype(np.int8),
-                index=df.index,
-            ),
         )
 
         self.add_feature(
             df=df,
             name="BestBearishFamily",
-            values=pd.Series(
-                np.argmax(
+            values=np.argmax(
                     np.column_stack([single_bear, double_bear, triple_bear]), axis=1
                 ).astype(np.int8),
-                index=df.index,
-            ),
         )
 
         ##################################################################
@@ -1737,13 +1674,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name=f"BullishPersistence{window}",
-                values=pd.Series(bull_signal.rolling(window).mean(), index=df.index),
+                values=bull_signal.rolling(window).mean(),
             )
 
             self.add_feature(
                 df=df,
                 name=f"BearishPersistence{window}",
-                values=pd.Series(bear_signal.rolling(window).mean(), index=df.index),
+                values=bear_signal.rolling(window).mean(),
             )
 
         ##################################################################
@@ -1753,17 +1690,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullishPatternEWM",
-            values=pd.Series(
-                self._ewm(df["BullishPatternStrength"], span=5), index=df.index
-            ),
+            values=self._ewm(df["BullishPatternStrength"], span=5),
         )
 
         self.add_feature(
             df=df,
             name="BearishPatternEWM",
-            values=pd.Series(
-                self._ewm(df["BearishPatternStrength"], span=5), index=df.index
-            ),
+            values=self._ewm(df["BearishPatternStrength"], span=5),
         )
 
         ##################################################################
@@ -1773,7 +1706,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PatternMomentum",
-            values=pd.Series(df["CandlestickSentiment"].diff(), index=df.index),
+            values=df["CandlestickSentiment"].diff(),
         )
 
         ##################################################################
@@ -1783,9 +1716,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PatternVolatility",
-            values=pd.Series(
-                df["CandlestickSentiment"].rolling(10).std(), index=df.index
-            ),
+            values=df["CandlestickSentiment"].rolling(10).std(),
         )
 
         df = self.flush_feature_batch(df, continue_batch=True)
@@ -1797,7 +1728,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PatternStability",
-            values=pd.Series(1.0 / (df["PatternVolatility"] + EPS), index=df.index),
+            values=1.0 / (df["PatternVolatility"] + EPS),
         )
 
         ##################################################################
@@ -1813,7 +1744,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="PatternConfidence",
-            values=pd.Series(confidence.astype(np.float32), index=df.index),
+            values=confidence.astype(np.float32),
         )
 
         df = self.flush_feature_batch(df, continue_batch=True)
@@ -1825,12 +1756,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CandlestickMLScore",
-            values=pd.Series(
-                df["CandlestickSentiment"]
+            values=df["CandlestickSentiment"]
                 * df["PatternAgreement"]
                 * df["PatternConfidence"],
-                index=df.index,
-            ),
         )
-
-        return df

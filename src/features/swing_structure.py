@@ -252,19 +252,13 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="InsideBar",
-            values=pd.Series(
-                ((high <= prev_high) & (low >= prev_low)).astype(np.int8),
-                index=df.index,
-            ),
+            values=((high <= prev_high) & (low >= prev_low)).astype(np.int8),
         )
 
         self.add_feature(
             df=df,
             name="OutsideBar",
-            values=pd.Series(
-                ((high >= prev_high) & (low <= prev_low)).astype(np.int8),
-                index=df.index,
-            ),
+            values=((high >= prev_high) & (low <= prev_low)).astype(np.int8),
         )
 
         ###############################################################
@@ -276,10 +270,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="NR4",
-            values=pd.Series(
-                (rng == rng.rolling(4).min()).astype(np.int8), 
-                index=df.index
-            ),
+            values=(rng == rng.rolling(4).min()).astype(np.int8),
         )
 
         ###############################################################
@@ -289,10 +280,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="NR7",
-            values=pd.Series(
-                (rng == rng.rolling(7).min()).astype(np.int8), 
-                index=df.index
-            ),
+            values=(rng == rng.rolling(7).min()).astype(np.int8),
         )
 
         ###############################################################
@@ -302,19 +290,13 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="WR4",
-            values=pd.Series(
-                (rng == rng.rolling(4).max()).astype(np.int8), 
-                index=df.index
-            ),
+            values=(rng == rng.rolling(4).max()).astype(np.int8),
         )
 
         self.add_feature(
             df=df,
             name="WR7",
-            values=pd.Series(
-                (rng == rng.rolling(7).max()).astype(np.int8), 
-                index=df.index
-            ),
+            values=(rng == rng.rolling(7).max()).astype(np.int8),
         )
 
         ###############################################################
@@ -342,14 +324,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="PivotHigh",
-                values=pd.Series(pivot_high, index=df.index),
+                values=pivot_high,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="PivotLow",
-                values=pd.Series(pivot_low, index=df.index),
+                values=pivot_low,
                 postfix=str(window),
             )
 
@@ -373,20 +355,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="HigherHigh",
-                values=pd.Series(
-                    ((pivot_high == 1) & (last_high > prev_pivot_high)).astype(np.int8),
-                    index=df.index,
-                ),
+                values=((pivot_high == 1) & (last_high > prev_pivot_high)).astype(np.int8),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="LowerHigh",
-                values=pd.Series(
-                    ((pivot_high == 1) & (last_high < prev_pivot_high)).astype(np.int8),
-                    index=df.index,
-                ),
+                values=((pivot_high == 1) & (last_high < prev_pivot_high)).astype(np.int8),
                 postfix=str(window),
             )
 
@@ -397,20 +373,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="HigherLow",
-                values=pd.Series(
-                    ((pivot_low == 1) & (last_low > prev_pivot_low)).astype(np.int8),
-                    index=df.index,
-                ),
+                values=((pivot_low == 1) & (last_low > prev_pivot_low)).astype(np.int8),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="LowerLow",
-                values=pd.Series(
-                    ((pivot_low == 1) & (last_low < prev_pivot_low)).astype(np.int8),
-                    index=df.index,
-                ),
+                values=((pivot_low == 1) & (last_low < prev_pivot_low)).astype(np.int8),
                 postfix=str(window),
             )
 
@@ -421,9 +391,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="SwingAmplitude",
-                values=pd.Series(
-                    (last_high - last_low) / (close + EPS), index=df.index
-                ),
+                values=(last_high - last_low) / (close + EPS),
                 postfix=str(window),
             )
 
@@ -434,9 +402,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="SwingPosition",
-                values=pd.Series(
-                    (close - last_low) / (last_high - last_low + EPS), index=df.index
-                ),
+                values=(close - last_low) / (last_high - last_low + EPS),
                 postfix=str(window),
             )
 
@@ -447,18 +413,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="BreakStructureUp",
-                values=pd.Series(
-                    (close > prev_pivot_high).astype(np.int8), index=df.index
-                ),
+                values=(close > prev_pivot_high).astype(np.int8),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="BreakStructureDown",
-                values=pd.Series(
-                    (close < prev_pivot_low).astype(np.int8), index=df.index
-                ),
+                values=(close < prev_pivot_low).astype(np.int8),
                 postfix=str(window),
             )
 
@@ -473,15 +435,12 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="CHoCH",
-                values=pd.Series(
-                    (
+                values=(
                         break_structure_up
                         & (last_low < prev_pivot_low)
                         | break_structure_down
                         & (last_high > prev_pivot_high)
                     ).astype(np.int8),
-                    index=df.index,
-                ),
                 postfix=str(window),
             )
 
@@ -496,13 +455,10 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="MSS",
-                values=pd.Series(
-                    (
+                values=(
                         cHoCH
                         & (close.diff().abs() > rng.rolling(10).mean())
                     ).astype(np.int8),
-                    index=df.index,
-                ),
                 postfix=str(window),
             )
 
@@ -513,14 +469,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="DistanceSwingHigh",
-                values=pd.Series((last_high - close) / (close + EPS), index=df.index),
+                values=(last_high - close) / (close + EPS),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="DistanceSwingLow",
-                values=pd.Series((close - last_low) / (close + EPS), index=df.index),
+                values=(close - last_low) / (close + EPS),
                 postfix=str(window),
             )
 
@@ -535,10 +491,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="SwingCompression",
-                values=pd.Series(
-                    swing_amplitude / (rolling_amp + EPS),
-                    index=df.index,
-                ),
+                values=swing_amplitude / (rolling_amp + EPS),
                 postfix=str(window),
             )
 
@@ -549,8 +502,6 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="PivotDensity",
-                values=pd.Series(
-                    (pivot_high + pivot_low).rolling(20).sum(), index=df.index
-                ),
+                values=(pivot_high + pivot_low).rolling(20).sum(),
                 postfix=str(window),
             )

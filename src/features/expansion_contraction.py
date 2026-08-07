@@ -130,26 +130,22 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
         
-        data = self.prepare_frame(df, context)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._expansion_features(data)
+        self._expansion_features(df)
 
         if self._config.fillna:
-            data = self._fill_missing(data)
+            df[self.generated_features] = self._fill_missing(df[self.generated_features])
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -223,7 +219,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
     def _expansion_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
 
         high = df[HIGH]
         low = df[LOW]
@@ -236,20 +232,13 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         upper_shadow = high - np.maximum(open_, close)
         lower_shadow = np.minimum(open_, close) - low
 
-        true_range = pd.Series(
-            np.maximum.reduce(
+        true_range = np.maximum.reduce(
                 [
                     (high - low).to_numpy(),
                     (high - close.shift()).abs().to_numpy(),
                     (low - close.shift()).abs().to_numpy(),
                 ]
-            ),
-            index=df.index,
-            dtype=np.float32,
-        )
-
-        feature_prefix = self._config.feature_prefix
-        prefix = f"{feature_prefix}_"
+            )
 
         for window in self._config.expansion_windows:
 
@@ -273,14 +262,16 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"RangeExpansion_W{window}",
+                name="RangeExpansion",
                 values=candle_range / (mean_range + EPS),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"RangeZScore_W{window}",
+                name="RangeZScore",
                 values=(candle_range - mean_range) / (std_range + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -289,14 +280,16 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BodyExpansion_W{window}",
+                name="BodyExpansion",
                 values=body / (mean_body + EPS),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BodyZScore_W{window}",
+                name="BodyZScore",
                 values=(body - mean_body) / (std_body + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -305,10 +298,13 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             shadow = upper_shadow + lower_shadow
 
+            shadow_expansion = shadow / (mean_shadow + EPS)
+
             self.add_feature(
                 df=df,
-                name=prefix + f"ShadowExpansion_W{window}",
-                values=pd.Series(shadow / (mean_shadow + EPS)),
+                name="ShadowExpansion",
+                values=shadow_expansion,
+                postfix=str(window),
             )
 
             ############################################################
@@ -317,24 +313,30 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ATRExpansion_W{window}",
+                name="ATRExpansion",
                 values=true_range / (atr + EPS),
+                postfix=str(window),
             )
 
             ############################################################
             # Expansion Flags
             ############################################################
 
+            range_expansion = (candle_range > mean_range + std_range).astype(np.int8)
+            body_expansion = (body > mean_body + std_body).astype(np.int8)
+
             self.add_feature(
                 df=df,
-                name=prefix + f"RangeExpanded_W{window}",
-                values=((candle_range > mean_range + std_range).astype(np.int8)),
+                name="RangeExpanded",
+                values=range_expansion,
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BodyExpanded_W{window}",
-                values=(body > mean_body + std_body).astype(np.int8),
+                name="BodyExpanded",
+                values=body_expansion,
+                postfix=str(window),
             )
 
             ############################################################
@@ -343,14 +345,16 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"RangeContracted_W{window}",
+                name="RangeContracted",
                 values=(candle_range < mean_range - std_range).astype(np.int8),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BodyContracted_W{window}",
+                name="BodyContracted",
                 values=(body < mean_body - std_body).astype(np.int8),
+                postfix=str(window),
             )
 
             ############################################################
@@ -359,8 +363,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"VolatilityRatio_W{window}",
+                name="VolatilityRatio",
                 values=std_range / (mean_range + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -369,13 +374,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Energy_W{window}",
-                values=pd.Series(
-                    df[prefix + f"RangeExpansion_W{window}"]
-                    * df[prefix + f"BodyExpansion_W{window}"]
-                    / (df[prefix + f"ShadowExpansion_W{window}"] + EPS),
-                    index=df.index,
-                ),
+                name="Energy",
+                values=range_expansion
+                    * body_expansion
+                    / (shadow_expansion + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -384,11 +387,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Compression_W{window}",
-                values=pd.Series(
-                    1.0 / (df[prefix + f"RangeExpansion_W{window}"] + EPS),
-                    index=df.index,
-                ),
+                name="Compression",
+                values=1.0 / (range_expansion + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -399,8 +400,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"Squeeze_W{window}",
-                values=pd.Series(squeeze.astype(np.int8), index=df.index),
+                name="Squeeze",
+                values=squeeze.astype(np.int8),
+                postfix=str(window),
             )
 
             ############################################################
@@ -411,11 +413,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ExpansionAfterSqueeze_W{window}",
-                values=pd.Series(
-                    (previous_squeeze & (candle_range > mean_range)).astype(np.int8),
-                    index=df.index,
-                ),
+                name="ExpansionAfterSqueeze",
+                values=(previous_squeeze & (candle_range > mean_range)).astype(np.int8),
+                postfix=str(window),
             )
 
             ############################################################
@@ -428,18 +428,16 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ExpansionRun_W{window}",
-                values=pd.Series(
-                    self._consecutive_count(expanded.fillna(False)), index=df.index
-                ),
+                name="ExpansionRun",
+                values=self._consecutive_count(expanded.fillna(False)),
+                postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ContractionRun_W{window}",
-                values=pd.Series(
-                    self._consecutive_count(contracted.fillna(False)), index=df.index
-                ),
+                name="ContractionRun",
+                values=self._consecutive_count(contracted.fillna(False)),
+                postfix=str(window),
             )
 
             ############################################################
@@ -448,10 +446,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ExpansionVelocity_W{window}",
-                values=pd.Series(
-                    df[prefix + f"RangeExpansion_W{window}"].diff(), index=df.index
-                ),
+                name="ExpansionVelocity",
+                values=range_expansion.diff(),
+                postfix=str(window),
             )
 
             ############################################################
@@ -460,12 +457,10 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"BodyRangeSync_W{window}",
-                values=pd.Series(
-                    df[prefix + f"BodyExpansion_W{window}"]
-                    * df[prefix + f"RangeExpansion_W{window}"],
-                    index=df.index,
-                ),
+                name="BodyRangeSync",
+                values=body_expansion
+                    * range_expansion,
+                postfix=str(window),
             )
 
             ############################################################
@@ -474,8 +469,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"WickDominance_W{window}",
-                values=pd.Series(shadow / (body + EPS), index=df.index),
+                name="WickDominance",
+                values=shadow / (body + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -484,13 +480,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ExpansionEfficiency_W{window}",
-                values=pd.Series(
-                    body
+                name="ExpansionEfficiency",
+                values=body
                     / (candle_range + EPS)
-                    * df[prefix + f"RangeExpansion_W{window}"],
-                    index=df.index,
-                ),
+                    * range_expansion,
+                postfix=str(window),
             )
 
             ############################################################
@@ -501,8 +495,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ATRCompression_W{window}",
-                values=pd.Series(atr / (atr_mean + EPS), index=df.index),
+                name="ATRCompression",
+                values=atr / (atr_mean + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -513,8 +508,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"NormalizedRange_W{window}",
-                values=pd.Series(candle_range / (rolling_close + EPS), index=df.index),
+                name="NormalizedRange",
+                values=candle_range / (rolling_close + EPS),
+                postfix=str(window),
             )
 
             ############################################################
@@ -523,12 +519,8 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
             self.add_feature(
                 df=df,
-                name=prefix + f"ExpansionMomentum_W{window}",
-                values=pd.Series(
-                    df[prefix + f"RangeExpansion_W{window}"]
-                    * df[prefix + f"ExpansionVelocity_W{window}"],
-                    index=df.index,
-                ),
+                name="ExpansionMomentum",
+                values=range_expansion
+                    * self.get_feature(df, "ExpansionVelocity"),
+                postfix=str(window),
             )
-
-        return df

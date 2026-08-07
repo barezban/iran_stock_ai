@@ -201,8 +201,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         self._ichimoku_intelligence(df, cache)
 
-        if self._config.fillna:
-            df[self.generated_features] = df[self.generated_features]._fill_missing(df)
+        # if self._config.fillna:
+        #     df[self.generated_features] = df[self.generated_features]._fill_missing(df)
 
         return df
 
@@ -389,17 +389,13 @@ class IchimokuFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return pd.Series(
-            distance,
-            index=value.index,
-            dtype=np.float32,
-        )
+        return distance
 
     @staticmethod
     def _tanh_clip(
-        series: pd.Series,
+        series: np.ndarray,
         scale: float = 1.0,
-    ) -> pd.Series:
+    ) -> np.ndarray:
         """
         Smoothly compress values into [-1, 1].
 
@@ -410,8 +406,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _smooth_score(
-        *series: pd.Series,
-    ) -> pd.Series:
+        *series: np.ndarray,
+    ) -> np.ndarray:
         """
         Average several continuous scores and clip into [-1, 1].
         """
@@ -421,11 +417,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
             axis=0,
         )
 
-        return pd.Series(
-            np.clip(score, -1.0, 1.0),
-            index=series[0].index,
-            dtype=np.float32,
-        )
+        return np.clip(score, -1.0, 1.0)
+
 
         ###############################################################################
 
@@ -463,7 +456,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TenkanDistance",
-            values=pd.Series(cache.tenkan_distance, index=df.index),
+            values=cache.tenkan_distance,
         )
 
         ###########################################################################
@@ -473,7 +466,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="KijunDistance",
-            values=pd.Series(cache.kijun_distance, index=df.index),
+            values=cache.kijun_distance,
         )
 
         ###########################################################################
@@ -483,7 +476,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TenkanSlope",
-            values=pd.Series(self._normalized_slope(cache.tenkan), index=df.index),
+            values=self._normalized_slope(cache.tenkan),
         )
 
         ###########################################################################
@@ -493,7 +486,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="KijunSlope",
-            values=pd.Series(self._normalized_slope(cache.kijun), index=df.index),
+            values=self._normalized_slope(cache.kijun),
         )
 
         ###########################################################################
@@ -505,7 +498,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TKSpread",
-            values=pd.Series(tk_spread.astype(np.float32), index=df.index),
+            values=tk_spread.astype(np.float32),
         )
 
         ###########################################################################
@@ -517,7 +510,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TKRatio",
-            values=pd.Series(tk_ratio.astype(np.float32), index=df.index),
+            values=tk_ratio.astype(np.float32),
         )
 
     ###############################################################################
@@ -555,7 +548,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CloudThickness",
-            values=pd.Series(cache.cloud_thickness, index=df.index),
+            values=cache.cloud_thickness,
         )
 
         ###########################################################################
@@ -567,7 +560,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CloudThicknessNormalized",
-            values=pd.Series(normalized_thickness.astype(np.float32), index=df.index),
+            values=normalized_thickness.astype(np.float32),
         )
 
         ###########################################################################
@@ -577,12 +570,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="DistanceToCloud",
-            values=pd.Series(
-                self._distance_to_interval(
+            values=self._distance_to_interval(
                     df[CLOSE], cache.cloud_bottom, cache.cloud_top
                 ),
-                index=df.index,
-            ),
         )
 
         ###########################################################################
@@ -596,7 +586,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CloudPosition",
-            values=pd.Series(cloud_position.astype(np.float32), index=df.index),
+            values=cloud_position.astype(np.float32),
         )
 
         ###########################################################################
@@ -606,7 +596,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CloudSlope",
-            values=pd.Series(self._normalized_slope(cache.cloud_mid), index=df.index),
+            values=self._normalized_slope(cache.cloud_mid),
         )
 
         ###########################################################################
@@ -616,24 +606,24 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CloudBias",
-            values=pd.Series(cache.cloud_bias, index=df.index),
+            values=cache.cloud_bias,
         )
 
 
     @staticmethod
-    def _bars_since(condition: pd.Series) -> pd.Series:
+    def _bars_since(condition: np.ndarray) -> np.ndarray:
         """
         Number of consecutive bars since `condition`
         was last True.
 
         Parameters
         ----------
-        condition : pd.Series
+        condition : np.ndarray
             Boolean Series where True indicates an event.
 
         Returns
         -------
-        pd.Series
+        np.ndarray
             float32 Series containing:
 
             0 : current bar is an event
@@ -665,14 +655,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
             elif last_event is not None:
                 result[i] = float(i - last_event)
 
-        return pd.Series(
-            result,
-            index=condition.index,
-            dtype=np.float32,
-        )
+        return result,
+
 
     @staticmethod
-    def _consecutive_true(condition: pd.Series) -> pd.Series:
+    def _consecutive_true(condition: np.ndarray) -> np.ndarray:
         """Return the causal length of the current consecutive true run."""
         normalized = condition.fillna(False).astype(bool)
         groups = (~normalized).cumsum()
@@ -680,9 +667,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _cross(
-        x: pd.Series,
-        y: pd.Series,
-    ) -> pd.Series:
+        x: np.ndarray,
+        y: np.ndarray,
+    ) -> np.ndarray:
         """
         Detect crossover of x above or below y.
 
@@ -697,9 +684,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _weighted_average(
-        values: list[pd.Series],
+        values: list[np.ndarray],
         weights: list[float],
-    ) -> pd.Series:
+    ) -> np.ndarray:
         """
         Weighted average of several feature series.
 
@@ -721,11 +708,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         total /= weight_array.sum()
 
-        return pd.Series(
-            np.clip(total, -1.0, 1.0),
-            index=values[0].index,
-            dtype=np.float32,
-        )
+        return np.clip(total, -1.0, 1.0),
+
 
     ###############################################################################
     # Iteration 4
@@ -761,9 +745,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         tk_cross = (cache.tenkan - cache.kijun) / (df[CLOSE] + 1e-12)
 
-        tk_cross_strength = pd.Series(
-            self._tanh_clip(tk_cross, scale=0.01), index=df.index
-        )
+        tk_cross_strength = self._tanh_clip(tk_cross, scale=0.01)
+
         self.add_feature(
             df=df,
             name="TKCrossStrength",
@@ -778,9 +761,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
             cache.cloud_thickness.abs() / (df[CLOSE] + 1e-12) + 1e-12
         )
 
-        price_cloud_strength = pd.Series(
-            self._tanh_clip(price_cloud, scale=1.0), index=df.index
-        )
+        price_cloud_strength = self._tanh_clip(price_cloud, scale=1.0)
+
         self.add_feature(
             df=df,
             name="PriceCloudStrength",
@@ -796,16 +778,15 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="KumoBreakoutStrength",
-            values=pd.Series(self._tanh_clip(breakout, scale=0.05), index=df.index),
+            values=self._tanh_clip(breakout, scale=0.05),
         )
 
         ###########################################################################
         # 4. Future Cloud Bias
         ###########################################################################
 
-        future_cloud_bias = pd.Series(
-            self._tanh_clip(cache.cloud_bias, scale=0.5), index=df.index
-        )
+        future_cloud_bias = self._tanh_clip(cache.cloud_bias, scale=0.5)
+
         self.add_feature(
             df=df,
             name="FutureCloudBias",
@@ -821,9 +802,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ChikouStrength",
-            values=pd.Series(
-                self._tanh_clip(chikou_strength, scale=0.05), index=df.index
-            ),
+            values=self._tanh_clip(chikou_strength, scale=0.05),
         )
 
         ###########################################################################
@@ -835,7 +814,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="SignalAgreement",
-            values=pd.Series(agreement.astype(np.float32), index=df.index),
+            values=agreement.astype(np.float32),
         )
 
 
@@ -869,9 +848,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 1. Trend Alignment
         ###########################################################################
 
-        trend_alignment = pd.Series(
-            cache.trend_alignment.astype(np.float32), index=df.index
-        )
+        trend_alignment = cache.trend_alignment.astype(np.float32)
+
         self.add_feature(
             df=df,
             name="TrendAlignment",
@@ -893,7 +871,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullTrendScore",
-            values=pd.Series(bull_score, index=df.index),
+            values=bull_score,
         )
 
         ###########################################################################
@@ -911,7 +889,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BearTrendScore",
-            values=pd.Series(bear_score, index=df.index),
+            values=bear_score,
         )
 
         ###########################################################################
@@ -923,7 +901,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TrendConsistency",
-            values=pd.Series(consistency.astype(np.float32), index=df.index),
+            values=consistency.astype(np.float32),
         )
 
         ###########################################################################
@@ -935,14 +913,14 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TrendAcceleration",
-            values=pd.Series(acceleration.astype(np.float32), index=df.index),
+            values=acceleration.astype(np.float32),
         )
 
 
     @staticmethod
     def _confidence(
-        score: pd.Series,
-    ) -> pd.Series:
+        score: np.ndarray,
+    ) -> np.ndarray:
         """
         Convert any directional score into confidence.
 
@@ -996,7 +974,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="SupportStrength",
-            values=pd.Series(support.astype(np.float32), index=df.index),
+            values=support.astype(np.float32),
         )
 
         ###########################################################################
@@ -1012,7 +990,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ResistanceStrength",
-            values=pd.Series(resistance.astype(np.float32), index=df.index),
+            values=resistance.astype(np.float32),
         )
 
         ###########################################################################
@@ -1033,7 +1011,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TrendConfidence",
-            values=pd.Series(trend_confidence.astype(np.float32), index=df.index),
+            values=trend_confidence.astype(np.float32),
         )
 
         ###########################################################################
@@ -1051,7 +1029,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="CloudConfidence",
-            values=pd.Series(cloud_confidence.astype(np.float32), index=df.index),
+            values=cloud_confidence.astype(np.float32),
         )
 
         ###########################################################################
@@ -1070,7 +1048,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BreakoutConfidence",
-            values=pd.Series(breakout.astype(np.float32), index=df.index),
+            values=breakout.astype(np.float32),
         )
 
 
@@ -1138,7 +1116,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BarsSinceTKCross",
-            values=pd.Series(self._bars_since(tk_cross), index=df.index),
+            values=self._bars_since(tk_cross),
         )
 
         ###########################################################################
@@ -1148,9 +1126,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BarsInsideCloud",
-            values=pd.Series(
-                self._consecutive_true(inside_cloud).astype(np.float32), index=df.index
-            ),
+            values=self._consecutive_true(inside_cloud).astype(np.float32),
         )
 
         ###########################################################################
@@ -1160,9 +1136,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BarsAboveCloud",
-            values=pd.Series(
-                self._consecutive_true(above_cloud).astype(np.float32), index=df.index
-            ),
+            values=self._consecutive_true(above_cloud).astype(np.float32),
         )
 
         ###########################################################################
@@ -1172,9 +1146,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BarsBelowCloud",
-            values=pd.Series(
-                self._consecutive_true(below_cloud).astype(np.float32), index=df.index
-            ),
+            values=self._consecutive_true(below_cloud).astype(np.float32),
         )
 
         ###########################################################################
@@ -1184,7 +1156,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BarsSinceKumoBreakout",
-            values=pd.Series(self._bars_since(kumo_breakout), index=df.index),
+            values=self._bars_since(kumo_breakout),
         )
 
 
@@ -1250,7 +1222,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="IchimokuCompositeStrength",
-            values=pd.Series(composite, index=df.index),
+            values=composite,
         )
 
         ###########################################################################
@@ -1267,9 +1239,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BullProbability",
-            values=pd.Series(
-                bull_probability.clip(0.0, 1.0).astype(np.float32), index=df.index
-            ),
+            values=bull_probability.clip(0.0, 1.0).astype(np.float32),
         )
 
         ###########################################################################
@@ -1286,9 +1256,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="BearProbability",
-            values=pd.Series(
-                bear_probability.clip(0.0, 1.0).astype(np.float32), index=df.index
-            ),
+            values=bear_probability.clip(0.0, 1.0).astype(np.float32),
         )
 
         ###########################################################################
@@ -1303,7 +1271,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="TrendMaturity",
-            values=pd.Series(maturity.astype(np.float32), index=df.index),
+            values=maturity.astype(np.float32),
         )
 
         ###########################################################################
@@ -1319,6 +1287,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="SignalQuality",
-            values=pd.Series(signal_quality.astype(np.float32), index=df.index),
+            values=signal_quality.astype(np.float32),
         )
 

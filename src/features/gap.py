@@ -111,24 +111,20 @@ class GapFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self.enabled:
-            return self.disabled_frame(df)
-
-        source_columns = tuple(df.columns)
+            return df
 
         self._validate(df)
-        
-        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._gap_features(data)
+        self._gap_features(df)
 
-        if self._config.fillna:
-            data = self._fill_missing(data)
+        # if self._config.fillna:
+        #     df[self.generated_features] = self._fill_missing(df[self.generated_features])
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ###########################################################################
     # Validation
@@ -160,14 +156,14 @@ class GapFeatures(BaseFeatureGenerator):
         close = df[CLOSE]
         high = df[HIGH]
         low = df[LOW]
-        open = df[OPEN]
+        open_ = df[OPEN]
 
         ###########################################################################
         # Build cache
         ###########################################################################
 
         return GapCache(
-            open=open,
+            open=open_,
             high=high,
             low=low,
             close=close,
@@ -184,8 +180,7 @@ class GapFeatures(BaseFeatureGenerator):
     def _gap_features(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        prefix = self._config.feature_prefix
+    ) -> None:
         h = df[HIGH]
         c = df[CLOSE]
         o = df[OPEN]
@@ -205,7 +200,7 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_GapPercent",
+            name="GapPercent",
             values= gap / (prev_close + EPS)
         )
 
@@ -215,13 +210,13 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_FullGapUp",
+            name="FullGapUp",
             values= (l > prev_high).astype(np.int8)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_FullGapDown",
+            name="FullGapDown",
             values= (h < prev_low).astype(np.int8)
         )
 
@@ -233,7 +228,7 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_OpeningStrength",
+            name="OpeningStrength",
             values= (o - prev_low) / (prev_range + EPS)
         )
 
@@ -248,7 +243,7 @@ class GapFeatures(BaseFeatureGenerator):
         ).astype(np.int8)
         self.add_feature(
             df=df,
-            name=f"{prefix}_CloseGapContinuation",
+            name="CloseGapContinuation",
             values=close_gap_continuation
         )
 
@@ -257,7 +252,7 @@ class GapFeatures(BaseFeatureGenerator):
         ).astype(np.int8)
         self.add_feature(
             df=df,
-            name=f"{prefix}_GapReversal",
+            name="GapReversal",
             values=gap_reversal
         )
 
@@ -269,7 +264,7 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_GapSizeATR",
+            name="GapSizeATR",
             values= gap_abs / (tr + EPS)
         )
 
@@ -281,7 +276,7 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_GapVsTodayRange",
+            name="GapVsTodayRange",
             values= gap_abs / (today_range + EPS)
         )
 
@@ -295,13 +290,13 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ConsecutiveGapUp",
+            name="ConsecutiveGapUp",
             values= gap_up.groupby((gap_up == 0).cumsum()).cumsum()
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_ConsecutiveGapDown",
+            name="ConsecutiveGapDown",
             values= gap_down.groupby((gap_down == 0).cumsum()).cumsum()
         )
 
@@ -315,14 +310,12 @@ class GapFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_GapCompression",
+            name="GapCompression",
             values= gap_abs / (rolling_gap + EPS)
         )
 
         self.add_feature(
             df=df,
-            name=f"{prefix}_LargeGap",
+            name="LargeGap",
             values= (gap_abs > (rolling_gap + rolling_std)).astype(np.int8)
         )
-
-        return df

@@ -189,7 +189,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         previous_close = close.shift(1)
         
         returns = close.pct_change()
-        log_returns = pd.Series(np.log(close / close.shift(1)), index=close.index)
+        log_returns = np.log(close / close.shift(1))
 
         true_range = pd.concat(
             [
@@ -364,9 +364,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="ATRRatio",
-            values=pd.Series(
-                (atr / (cache.close + EPS)).astype(np.float32), index=df.index
-            ),
+            values=(atr / (cache.close + EPS)).astype(np.float32),
             postfix=str(self._config.atr_length)
         )
 
@@ -412,7 +410,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="HistoricalVolatility",
-            values=pd.Series(hv.astype(np.float32), index=df.index),
+            values=hv.astype(np.float32),
             postfix=str(self._config.hv_window)
         )
 
@@ -435,10 +433,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="RelativeATR",
-            values=pd.Series(
-                (atr / (atr_mean + EPS)).astype(np.float32),
-                index=df.index
-            ),
+            values=(atr / (atr_mean + EPS)).astype(np.float32),
         )
 
 
@@ -509,7 +504,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="VolatilityExpansion",
-            values=pd.Series(expansion.astype(np.float32), index=df.index),
+            values=expansion.astype(np.float32),
         )
 
 
@@ -579,7 +574,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="VolatilityCompositeScore",
-            values=pd.Series(score.clip(0.0, 1.0).astype(np.float32), index=df.index),
+            values=score.clip(0.0, 1.0).astype(np.float32),
         )
 
 

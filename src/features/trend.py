@@ -322,96 +322,96 @@ class TrendFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name= "Slope",
-                values=pd.Series(slope, index=df.index),
+                values=slope,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Intercept",
-                values=pd.Series(intercept, index=df.index),
+                values=intercept,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "R2",
-                values=pd.Series(r2, index=df.index),
+                values=r2,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "RMSE",
-                values=pd.Series(rmse, index=df.index),
+                values=rmse,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Angle",
-                values=pd.Series(angle, index=df.index),
+                values=angle,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Velocity",
-                values=pd.Series(velocity, index=df.index),
+                values=velocity,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Acceleration",
-                values=pd.Series(acceleration, index=df.index),
+                values=acceleration,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Quadratic",
-                values=pd.Series(quad, index=df.index),
+                values=quad,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "ResidualStd",
-                values=pd.Series(residual_std, index=df.index),
+                values=residual_std,
                 postfix=str(window),
             )
             self.add_feature(
                 df=df,
                 name= "MaxResidual",
-                values=pd.Series(max_residual, index=df.index),
+                values=max_residual,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Efficiency",
-                values=pd.Series(efficiency, index=df.index),
+                values=efficiency,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "Distance",
-                values=pd.Series(distance, index=df.index),
+                values=distance,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "UpperChannel",
-                values=pd.Series(upper, index=df.index),
+                values=upper,
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name= "LowerChannel",
-                values=pd.Series(lower, index=df.index),
+                values=lower,
                 postfix=str(window),
             )

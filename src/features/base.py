@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Self
 
 import pandas as pd
+import numpy as np
 from pandas.api.types import is_float_dtype, pandas_dtype
 
 from src.core.stage import PipelineStage
@@ -274,7 +275,7 @@ class BaseFeatureGenerator(
         self,
         df: pd.DataFrame,
         name: str,
-        values: pd.Series,
+        values: np.ndarray | pd.Series,
         postfix: str | None = None
     ) -> None:
         """Add one aligned, non-colliding feature and record its identity."""
@@ -287,13 +288,10 @@ class BaseFeatureGenerator(
         if normalized_name in df.columns:
             raise ValueError(f"Feature column {normalized_name!r} already exists.")
 
-        if not isinstance(values, pd.Series):
+        if not isinstance(values, np.ndarray | pd.Series):
             raise TypeError("Feature values must be a pandas Series.")
 
-        if not values.index.equals(df.index):
-            raise ValueError(f"Feature {normalized_name!r} index does not match input.")
-
-        df[normalized_name] = values
+        df[normalized_name] = pd.Series(values, index=df.index)
 
         if normalized_name not in self.generated_features:
             self.generated_features.append(normalized_name)

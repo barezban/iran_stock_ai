@@ -353,16 +353,14 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="DistanceToSupport",
-                values=pd.Series(self.compress(support_distance, 3.0), index=df.index),
+                values=self.compress(support_distance, 3.0),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="DistanceToResistance",
-                values=pd.Series(
-                    self.compress(resistance_distance, 3.0), index=df.index
-                ),
+                values=self.compress(resistance_distance, 3.0),
                 postfix=str(window),
             )
 
@@ -405,38 +403,32 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="BreakAboveResistance",
-                values=pd.Series(breakout_up.astype(np.int8), index=df.index),
+                values=breakout_up.astype(np.int8),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="BreakBelowSupport",
-                values=pd.Series(breakout_down.astype(np.int8), index=df.index),
+                values=breakout_down.astype(np.int8),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="ResistanceBreakStrength",
-                values=pd.Series(
-                    self.compress(
+                values=self.compress(
                         bullish_excess.clip(lower=0.0).where(volume_ok, 0.0), 2.0
                     ),
-                    index=df.index,
-                ),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="SupportBreakStrength",
-                values=pd.Series(
-                    self.compress(
+                values=self.compress(
                         bearish_excess.clip(lower=0.0).where(volume_ok, 0.0), 2.0
                     ),
-                    index=df.index,
-                ),
                 postfix=str(window),
             )
 
@@ -463,17 +455,14 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="RangePosition",
-                values=pd.Series(position.astype(np.float32), index=df.index),
+                values=position.astype(np.float32),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="RangeWidth",
-                values=pd.Series(
-                    self.compress(width / (cache.atr[window] + EPS), 5.0),
-                    index=df.index,
-                ),
+                values=self.compress(width / (cache.atr[window] + EPS), 5.0),
                 postfix=str(window),
             )
 
@@ -488,7 +477,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="NearRangeEdge",
-                values=pd.Series(edge.astype(np.float32), index=df.index),
+                values=edge.astype(np.float32),
                 postfix=str(window),
             )
 
@@ -530,16 +519,14 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="SupportStrength",
-                values=pd.Series(support_strength.astype(np.float32), index=df.index),
+                values=support_strength.astype(np.float32),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="ResistanceStrength",
-                values=pd.Series(
-                    resistance_strength.astype(np.float32), index=df.index
-                ),
+                values=resistance_strength.astype(np.float32),
                 postfix=str(window),
             )
 
@@ -587,25 +574,25 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         self.add_feature(
             df=df,
             name="SRTrendBias",
-            values=pd.Series(trend_bias.astype(np.float32), index=df.index),
+            values=trend_bias.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="SRCompression",
-            values=pd.Series(compression.astype(np.float32), index=df.index),
+            values=compression.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="SRBreakoutPressure",
-            values=pd.Series(breakout_pressure.astype(np.float32), index=df.index),
+            values=breakout_pressure.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="SRLevelQuality",
-            values=pd.Series(level_quality.astype(np.float32), index=df.index),
+            values=level_quality.astype(np.float32),
         )
         self.add_feature(
             df=df,
             name="SRCompositeScore",
-            values=pd.Series(composite.astype(np.float32), index=df.index),
+            values=composite.astype(np.float32),
         )
