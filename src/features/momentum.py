@@ -70,25 +70,25 @@ class MomentumConfig:
     # Indicator Parameters
     ##############################################################################
 
-    rsi_periods = (5, 7)
-    roc_periods = (3, 5)
-    mom_periods = (5, 10)
-    stoch_period = 14
-    stoch_signal = 3
+    rsi_periods: tuple[int, ...] = (5, 7)
+    roc_periods: tuple[int, ...] = (3, 5)
+    mom_periods: tuple[int, ...] = (5, 10)
+    stoch_period: int = 14
+    stoch_signal: int = 3
 
     ##############################################################################
     # Dynamics Configuration
     ##############################################################################
 
-    dynamics_windows = (10, 20)
-    ema_windows = (5, 10)
-    slope_window = 5
+    dynamics_windows: tuple[int, ...] = (10, 20)
+    ema_windows: tuple[int, ...] = (5, 10)
+    slope_window: int = 5
 
     ##############################################################################
     # Divergence Configuration
     ##############################################################################
 
-    divergence_window = 5
+    divergence_window: int = 5
 
     def __post_init__(self) -> None:
         validate_common_config(self)
@@ -152,39 +152,33 @@ class MomentumFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
-        """Generate all Momentum features."""
+        """
+        Generate all Momentum features.
+        """
 
         if not self.enabled:
-            return self.disabled_frame(df)
+            return df
 
-        source_columns = tuple(df.columns)
 
-        data = self.prepare_frame(df, context)
+        self._validate_input(df)
 
-        self._validate_input(data)
-
-        cache = self._build_cache(data)
+        cache = self._build_cache(df)
 
         ###################################################################
         # Future Generation iterations
         ###################################################################
 
-        data = self._classical_indicators(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._indicator_dynamics(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._oscillator_intelligence(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._momentum_divergence(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._momentum_regime(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        data = self._momentum_intelligence(data)
+        self._classical_indicators(df)
+        self._indicator_dynamics(df)
+        self._oscillator_intelligence(df)
+        self._momentum_divergence(df)
+        self._momentum_regime(df)
+        self._momentum_intelligence(df)
 
-        if self.config.fillna:
-            data = data.replace([np.inf, -np.inf], np.nan)
+        if self._config.fillna:
+            df[self.generated_features] = df[self.generated_features].replace([np.inf, -np.inf], np.nan)
 
-        return self.finalize_frame(data, source_columns)
+        return df
 
     ##########################################################################
     # Validation
@@ -248,7 +242,7 @@ class MomentumFeatures(BaseFeatureGenerator):
             median_price=median,
             weighted_close=weighted_close,
             returns=returns,
-            log_returns=log_returns,
+            log_returns=pd.Series(log_returns, index=df.index),
             true_range=true_range,
         )
 
@@ -482,7 +476,7 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _classical_indicators(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Compute classical momentum indicators using pandas-ta.
 
@@ -508,11 +502,12 @@ class MomentumFeatures(BaseFeatureGenerator):
         for period in self._config.rsi_periods:
             self.add_feature(
                 df=df,
-                name=f"RSI_{period}",
+                name="RSI",
                 values=pd.Series(
                     ta.rsi(close=df[CLOSE], length=period).astype(np.float32),
                     index=df.index,
                 ),
+                postfix=str(period),
             )
 
         ###############################################################
@@ -522,11 +517,12 @@ class MomentumFeatures(BaseFeatureGenerator):
         for period in self._config.roc_periods:
             self.add_feature(
                 df=df,
-                name=f"ROC_{period}",
+                name="ROC",
                 values=pd.Series(
                     ta.roc(close=df[CLOSE], length=period).astype(np.float32),
                     index=df.index,
                 ),
+                postfix=str(period),
             )
 
         ###############################################################
@@ -536,11 +532,12 @@ class MomentumFeatures(BaseFeatureGenerator):
         for period in self._config.mom_periods:
             self.add_feature(
                 df=df,
-                name=f"MOM_{period}",
+                name="MOM",
                 values=pd.Series(
                     ta.mom(close=df[CLOSE], length=period).astype(np.float32),
                     index=df.index,
                 ),
+                postfix=str(period),
             )
 
         ###############################################################
@@ -558,21 +555,18 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         self.add_feature(
             df=df,
-            name="STOCH_K_14",
+            name="STOCH_K",
             values=pd.Series(stoch.iloc[:, 0].astype(np.float32), index=df.index),
+            postfix=str(self._config.stoch_period),
         )
 
         self.add_feature(
             df=df,
-            name="STOCH_D_14",
+            name="STOCH_D",
             values=pd.Series(stoch.iloc[:, 1].astype(np.float32), index=df.index),
+            postfix=str(self._config.stoch_signal),
         )
 
-        ###############################################################
-        # Registry
-        ###############################################################
-
-        return df
 
     ##############################################################################
     # Indicator Dynamics
@@ -581,21 +575,22 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _indicator_dynamics(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Automatically generate dynamics features for all
         momentum indicators produced in Iteration 2.
         """
 
-        for column in self._indicator_columns:
+        indicator_columns = self.generated_features
+
+        for column in indicator_columns:
             self._add_indicator_dynamics(
                 df=df,
                 column=column,
-                prefix=column,
+                prefix=column.partition('_')[2],
             )
 
-        return df
-
+        
     ##############################################################################
     # Generic Dynamics Generator
     ##############################################################################
@@ -658,7 +653,8 @@ class MomentumFeatures(BaseFeatureGenerator):
             df=df,
             name=f"{prefix}_TrendSlope",
             values=pd.Series(
-                self.slope(x, self._config.slope_window).astype(np.float32), index=df.index
+                self.slope(x, self._config.slope_window).astype(np.float32),
+                index=df.index
             ),
         )
 
@@ -773,73 +769,50 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _oscillator_intelligence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         ##############################################################
-        # RSI 5
-        ##############################################################
-
-        rsi5 = df["RSI_5"]
-
-        self.add_feature(
-            df=df,
-            name="RSI5_Overbought",
-            values=pd.Series((rsi5 >= 70).astype(np.int8), index=df.index),
-        )
-        self.add_feature(
-            df=df,
-            name="RSI5_Oversold",
-            values=pd.Series((rsi5 <= 30).astype(np.int8), index=df.index),
-        )
-        self.add_feature(
-            df=df,
-            name="RSI5_BullZone",
-            values=pd.Series((rsi5 > 50).astype(np.int8), index=df.index),
-        )
-
-        self.add_feature(
-            df=df,
-            name="RSI5_NearExtreme",
-            values=pd.Series(
-                ((rsi5 >= 80) | (rsi5 <= 20)).astype(np.int8), index=df.index
-            ),
-        )
-
-        ##############################################################
-        # RSI 7
+        # RSI
         ##############################################################
 
-        rsi7 = df["RSI_7"]
+        for period in self._config.rsi_periods:
 
-        self.add_feature(
-            df=df,
-            name="RSI7_Overbought",
-            values=pd.Series((rsi7 >= 70).astype(np.int8), index=df.index),
-        )
-        self.add_feature(
-            df=df,
-            name="RSI7_Oversold",
-            values=pd.Series((rsi7 <= 30).astype(np.int8), index=df.index),
-        )
-        self.add_feature(
-            df=df,
-            name="RSI7_BullZone",
-            values=pd.Series((rsi7 > 50).astype(np.int8), index=df.index),
-        )
+            rsi = self.get_feature(
+                df=df,
+                name="RSI",
+                postfix=str(period),
+            )
 
-        self.add_feature(
-            df=df,
-            name="RSI7_NearExtreme",
-            values=pd.Series(
-                ((rsi7 >= 80) | (rsi7 <= 20)).astype(np.int8), index=df.index
-            ),
-        )
+            self.add_feature(
+                df=df,
+                name=f"RSI{period}_Overbought",
+                values=pd.Series((rsi >= 70).astype(np.int8), index=df.index),
+            )
+            self.add_feature(
+                df=df,
+                name=f"RSI{period}_Oversold",
+                values=pd.Series((rsi <= 30).astype(np.int8), index=df.index),
+            )
+            self.add_feature(
+                df=df,
+                name=f"RSI{period}_BullZone",
+                values=pd.Series((rsi > 50).astype(np.int8), index=df.index),
+            )
+
+            self.add_feature(
+                df=df,
+                name=f"RSI{period}_NearExtreme",
+                values=pd.Series(
+                    ((rsi >= 80) | (rsi <= 20)).astype(np.int8),
+                    index=df.index
+                ),
+            )
 
         ##############################################################
         # Stochastic
         ##############################################################
 
-        k = df["STOCH_K_14"]
-        d = df["STOCH_D_14"]
+        k = self.get_feature(df,"STOCH_K", str(self._config.stoch_period))
+        d = self.get_feature(df,"STOCH_D", str(self._config.stoch_signal))
 
         self.add_feature(
             df=df,
@@ -882,56 +855,79 @@ class MomentumFeatures(BaseFeatureGenerator):
         # ROC
         ##############################################################
 
-        roc3 = df["ROC_3"]
-        roc5 = df["ROC_5"]
+        fast_period = min(self._config.roc_periods)
+        slow_period = max(self._config.roc_periods)
+        
+        roc_fast = self.get_feature(
+            df=df,
+            name="ROC",
+            postfix=str(fast_period),
+        )
+        
+        roc_slow = self.get_feature(
+            df=df,
+            name="ROC",
+            postfix=str(slow_period),
+        )
 
         self.add_feature(
             df=df,
-            name="ROC3_Positive",
-            values=pd.Series((roc3 > 0).astype(np.int8), index=df.index),
+            name=f"ROC{fast_period}_Positive",
+            values=pd.Series((roc_fast > 0).astype(np.int8), index=df.index),
         )
         self.add_feature(
             df=df,
-            name="ROC5_Positive",
-            values=pd.Series((roc5 > 0).astype(np.int8), index=df.index),
+            name=f"ROC{slow_period}_Positive",
+            values=pd.Series((roc_slow > 0).astype(np.int8), index=df.index),
         )
 
         self.add_feature(
             df=df,
-            name="ROC3_Acceleration",
-            values=pd.Series((roc3 > roc5).astype(np.int8), index=df.index),
+            name=f"ROC{fast_period}_Acceleration",
+            values=pd.Series((roc_fast > roc_slow).astype(np.int8), index=df.index),
         )
 
-        roc5_median = roc5.rolling(20, min_periods=20).median()
+        roc_slow_median = roc_slow.rolling(20, min_periods=20).median()
 
         self.add_feature(
             df=df,
-            name="ROC5_Strong",
-            values=pd.Series((roc5 > roc5_median).astype(np.int8), index=df.index),
+            name=f"ROC{slow_period}_Strong",
+            values=pd.Series((roc_slow > roc_slow_median).astype(np.int8), index=df.index),
         )
 
         ##############################################################
         # Momentum
         ##############################################################
 
-        mom5 = df["MOM_5"]
-        mom10 = df["MOM_10"]
+        fast_period = min(self._config.mom_periods)
+        slow_period = max(self._config.mom_periods)
+
+        mom_fast = self.get_feature(
+            df=df,
+            name="MOM",
+            postfix=str(fast_period),
+        )
+
+        mom_slow = self.get_feature(
+            df=df,
+            name="MOM",
+            postfix=str(slow_period),
+        )
 
         self.add_feature(
             df=df,
             name="MOM_Bullish",
             values=pd.Series(
-                ((mom5 > 0) & (mom10 > 0)).astype(np.int8), index=df.index
+                ((mom_fast > 0) & (mom_slow > 0)).astype(np.int8), index=df.index
             ),
         )
 
         self.add_feature(
             df=df,
             name="MOM_Acceleration",
-            values=pd.Series((mom5 > mom10).astype(np.int8), index=df.index),
+            values=pd.Series((mom_fast > mom_slow).astype(np.int8), index=df.index),
         )
 
-        return df
 
     ##############################################################################
     # Momentum Divergence
@@ -940,7 +936,7 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _momentum_divergence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Quantitative momentum divergence features.
 
@@ -982,40 +978,68 @@ class MomentumFeatures(BaseFeatureGenerator):
         # Divergence Features
         # ------------------------------------------------------------------
 
-        self.add_feature(
-            df=df,
-            name="RSI5_PriceDivergence",
-            values=pd.Series(divergence(df["RSI_5"]), index=df.index),
-        )
+        for period in self._config.rsi_periods:
+            rsi = self.get_feature(
+                df=df,
+                name="RSI",
+                postfix=str(period),
+            )
+            self.add_feature(
+                df=df,
+                name=f"RSI{period}_PriceDivergence",
+                values=pd.Series(divergence(rsi), index=df.index),
+            )
+        
+        for period in self._config.roc_periods:
+            roc = self.get_feature(
+                df=df,
+                name="ROC",
+                postfix=str(period),
+            )
 
-        self.add_feature(
+            self.add_feature(
+                df=df,
+                name=f"ROC{period}_PriceDivergence",
+                values=pd.Series(divergence(roc), index=df.index),
+            )
+            
+        stoch_k = self.get_feature(
             df=df,
-            name="RSI7_PriceDivergence",
-            values=pd.Series(divergence(df["RSI_7"]), index=df.index),
+            name="STOCH_K",
+            postfix=str(self._config.stoch_period),
         )
-
         self.add_feature(
             df=df,
             name="STOCH_PriceDivergence",
-            values=pd.Series(divergence(df["STOCH_K_14"]), index=df.index),
-        )
-
-        self.add_feature(
-            df=df,
-            name="ROC_PriceDivergence",
-            values=pd.Series(divergence(df["ROC_3"]), index=df.index),
+            values=pd.Series(divergence(stoch_k), index=df.index),
         )
 
         # ------------------------------------------------------------------
         # Momentum Consensus
         # ------------------------------------------------------------------
+        
+        fast_rsi = self.get_feature(
+            df=df,
+            name="RSI",
+            postfix=str(min(self._config.rsi_periods)),
+        )
+        fast_roc = self.get_feature(
+            df=df,
+            name="ROC",
+            postfix=str(min(self._config.roc_periods)),
+        )
+        fast_mom = self.get_feature(
+            df=df,
+            name="MOM",
+            postfix=str(min(self._config.mom_periods)),
+        )
 
         consensus = np.column_stack(
             [
-                np.sign(df["RSI_5"].diff()),
-                np.sign(df["ROC_3"]),
-                np.sign(df["MOM_5"]),
-                np.sign(df["STOCH_K_14"].diff()),
+                np.sign(fast_rsi.diff()),
+                np.sign(fast_roc),
+                np.sign(fast_mom),
+                np.sign(stoch_k.diff()),
             ]
         )
 
@@ -1027,7 +1051,6 @@ class MomentumFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
 
     ##############################################################################
     # Momentum Regime
@@ -1036,7 +1059,7 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _momentum_regime(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         Construct compact momentum regime features.
 
@@ -1048,19 +1071,27 @@ class MomentumFeatures(BaseFeatureGenerator):
             MomentumRegimeScore
         """
 
+        rsi_fast = self.get_feature(df, "RSI", str(min(self._config.rsi_periods)))
+        rsi_slow = self.get_feature(df, "RSI", str(max(self._config.rsi_periods)))
+        roc_fast = self.get_feature(df, "ROC", str(min(self._config.roc_periods))) 
+        roc_slow = self.get_feature(df, "ROC", str(max(self._config.roc_periods)))
+        mom_fast = self.get_feature(df, "MOM", str(min(self._config.mom_periods)))
+        mom_slow = self.get_feature(df, "MOM", str(max(self._config.mom_periods)))
+        stoch_k = self.get_feature(df, "STOCH_k", str(self._config.stoch_period))
+
         ##################################################################
         # 1. Momentum Strength
         ##################################################################
-
+        
         strength_components = np.column_stack(
             [
-                df["RSI_5"] / 100.0,
-                df["RSI_7"] / 100.0,
-                np.tanh(df["ROC_3"] / 10.0),
-                np.tanh(df["ROC_5"] / 10.0),
-                np.tanh(df["MOM_5"] / (df[CLOSE] + EPS)),
-                np.tanh(df["MOM_10"] / (df[CLOSE] + EPS)),
-                df["STOCH_K_14"] / 100.0,
+                rsi_fast / 100.0,
+                rsi_slow / 100.0,
+                np.tanh(roc_fast / 10.0),
+                np.tanh(roc_slow / 10.0),
+                np.tanh(mom_fast / (df[CLOSE] + EPS)),
+                np.tanh(mom_slow / (df[CLOSE] + EPS)),
+                stoch_k / 100.0,
             ]
         )
 
@@ -1080,18 +1111,19 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         direction = np.column_stack(
             [
-                np.sign(df["RSI_5"] - 50.0),
-                np.sign(df["RSI_7"] - 50.0),
-                np.sign(df["ROC_3"]),
-                np.sign(df["ROC_5"]),
-                np.sign(df["MOM_5"]),
-                np.sign(df["MOM_10"]),
-                np.sign(df["STOCH_K_14"] - 50.0),
+                np.sign(rsi_fast - 50.0),
+                np.sign(rsi_slow - 50.0),
+                np.sign(roc_fast),
+                np.sign(roc_slow),
+                np.sign(mom_fast),
+                np.sign(mom_slow),
+                np.sign(stoch_k - 50.0),
             ]
         )
 
         momentum_agreement = pd.Series(
-            np.abs(np.nanmean(direction, axis=1)).astype(np.float32), index=df.index
+            np.abs(np.nanmean(direction, axis=1)).astype(np.float32), 
+            index=df.index
         )
         self.add_feature(
             df=df,
@@ -1105,18 +1137,19 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         improving = np.column_stack(
             [
-                (df["RSI_5"].diff() > 0).astype(np.float32),
-                (df["RSI_7"].diff() > 0).astype(np.float32),
-                (df["ROC_3"].diff() > 0).astype(np.float32),
-                (df["ROC_5"].diff() > 0).astype(np.float32),
-                (df["MOM_5"].diff() > 0).astype(np.float32),
-                (df["MOM_10"].diff() > 0).astype(np.float32),
-                (df["STOCH_K_14"].diff() > 0).astype(np.float32),
+                (rsi_fast.diff() > 0).astype(np.float32),
+                (rsi_slow.diff() > 0).astype(np.float32),
+                (roc_fast.diff() > 0).astype(np.float32),
+                (roc_slow.diff() > 0).astype(np.float32),
+                (mom_fast.diff() > 0).astype(np.float32),
+                (mom_slow.diff() > 0).astype(np.float32),
+                (stoch_k.diff() > 0).astype(np.float32),
             ]
         )
 
         momentum_persistence = pd.Series(
-            np.nanmean(improving, axis=1).astype(np.float32), index=df.index
+            np.nanmean(improving, axis=1).astype(np.float32), 
+            index=df.index
         )
         self.add_feature(
             df=df,
@@ -1130,17 +1163,18 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         variability = np.column_stack(
             [
-                df["RSI_5"].rolling(10).std(),
-                df["ROC_3"].rolling(10).std(),
-                df["MOM_5"].rolling(10).std(),
-                df["STOCH_K_14"].rolling(10).std(),
+                rsi_fast.rolling(10).std(),
+                roc_fast.rolling(10).std(),
+                mom_fast.rolling(10).std(),
+                stoch_k.rolling(10).std(),
             ]
         )
 
         volatility = np.nanmean(variability, axis=1)
 
         momentum_stability = pd.Series(
-            (1.0 / (1.0 + volatility)).astype(np.float32), index=df.index
+            (1.0 / (1.0 + volatility)).astype(np.float32), 
+            index=df.index
         )
         self.add_feature(
             df=df,
@@ -1165,8 +1199,7 @@ class MomentumFeatures(BaseFeatureGenerator):
             values=pd.Series(regime.clip(0.0, 1.0).astype(np.float32), index=df.index),
         )
 
-        return df
-
+        
     ##############################################################################
     # Momentum Intelligence
     ##############################################################################
@@ -1174,7 +1207,7 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _momentum_intelligence(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
+    ) -> None:
         """
         High-level momentum intelligence features.
 
@@ -1186,15 +1219,32 @@ class MomentumFeatures(BaseFeatureGenerator):
             MomentumTiming
             MomentumCompositeScore
         """
+        
+        rsi_fast = self.get_feature(df, "RSI", str(min(self._config.rsi_periods)))
+        rsi_slow = self.get_feature(df, "RSI", str(max(self._config.rsi_periods)))
+        roc_fast = self.get_feature(df, "ROC", str(min(self._config.roc_periods))) 
+        roc_slow = self.get_feature(df, "ROC", str(max(self._config.roc_periods)))
+        mom_fast = self.get_feature(df, "MOM", str(min(self._config.mom_periods)))
+        mom_slow = self.get_feature(df, "MOM", str(max(self._config.mom_periods)))
+        stoch_k = self.get_feature(df, "STOCH_k", str(self._config.stoch_period))
+
+        momentum_strength = self.get_feature(df, "MomentumStrength")
+        momentum_agreement = self.get_feature(df, "MomentumAgreement")
+        momentum_persistence = self.get_feature(df, "MomentumPersistence")
+        momentum_stability = self.get_feature(df, "MomentumStability")
+
+        rsi_fast_price_divergence = self.get_feature(df, f"RSI{min(self._config.rsi_periods)}_PriceDivergence")
+        rsi_slow_price_divergence = self.get_feature(df, f"RSI{max(self._config.rsi_periods)}_PriceDivergence")
+        stoch_price_divergence = self.get_feature(df, "STOCH_PriceDivergence")
 
         ##################################################################
         # 1. Momentum Confidence
         ##################################################################
 
         confidence = (
-            0.40 * df["MomentumStrength"]
-            + 0.30 * df["MomentumAgreement"]
-            + 0.30 * df["MomentumPersistence"]
+            0.40 * momentum_strength
+            + 0.30 * momentum_agreement
+            + 0.30 * momentum_persistence
         )
 
         momentum_confidence = pd.Series(
@@ -1211,7 +1261,7 @@ class MomentumFeatures(BaseFeatureGenerator):
         ##################################################################
 
         quality = (
-            df["MomentumStrength"] * df["MomentumAgreement"] * df["MomentumStability"]
+            momentum_strength * momentum_agreement * momentum_stability
         )
 
         momentum_quality = pd.Series(
@@ -1228,15 +1278,15 @@ class MomentumFeatures(BaseFeatureGenerator):
         ##################################################################
 
         overbought = (
-            (df["RSI_5"] > 70).astype(np.float32)
-            + (df["RSI_7"] > 70).astype(np.float32)
-            + (df["STOCH_K_14"] > 80).astype(np.float32)
+            (rsi_fast > 70).astype(np.float32)
+            + (rsi_slow > 70).astype(np.float32)
+            + (stoch_k > 80).astype(np.float32)
         ) / 3.0
 
         divergence = (
-            np.abs(df["RSI5_PriceDivergence"])
-            + np.abs(df["RSI7_PriceDivergence"])
-            + np.abs(df["STOCH_PriceDivergence"])
+            np.abs(rsi_fast_price_divergence)
+            + np.abs(rsi_slow_price_divergence)
+            + np.abs(stoch_price_divergence)
         ) / 3.0
 
         divergence = np.tanh(divergence)
@@ -1286,4 +1336,4 @@ class MomentumFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return df
+        
