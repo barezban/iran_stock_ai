@@ -50,7 +50,7 @@ def test_generator_runs_end_to_end_and_preserves_source_frame() -> None:
     generated = result.columns.difference(frame.columns)
 
     assert len(generated) == 27
-    assert tuple(generator.generated_features) == generator._expected_feature_names()
+    assert tuple(generator.feature_names) == generator._expected_feature_names()
     assert {
         "DistanceToSupport5",
         "ResistanceBreakStrength10",
@@ -147,7 +147,7 @@ def test_reusing_generator_cannot_carry_levels_between_frames() -> None:
     fresh = SupportResistanceFeatures(_config()).transform(second_input)
 
     pd.testing.assert_frame_equal(reused, fresh)
-    assert len(generator.generated_features) == 27
+    assert len(generator.feature_names) == 27
     assert not first.equals(reused)
 
 

@@ -188,7 +188,7 @@ def test_pipeline_derives_identity_from_actual_schema_delta() -> None:
     frame = _frame()
     original = frame.copy(deep=True)
     generator = DirectFeature()
-    generator.generated_features[:] = ["stale_feature"]
+    generator.feature_names[:] = ["stale_feature"]
     pipeline = FeaturePipeline()
     pipeline.add(generator)
 
@@ -197,7 +197,7 @@ def test_pipeline_derives_identity_from_actual_schema_delta() -> None:
     assert result.feature_groups == {"price_action": ["DirectValue"]}
     assert result.feature_owners == {"DirectValue": "DirectFeature"}
     assert result.feature_columns == ["DirectValue"]
-    assert generator.generated_features == ["DirectValue"]
+    assert generator.feature_names == ["DirectValue"]
     assert result.metadata["generator_order"] == ("DirectFeature",)
     assert result.dataframe.attrs["source"] == "fixture"
     pd.testing.assert_frame_equal(frame, original)
@@ -363,7 +363,7 @@ def test_repeated_runs_reset_generator_feature_state() -> None:
 
     assert first.feature_columns == ["DirectValue"]
     assert second.feature_columns == ["DirectValue"]
-    assert generator.generated_features == ["DirectValue"]
+    assert generator.feature_names == ["DirectValue"]
 
 
 def test_pipeline_detects_real_ichimoku_outputs_without_internal_registration() -> None:
@@ -379,7 +379,7 @@ def test_pipeline_detects_real_ichimoku_outputs_without_internal_registration() 
     result = pipeline.transform(frame)
 
     assert len(result.feature_groups["ichimoku"]) == 38
-    assert tuple(generator.generated_features) == tuple(result.feature_columns)
+    assert tuple(generator.feature_names) == tuple(result.feature_columns)
     assert result.feature_owners["TenkanDistance"] == "IchimokuFeatures"
 
 

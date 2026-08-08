@@ -134,7 +134,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         self._validate(df)
         
-        cache = self._build_cache(df)
+        # cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
@@ -142,8 +142,8 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         self._expansion_features(df)
 
-        if self._config.fillna:
-            df[self.generated_features] = self._fill_missing(df[self.generated_features])
+        # if self._config.fillna:
+        #     df[self.generated_features] = self._fill_missing(df[self.generated_features])
 
         return df
 

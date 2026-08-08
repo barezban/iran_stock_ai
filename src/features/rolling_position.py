@@ -175,14 +175,14 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         close = df[CLOSE]
         high = df[HIGH]
         low = df[LOW]
-        open = df[OPEN]
+        open_ = df[OPEN]
 
         ###########################################################################
         # Build cache
         ###########################################################################
 
         return RollingPositionCache(
-            open=open,
+            open=open_,
             high=high,
             low=low,
             close=close,
@@ -376,9 +376,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name= "PullbackStrength",
-                values=(1.0 - position)
-                * (-zscore),
+                values=(1.0 - position) * (-zscore),
                 postfix=str(window)
             )
-
-        return df

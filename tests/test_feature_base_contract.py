@@ -109,7 +109,7 @@ def test_fit_transform_marks_generator_fitted_and_adds_aligned_feature() -> None
     result = generator.fit_transform(frame)
 
     assert generator.is_fitted
-    assert generator.generated_features == ["ContractValue"]
+    assert generator.feature_names == ["ContractValue"]
     assert result["ContractValue"].tolist() == [5.0, 5.0]
     assert "ContractValue" not in frame
 

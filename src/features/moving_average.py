@@ -173,18 +173,17 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         self._validate(df)
 
-        cache = self._build_cache(self, df)
+        cache = self._build_cache(df)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        self._build_emas(df, cache)
         self._trend_position(df, cache)
-        self._trend_alignment(df)
-        self._trend_slopes(df)
-        self._crossovers(df)
-        self._distance_features(df)
+        self._trend_alignment(df, cache)
+        self._trend_slopes(df, cache)
+        self._crossovers(df, cache)
+        self._distance_features(df, cache)
         self._trend_intelligence(df)
 
         # if self.config.fillna:
@@ -228,7 +227,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             low=df[LOW],
             close=close,
             returns=close.pct_change(),
-            log_returns=np.log(close / close.shift(1)),
+            log_returns=pd.Series(np.log(close / close.shift(1))),
             ema=ema,
         )
 
@@ -305,10 +304,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             r2[i] = np.clip(score, 0.0, 1.0)
 
         return RollingRegressionResult(
-            slope=slope,
-            normalized_slope=normalized,
-            intercept=intercept,
-            r2=r2,
+            slope=pd.Series(slope, index=series.index),
+            normalized_slope=pd.Series(normalized, index=series.index),
+            intercept=pd.Series(intercept, index=series.index),
+            r2=pd.Series(r2, index=series.index),
         )
 
     @staticmethod
@@ -351,7 +350,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         scale: float = 5.0,
     ) -> pd.Series:
         distance = (fast - slow) / (slow + EPS)
-        return np.tanh(scale * distance).astype(np.float32)
+        return pd.Series(np.tanh(scale * distance).astype(np.float32))
 
     ###############################################################################
     # Iteration 2

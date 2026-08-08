@@ -317,15 +317,15 @@ class IchimokuFeatures(BaseFeatureGenerator):
             senkou_a=senkou_a,
             senkou_b=senkou_b,
             chikou=chikou,
-            cloud_top=cloud_top,
-            cloud_bottom=cloud_bottom,
-            cloud_thickness=cloud_thickness,
+            cloud_top=pd.Series(cloud_top),
+            cloud_bottom=pd.Series(cloud_bottom),
+            cloud_thickness=pd.Series(cloud_thickness),
             tenkan_distance=tenkan_distance,
             kijun_distance=kijun_distance,
-            cloud_distance=cloud_distance,
-            cloud_mid=cloud_mid,
+            cloud_distance=pd.Series(cloud_distance),
+            cloud_mid=pd.Series(cloud_mid),
             cloud_bias=cloud_bias,
-            trend_alignment=trend_alignment,
+            trend_alignment=pd.Series(trend_alignment),
         )
 
     ###############################################################################
@@ -389,25 +389,25 @@ class IchimokuFeatures(BaseFeatureGenerator):
             ),
         )
 
-        return distance
+        return pd.Series(distance)
 
     @staticmethod
     def _tanh_clip(
-        series: np.ndarray,
+        series: pd.Series,
         scale: float = 1.0,
-    ) -> np.ndarray:
+    ) -> pd.Series:
         """
         Smoothly compress values into [-1, 1].
 
         Larger scale -> flatter curve.
         """
 
-        return np.tanh(series / scale).astype(np.float32)
+        return pd.Series(np.tanh(series / scale).astype(np.float32))
 
     @staticmethod
     def _smooth_score(
-        *series: np.ndarray,
-    ) -> np.ndarray:
+        *series: pd.Series,
+    ) -> pd.Series:
         """
         Average several continuous scores and clip into [-1, 1].
         """
@@ -417,7 +417,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             axis=0,
         )
 
-        return np.clip(score, -1.0, 1.0)
+        return pd.Series(np.clip(score, -1.0, 1.0))
 
 
         ###############################################################################
@@ -611,19 +611,19 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
 
     @staticmethod
-    def _bars_since(condition: np.ndarray) -> np.ndarray:
+    def _bars_since(condition: pd.Series) -> np.ndarray:
         """
         Number of consecutive bars since `condition`
         was last True.
 
         Parameters
         ----------
-        condition : np.ndarray
+        condition : pd.Series
             Boolean Series where True indicates an event.
 
         Returns
         -------
-        np.ndarray
+        pd.Series
             float32 Series containing:
 
             0 : current bar is an event
@@ -655,11 +655,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
             elif last_event is not None:
                 result[i] = float(i - last_event)
 
-        return result,
+        return result
 
 
     @staticmethod
-    def _consecutive_true(condition: np.ndarray) -> np.ndarray:
+    def _consecutive_true(condition: pd.Series) -> pd.Series:
         """Return the causal length of the current consecutive true run."""
         normalized = condition.fillna(False).astype(bool)
         groups = (~normalized).cumsum()
@@ -667,9 +667,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _cross(
-        x: np.ndarray,
-        y: np.ndarray,
-    ) -> np.ndarray:
+        x: pd.Series,
+        y: pd.Series,
+    ) -> pd.Series:
         """
         Detect crossover of x above or below y.
 
@@ -684,9 +684,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _weighted_average(
-        values: list[np.ndarray],
+        values: list[pd.Series],
         weights: list[float],
-    ) -> np.ndarray:
+    ) -> pd.Series:
         """
         Weighted average of several feature series.
 
@@ -879,7 +879,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         bear_score = self._smooth_score(
-            -self.get_features(df, "TKCrossStrength"),
+            -self.get_feature(df, "TKCrossStrength"),
             -self.get_feature(df, "PriceCloudStrength"),
             -self.get_feature(df, "FutureCloudBias"),
         )
@@ -919,8 +919,8 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _confidence(
-        score: np.ndarray,
-    ) -> np.ndarray:
+        score: pd.Series,
+    ) -> pd.Series:
         """
         Convert any directional score into confidence.
 
@@ -1005,7 +1005,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         trend_confidence = (
-            self._confidence(self.get_feature(df, "SignalAgreement")) * self.get_features(df, "TrendConsistency")
+            self._confidence(self.get_feature(df, "SignalAgreement")) * self.get_feature(df, "TrendConsistency")
         )
 
         self.add_feature(

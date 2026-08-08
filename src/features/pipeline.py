@@ -216,7 +216,7 @@ class FeaturePipeline(Pipeline):
             else ""
         )
         for generator in generators:
-            generator.generated_features.clear()
+            generator.feature_names.clear()
 
         result: object | None = None
         caught: Exception | None = None
@@ -375,7 +375,7 @@ class FeaturePipeline(Pipeline):
             }
             if conversions:
                 accepted = accepted.astype(conversions, copy=False)
-        generator.generated_features[:] = list(new_columns)
+        generator.feature_names[:] = list(new_columns)
         self._generated_by_stage[generator.name] = new_columns
         self._current_output = accepted
         return accepted

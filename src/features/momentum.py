@@ -80,7 +80,7 @@ class MomentumConfig:
     # Dynamics Configuration
     ##############################################################################
 
-    dynamics_windows: tuple[int, ...] = (10, 20)
+    dynamic_windows: tuple[int, ...] = (10, 20)
     ema_windows: tuple[int, ...] = (5, 10)
     slope_window: int = 5
 
@@ -162,7 +162,7 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         self._validate_input(df)
 
-        cache = self._build_cache(df)
+        # cache = self._build_cache(df)
 
         ###################################################################
         # Future Generation iterations
@@ -176,7 +176,7 @@ class MomentumFeatures(BaseFeatureGenerator):
         self._momentum_intelligence(df)
 
         if self._config.fillna:
-            df[self.generated_features] = df[self.generated_features].replace([np.inf, -np.inf], np.nan)
+            df[self.feature_names] = df[self.feature_names].replace([np.inf, -np.inf], np.nan)
 
         return df
 
@@ -207,15 +207,15 @@ class MomentumFeatures(BaseFeatureGenerator):
     def _build_cache(df: pd.DataFrame) -> MomentumCache:
         o = df[OPEN]
         h = df[HIGH]
-        l = df[LOW]
+        low = df[LOW]
         c = df[CLOSE]
         v = df[VOLUME]
 
-        typical = (h + l + c) / 3.0
+        typical = (h + low + c) / 3.0
 
-        median = (h + l) / 2.0
+        median = (h + low) / 2.0
 
-        weighted_close = (h + l + 2.0 * c) / 4.0
+        weighted_close = (h + low + 2.0 * c) / 4.0
 
         returns = c.pct_change()
 
@@ -225,9 +225,9 @@ class MomentumFeatures(BaseFeatureGenerator):
 
         true_range = pd.concat(
             [
-                h - l,
+                h - low,
                 (h - prev_close).abs(),
-                (l - prev_close).abs(),
+                (low - prev_close).abs(),
             ],
             axis=1,
         ).max(axis=1)
@@ -235,14 +235,14 @@ class MomentumFeatures(BaseFeatureGenerator):
         return MomentumCache(
             open=o,
             high=h,
-            low=l,
+            low=low,
             close=c,
             volume=v,
             typical_price=typical,
             median_price=median,
             weighted_close=weighted_close,
             returns=returns,
-            log_returns=log_returns,
+            log_returns=pd.Series(log_returns),
             true_range=true_range,
         )
 
@@ -575,7 +575,7 @@ class MomentumFeatures(BaseFeatureGenerator):
         momentum indicators produced in Iteration 2.
         """
 
-        indicator_columns = self.generated_features
+        indicator_columns = self.feature_names
 
         for column in indicator_columns:
             self._add_indicator_dynamics(
@@ -1198,10 +1198,10 @@ class MomentumFeatures(BaseFeatureGenerator):
         
         rsi_fast = self.get_feature(df, "RSI", str(min(self._config.rsi_periods)))
         rsi_slow = self.get_feature(df, "RSI", str(max(self._config.rsi_periods)))
-        roc_fast = self.get_feature(df, "ROC", str(min(self._config.roc_periods))) 
-        roc_slow = self.get_feature(df, "ROC", str(max(self._config.roc_periods)))
-        mom_fast = self.get_feature(df, "MOM", str(min(self._config.mom_periods)))
-        mom_slow = self.get_feature(df, "MOM", str(max(self._config.mom_periods)))
+        # roc_fast = self.get_feature(df, "ROC", str(min(self._config.roc_periods)))
+        # roc_slow = self.get_feature(df, "ROC", str(max(self._config.roc_periods)))
+        # mom_fast = self.get_feature(df, "MOM", str(min(self._config.mom_periods)))
+        # mom_slow = self.get_feature(df, "MOM", str(max(self._config.mom_periods)))
         stoch_k = self.get_feature(df, "STOCH_k", str(self._config.stoch_period))
 
         momentum_strength = self.get_feature(df, "MomentumStrength")

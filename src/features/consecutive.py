@@ -61,10 +61,10 @@ class ConsecutiveCache:
     Frequently reused series in ConsecutiveFeatures.
     """
 
-    open: np.ndarray
-    high: np.ndarray
-    low: np.ndarray
-    close: np.ndarray
+    open: pd.Series
+    high: pd.Series
+    low: pd.Series
+    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -119,8 +119,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self._consecutive_features(df)
 
-        if self._config.fillna:
-            df[self.generated_features] = self._fill_missing(df[self.generated_features])
+        # if self._config.fillna:
+        #     df[self.generated_features] = self._fill_missing(df[self.generated_features])
 
         return df
 
@@ -133,10 +133,10 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> ConsecutiveCache:
 
-        close = df[CLOSE].to_numpy()
-        high = df[HIGH].to_numpy()
-        low = df[LOW].to_numpy()
-        open_ = df[OPEN].to_numpy()
+        close = df[CLOSE]
+        high = df[HIGH]
+        low = df[LOW]
+        open_ = df[OPEN]
 
         ###########################################################################
         # Build cache

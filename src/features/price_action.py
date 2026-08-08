@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from typing import Literal, Optional
+from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -22,7 +22,6 @@ from .base import (
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
-    validate_non_blank,
 )
 
 ###############################################################################
@@ -30,6 +29,11 @@ from .configuration import (
 ###############################################################################
 
 EPS = 1e-10
+
+NumericLike = Union[
+    pd.Series,
+    np.ndarray,
+]
 
 ###############################################################################
 # Configuration
@@ -42,8 +46,9 @@ class PriceActionConfig:
     """
     enabled: bool = True
     copy: bool = True
-    fillna: bool = False
-    dtype: str = "float32"
+    float_dtype: str = ("float32",)
+    int_dtype: str = ("int8",)
+    strict_range_validation: bool = (False,)
 
     ###########################################################################
     # Thresholds
@@ -56,7 +61,6 @@ class PriceActionConfig:
 
         if not 0.0 < self.dojiLike_bodyToRange_ratio < 1.0:
             raise ValueError("dojiLike_bodyToRange_ratio must be between zero and one.")
-
 
 ###############################################################################
 # Cache
@@ -81,9 +85,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
     """
     Production-quality price action feature generator.
 
-    This class computes multiple groups of price action
-    features, including:
-
+    This class computes candle geometry features.
     """
 
     def __init__(
@@ -94,16 +96,17 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._config = resolve_feature_config(config, PriceActionConfig)
         
         metadata = FeatureMetadata(
-            name="PriceActionFeatures",
-            category="price_action",
+            name=self.__class__.__name__,
+            category="Price Action",
             version="1.0.0",
             description="Price action feature generator.",
-            feature_prefix="Price",
+            feature_prefix="PA",
             tags=[
                 "price",
                 "candlestick",
                 "geometry",
             ],
+            feature_names=[]
         )
         
         super().__init__(
@@ -121,23 +124,23 @@ class PriceActionFeatures(BaseFeatureGenerator):
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
 
-        if not self.enabled:
+        if not self._config.enabled:
             return df
 
-        self._validate(df)
-        
-        cache = self._build_cache(df)
+        data = df.copy() if self._config.copy else df
+
+        self._validate(data)
+
+        # Reset metadata for this transformation.
+        self._metadata.feature_names = []
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        self._candle_geometry(df)
+        data = self._candle_geometry(data)
 
-        # if self._config.fillna:
-        #     data = self._fill_missing(data)
-
-        return df
+        return data
 
     ###########################################################################
     # Validation
@@ -171,22 +174,263 @@ class PriceActionFeatures(BaseFeatureGenerator):
         close = df[CLOSE]
         high = df[HIGH]
         low = df[LOW]
-        open = df[OPEN]
+        open_ = df[OPEN]
 
         ###########################################################################
         # Build cache
         ###########################################################################
 
         return PriceActionCache(
-            open=open,
+            open=open_,
             high=high,
             low=low,
             close=close,
         )
 
     ####################################################################
-    # Utility Functions
+    # Central feature creation helper
     ####################################################################
+
+    def _add_feature(
+        self,
+        df: pd.DataFrame,
+        name: str,
+        values: NumericLike,
+        *,
+        dtype: Optional[str] = None,
+        normalized: bool = False,
+        valid_range: Optional[
+            tuple[Optional[float], Optional[float]]
+        ] = None,
+        allow_existing: bool = False,
+    ) -> None:
+        """
+        Add a feature to the DataFrame in a controlled manner.
+
+        Parameters
+        ----------
+        df:
+            Target DataFrame.
+
+        name:
+            Name of the new feature.
+
+        values:
+            Feature values. Maybe a Series or NumPy array.
+
+        dtype:
+            Explicit dtype.
+
+            If None:
+                boolean / integer-like -> int8
+                continuous numeric     -> float32
+
+        normalized:
+            Whether this feature is conceptually normalized.
+
+            When True and `valid_range` is None,
+            the default expected range is [0, 1].
+
+        valid_range:
+            Optional expected range:
+
+                (minimum, maximum)
+
+            Examples:
+                (0.0, 1.0)
+                (-1.0, 1.0)
+                (0.0, None)
+
+        allow_existing:
+            If False, attempting to overwrite an existing
+            column raises an exception.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        This method mutates `df` intentionally.
+        """
+
+        # --------------------------------------------------------
+        # 1. Validate name
+        # --------------------------------------------------------
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                "Feature name must be a non-empty string."
+            )
+
+        # --------------------------------------------------------
+        # 2. Prevent accidental overwrite
+        # --------------------------------------------------------
+
+        if (
+            name in df.columns
+            and not allow_existing
+        ):
+            raise ValueError(
+                f"Feature '{name}' already exists "
+                f"in DataFrame."
+            )
+
+        if (
+            name in self._metadata.feature_names and not allow_existing
+        ):
+            raise ValueError(
+                f"Feature '{name}' has already been "
+                f"generated in this transformation."
+            )
+
+        # --------------------------------------------------------
+        # 3. Convert input into a Series with matching index
+        # --------------------------------------------------------
+
+        if isinstance(values, pd.Series):
+            series = values.reindex(df.index)
+
+        else:
+            values_array = np.asarray(values)
+
+            if len(values_array) != len(df):
+                raise ValueError(
+                    f"Feature '{name}' length "
+                    f"({len(values_array)}) does not match "
+                    f"DataFrame length ({len(df)})."
+                )
+
+            series = pd.Series(
+                values_array,
+                index=df.index,
+                name=name,
+            )
+
+        # --------------------------------------------------------
+        # 4. Ensure numeric values
+        # --------------------------------------------------------
+
+        if not pd.api.types.is_numeric_dtype(series):
+            try:
+                series = pd.to_numeric(
+                    series,
+                    errors="raise",
+                )
+            except Exception as exc:
+                raise TypeError(
+                    f"Feature '{name}' must contain "
+                    f"numeric values."
+                ) from exc
+
+        # --------------------------------------------------------
+        # 5. Replace +/- infinity with NaN
+        # --------------------------------------------------------
+
+        series = series.replace(
+            [np.inf, -np.inf],
+            np.nan,
+        )
+
+        # --------------------------------------------------------
+        # 6. Choose dtype automatically
+        # --------------------------------------------------------
+
+        if dtype is None:
+            if (
+                pd.api.types.is_bool_dtype(series)
+                or pd.api.types.is_integer_dtype(series)
+            ):
+                dtype = self._config.int_dtype
+            else:
+                dtype = self._config.float_dtype
+
+        # --------------------------------------------------------
+        # 7. Validate range
+        # --------------------------------------------------------
+
+        if normalized and valid_range is None:
+            valid_range = (0.0, 1.0)
+
+        if valid_range is not None:
+
+            minimum, maximum = valid_range
+
+            finite_values = series.dropna()
+
+            if not finite_values.empty:
+
+                below_min = (
+                    minimum is not None
+                    and (finite_values < minimum).any()
+                )
+
+                above_max = (
+                    maximum is not None
+                    and (finite_values > maximum).any()
+                )
+
+                if below_min or above_max:
+
+                    observed_min = finite_values.min()
+                    observed_max = finite_values.max()
+
+                    message = (
+                        f"Feature '{name}' is outside "
+                        f"expected range "
+                        f"{valid_range}. "
+                        f"Observed range: "
+                        f"[{observed_min}, {observed_max}]"
+                    )
+
+                    if self._config.strict_range_validation:
+                        raise ValueError(message)
+
+                    # Non-strict mode:
+                    # clip only when both boundaries are meaningful.
+                    lower = (
+                        minimum
+                        if minimum is not None
+                        else -np.inf
+                    )
+
+                    upper = (
+                        maximum
+                        if maximum is not None
+                        else np.inf
+                    )
+
+                    series = series.clip(
+                        lower=lower,
+                        upper=upper,
+                    )
+
+        # --------------------------------------------------------
+        # 8. Cast to standardized dtype
+        # --------------------------------------------------------
+
+        try:
+            series = series.astype(dtype)
+
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"Unable to cast feature '{name}' "
+                f"to dtype '{dtype}'."
+            ) from exc
+
+        # --------------------------------------------------------
+        # 9. Add feature
+        # --------------------------------------------------------
+
+        df[name] = series
+
+        # --------------------------------------------------------
+        # 10. Record metadata
+        # --------------------------------------------------------
+
+        if name not in self._metadata.feature_names:
+            feature_name = self._metadata.feature_prefix + name
+            self._metadata.feature_names.append(feature_name)
 
     ####################################################################
     # Candle Geometry: 26
@@ -195,56 +439,59 @@ class PriceActionFeatures(BaseFeatureGenerator):
     def _candle_geometry(
         self,
         df: pd.DataFrame,
-    ) -> None:
+    ) -> pd.DataFrame:
 
-        o = df[OPEN]
-        h = df[HIGH]
-        l = df[LOW]  # noqa: E741
-        c = df[CLOSE]
+        o = df[OPEN].astype("float64")
+        h = df[HIGH].astype("float64")
+        l = df[LOW].astype("float64")  # noqa: E741
+        c = df[CLOSE].astype("float64")
 
         ################################################################
         # Basic Geometry
         ################################################################
 
         body = c - o
-
         abs_body = body.abs()
 
         candle_range = h - l
 
-        upper_shadow = h - np.maximum(o, c)
+        upper_shadow = h - pd.concat([o, c], axis=1).max(axis=1)
 
-        lower_shadow = np.minimum(o, c) - l
+        lower_shadow = pd.concat([o, c], axis=1).min(axis=1) - l
+
+        total_shadow = upper_shadow + lower_shadow
+
+        midpoint = (h + l) / 2.0
 
         ################################################################
         # Basic
         ################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="Body",
             values=body
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="AbsBody",
             values=abs_body
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="Range",
             values=candle_range
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="UpperShadow",
             values=upper_shadow
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="LowerShadow",
             values=lower_shadow
@@ -254,22 +501,28 @@ class PriceActionFeatures(BaseFeatureGenerator):
         # Direction
         ################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="Bullish",
-            values=(body > 0).astype(np.int8)
+            values=(body > 0).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1)
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="Bearish",
-            values=(body < 0).astype(np.int8)
+            values=(body < 0).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="DojiLike",
-            values=(abs_body < candle_range * self._config.dojiLike_bodyToRange_ratio).astype(np.int8)
+            values=(abs_body < candle_range * self._config.dojiLike_bodyToRange_ratio).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
         ################################################################
@@ -278,108 +531,164 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         rng = candle_range + EPS
 
-        self.add_feature(
+        self._add_feature(
+            df=df,
+            name="AbsBodyRatio",
+            values=(abs_body / rng),
+            normalized=True
+        )
+
+        self._add_feature(
             df=df,
             name="BodyRatio",
-            values=(abs_body / rng)
+            values=(body / rng),
+            normalized=True
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
-            name="UpperRatio",
-            values=(upper_shadow / rng)
+            name="UpperShadowRatio",
+            values=(upper_shadow / rng),
+            normalized=True
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
-            name="LowerRatio",
-            values=(lower_shadow / rng)
+            name="LowerShadowRatio",
+            values=(lower_shadow / rng),
+            normalized=True
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="ShadowRatio",
-            values=(upper_shadow + lower_shadow) / rng
+            values=total_shadow / rng,
+            normalized=True
         )
 
         ################################################################
         # Body Position
         ################################################################
 
-        midpoint = (h + l) / 2
-
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="MidPoint",
-            values=midpoint
+            values=midpoint,
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="CloseAboveMid",
-            values=(c > midpoint).astype(np.int8)
+            values=(c > midpoint).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="OpenAboveMid",
-            values=(o > midpoint).astype(np.int8)
+            values=(o > midpoint).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
         ################################################################
         # Relative Position
         ################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="CloseLocation",
-            values=(c - l) / rng
+            values=(c - l) / rng,
+            normalized=True
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="OpenLocation",
-            values=(o - l) / rng
+            values=(o - l) / rng,
+            normalized=True
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="BodyCenterLocation",
-            values=((o + c) / 2 - l) / rng
+            values=((o + c) / 2.0 - l) / rng,
+            normalized=True
+        )
+
+        # ========================================================
+        # Relative-to-price features
+        #
+        # Important when training one model across hundreds
+        # of stocks with very different absolute price levels.
+        # ========================================================
+
+        safe_close = c.replace(0, np.nan)
+
+        self._add_feature(
+            df,
+            "BodyPctClose",
+            body / safe_close,
+        )
+
+        self._add_feature(
+            df,
+            "AbsBodyPctClose",
+            abs_body / safe_close,
+            valid_range=(0.0, None),
+        )
+
+        self._add_feature(
+            df,
+            "RangePctClose",
+            candle_range / safe_close,
+            valid_range=(0.0, None),
+        )
+
+        self._add_feature(
+            df,
+            "UpperShadowPctClose",
+            upper_shadow / safe_close,
+            valid_range=(0.0, None),
+        )
+
+        self._add_feature(
+            df,
+            "LowerShadowPctClose",
+            lower_shadow / safe_close,
+            valid_range=(0.0, None),
         )
 
         ################################################################
         # Shadow Dominance
         ################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
-            name="UpperDominant",
-            values=(upper_shadow > lower_shadow).astype(np.int8)
+            name="UpperShadowDominant",
+            values=(upper_shadow > lower_shadow).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
-            name="LowerDominant",
-            values=(lower_shadow > upper_shadow).astype(np.int8)
+            name="LowerShadowDominant",
+            values=(lower_shadow > upper_shadow).astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
         ################################################################
         # Marubozu
         ################################################################
 
-        marubozu_score = (
-            1.0
-            - (
-                upper_shadow +
-                lower_shadow
-            ) / rng
-        ).clip(0, 1)
-
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="MarubozuScore",
-            values=marubozu_score
+            values=1.0 - (total_shadow / rng),
+            normalized=True
         )
 
         ################################################################
@@ -387,38 +696,26 @@ class PriceActionFeatures(BaseFeatureGenerator):
         ################################################################
 
         shadow_symmetry = (
-            1
-            - np.abs(
-                upper_shadow -
-                lower_shadow
-            )
-            /
-            (
-                upper_shadow +
-                lower_shadow +
-                EPS
-            )
+            1 - np.abs(upper_shadow - lower_shadow) /
+            total_shadow.replace(0, np.nan)
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="ShadowSymmetry",
-            values=shadow_symmetry
+            values=shadow_symmetry,
+            normalized=True
         )
 
         ################################################################
         # Wick Balance
         ################################################################
 
-        wick_balance = (
-            upper_shadow -
-            lower_shadow
-        ) / rng
-
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="WickBalance",
-            values=wick_balance
+            values=(upper_shadow - lower_shadow) / rng,
+            valid_range=(-1.0, 1.0),
         )
 
         ################################################################
@@ -427,23 +724,15 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         rolling_range = (
             candle_range
-            .rolling(20)
+            .rolling(window=20, min_periods=5)
             .mean()
         )
 
-        range_compression = (
-            candle_range
-            /
-            (
-                rolling_range +
-                EPS
-            )
-        )
-
-        self.add_feature(
+        self._add_feature(
             df=df,
-            name="RangeCompression",
-            values=range_compression
+            name="RangeVsMean20",
+            values=candle_range / (rolling_range + EPS ),
+            valid_range=(0.0, None),
         )
 
         ################################################################
@@ -452,51 +741,32 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         rolling_body = (
             abs_body
-            .rolling(20)
+            .rolling(window=20, min_periods=5)
             .mean()
         )
 
-        body_compression = (
-            abs_body
-            /
-            (
-                rolling_body +
-                EPS
-            )
-        )
-
-        self.add_feature(
+        self._add_feature(
             df=df,
-            name="BodyCompression",
-            values=body_compression
+            name="BodyVsMean20",
+            values=abs_body / (rolling_body + EPS),
+            valid_range=(0, None),
         )
 
         ################################################################
         # Shadow Compression
         ################################################################
 
-        shadow = (
-            upper_shadow +
-            lower_shadow
-        )
-
         rolling_shadow = (
-            shadow
-            .rolling(20)
+            total_shadow
+            .rolling(window=20, min_periods=5)
             .mean()
         )
 
-        shadow_compression = (
-            shadow
-            /
-            (
-                rolling_shadow +
-                EPS
-            )
+        self._add_feature(
+            df=df,
+            name="ShadowVsMean20",
+            values= total_shadow / (rolling_shadow + EPS),
+            valid_range=(0.0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="ShadowCompression",
-            values=shadow_compression
-        )
+        return df

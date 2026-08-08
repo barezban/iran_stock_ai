@@ -172,9 +172,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         self._sr_intelligence(df)
 
         if self._config.fillna:
-            df[self.generated_features] = df[self.generated_features].fillna(0.0)
+            df[self.feature_names] = df[self.feature_names].fillna(0.0)
 
-        df[self.generated_features] = df[self.generated_features].replace([np.inf, -np.inf], np.nan)
+        df[self.feature_names] = df[self.feature_names].replace([np.inf, -np.inf], np.nan)
 
         return df
 
@@ -324,7 +324,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
         column = self._config.breakout_volume_feature
 
-        if column not in df:
+        if column not in df.columns:
             raise RuntimeError(
                 f"Required volume feature {column!r} is missing. Run "
                 "VolumeFeatures before SupportResistanceFeatures."
@@ -560,9 +560,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
         trend_bias = position.clip(-1.0, 1.0)
         compression = (1.0 - width).clip(0.0, 1.0)
-        breakout_pressure = (0.5 * position + bullish_break - bearish_break).pipe(
-            np.tanh
-        )
+        breakout_pressure = (0.5 * position + bullish_break - bearish_break).pipe(np.tanh)
         level_quality = ((support_quality + resistance_quality) / 2.0).clip(0.0, 1.0)
         composite = np.tanh(
             0.30 * trend_bias

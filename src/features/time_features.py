@@ -244,7 +244,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self._time_intelligence(df, cache)
 
         if self._config.fillna:
-            df[self.generated_features] = df[self.generated_features].replace(
+            df[self.feature_names] = df[self.feature_names].replace(
                 [np.inf, -np.inf],
                 np.nan
             )

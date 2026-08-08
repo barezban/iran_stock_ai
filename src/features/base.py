@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, Self, List, Optional
 
 import pandas as pd
 import numpy as np
@@ -18,7 +18,7 @@ def _canonical_category(value: str) -> str:
     return value.strip().lower().replace("-", " ").replace(" ", "_")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class FeatureMetadata:
     """Stable identity and dependency metadata for one feature generator."""
 
@@ -29,6 +29,8 @@ class FeatureMetadata:
     feature_prefix: str = ""
     dependencies: Sequence[str] = ()
     tags: Sequence[str] = ()
+    feature_names: List[str] = field(default_factory=list)
+    
 
     def __post_init__(self) -> None:
         name = self.name.strip()
@@ -174,29 +176,7 @@ class BaseFeatureGenerator(
 
         self._metadata = metadata
 
-        self.generated_features: list[str] = []
-
-        self._feature_batches: dict[int, dict[str, pd.Series]] = {}
-
-        self.batch_feature_assembly = True
-
-        configured_enabled = getattr(configuration, "enabled", True)
-
-        if not isinstance(configured_enabled, bool):
-            raise TypeError("Feature configuration enabled must be boolean.")
-
-        configured_dtype = getattr(configuration, "dtype", None)
-
-        if configured_dtype is not None:
-            configured_dtype = pandas_dtype(configured_dtype).name
-            if configured_dtype not in ("float32", "float64"):
-                raise ValueError("Feature output dtype must be float32 or float64.")
-
-        self.enabled = configured_enabled
-
-        self.copy_input = bool(getattr(configuration, "copy", True))
-
-        self.output_dtype: str | None = configured_dtype
+        self.feature_names: list[str] = []
 
         identity_config: dict[str, object] = {
             "category": metadata.category,
@@ -293,8 +273,8 @@ class BaseFeatureGenerator(
 
         df[normalized_name] = pd.Series(values, index=df.index)
 
-        if normalized_name not in self.generated_features:
-            self.generated_features.append(normalized_name)
+        if normalized_name not in self.feature_names:
+            self.feature_names.append(normalized_name)
 
     def get_feature(
         self,
@@ -336,106 +316,6 @@ class BaseFeatureGenerator(
             raise ValueError("One of feature column doesn't exist.")
 
         return df[normalized_names]
-
-    def begin_feature_batch(self, df: pd.DataFrame) -> None:
-        """Start collecting feature columns for one managed transformation."""
-
-        self._validate_frame_contract(df)
-
-        frame_id = id(df)
-
-        if frame_id in self._feature_batches:
-            raise RuntimeError("A feature batch is already active for this frame.")
-
-        self._feature_batches[frame_id] = {}
-
-    def discard_feature_batch(self, df: pd.DataFrame) -> None:
-        """Discard pending columns after a failed managed transformation."""
-        self._feature_batches.pop(id(df), None)
-
-    def flush_feature_batch(
-        self,
-        df: pd.DataFrame,
-        *,
-        continue_batch: bool = False,
-    ) -> pd.DataFrame:
-        """Append pending columns once, optionally opening the next batch."""
-
-        frame_id = id(df)
-
-        pending = self._feature_batches.pop(frame_id, None)
-
-        if not pending:
-            return df
-
-        dtype = pandas_dtype(self.output_dtype) if self.output_dtype else None
-
-        columns: dict[str, pd.Series] = {}
-
-        for name, values in pending.items():
-            columns[name] = (
-                values.astype(dtype, copy=False)
-                if dtype is not None and is_float_dtype(values.dtype)
-                else values
-            )
-
-        feature_frame = pd.DataFrame(columns, index=df.index)
-
-        result = pd.concat((df, feature_frame), axis=1, copy=False)
-
-        result.attrs.update(df.attrs)
-
-        if continue_batch:
-            self.begin_feature_batch(result)
-
-        return result
-
-    def disabled_frame(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Return a no-op result for a directly invoked disabled generator."""
-        self._validate_frame_contract(df)
-        return df.copy(deep=True) if self.copy_input else df
-
-    def prepare_frame(
-        self,
-        df: pd.DataFrame,
-        context: FeatureContext | None = None,
-    ) -> pd.DataFrame:
-        """Return a writable frame using the active ownership contract.
-
-        Direct generator calls retain their configured copy behavior. During a
-        copy-on-write feature pipeline run, the pipeline has already provided a
-        writable, isolated view, so generators must not deep-copy it again.
-        """
-        self._validate_frame_contract(df)
-
-        if context is not None and context._pipeline_owns_dataframe:
-            return df
-
-        return df.copy(deep=True) if self.copy_input else df
-
-    def finalize_frame(
-        self,
-        df: pd.DataFrame,
-        source_columns: Sequence[object],
-    ) -> pd.DataFrame:
-        """Assemble pending columns once and enforce configured precision."""
-
-        assembled_pending = bool(self._feature_batches.get(id(df)))
-
-        df = self.flush_feature_batch(df)
-
-        if self.output_dtype is None or assembled_pending:
-            return df
-
-        source = set(source_columns)
-
-        dtype = pandas_dtype(self.output_dtype)
-
-        for column in df.columns:
-            if column not in source and is_float_dtype(df[column].dtype):
-                df[column] = df[column].astype(dtype)
-
-        return df
 
     def __repr__(self) -> str:
         return (

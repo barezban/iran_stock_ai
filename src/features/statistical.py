@@ -191,8 +191,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
         returns = close.pct_change()
 
-        log_returns = np.log(close / close.shift(1))
-        log_returns = log_returns
+        log_returns = pd.Series(np.log(close / close.shift(1)))
 
         for window in self._config.statistical_windows:
 
@@ -200,47 +199,47 @@ class StatisticalFeatures(BaseFeatureGenerator):
             # Distribution Statistics
             ############################################################
 
-            rolling = returns.rolling(window)
+            return_rolling = returns.rolling(window)
 
             self.add_feature(
                 df=df,
                 name="MeanReturn",
-                values=rolling.mean(),
+                values=return_rolling.mean(),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="MedianReturn",
-                values=rolling.median(),
+                values=return_rolling.median(),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="StdReturn",
-                values=rolling.std(),
+                values=return_rolling.std(),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="Variance",
-                values=rolling.var(),
+                values=return_rolling.var(),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="Skewness",
-                values=rolling.skew(),
+                values=return_rolling.skew(),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="Kurtosis",
-                values=rolling.kurt(),
+                values=return_rolling.kurt(),
                 postfix=str(window),
             )
 
@@ -248,8 +247,8 @@ class StatisticalFeatures(BaseFeatureGenerator):
             # Robust Statistics
             ############################################################
 
-            q25 = rolling.quantile(0.25)
-            q75 = rolling.quantile(0.75)
+            q25 = return_rolling.quantile(0.25)
+            q75 = return_rolling.quantile(0.75)
 
             self.add_feature(
                 df=df,
@@ -258,7 +257,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
                 postfix=str(window),
             )
 
-            mad = rolling.apply(
+            mad = return_rolling.apply(
                 lambda x: np.median(np.abs(x - np.median(x))),
                 raw=True,
             )
@@ -319,7 +318,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
             # Entropy
             ############################################################
 
-            entropy = rolling.apply(
+            entropy = return_rolling.apply(
                 lambda x: -np.sum(
                     p * np.log2(p)
                     for p in np.histogram(x, bins=10)[0] / len(x)
@@ -342,7 +341,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="PositiveRatio",
-                values=rolling.apply(lambda x: np.mean(x > 0), raw=True),
+                values=return_rolling.apply(lambda x: np.mean(x > 0), raw=True),
                 postfix=str(window),
             )
 
@@ -353,7 +352,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="NegativeRatio",
-                values=rolling.apply(lambda x: np.mean(x < 0), raw=True),
+                values=return_rolling.apply(lambda x: np.mean(x < 0), raw=True),
                 postfix=str(window),
             )
 
@@ -409,14 +408,14 @@ class StatisticalFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="VaR95",
-                values=rolling.quantile(0.05),
+                values=return_rolling.quantile(0.05),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="CVaR95",
-                values=rolling.apply(
+                values=return_rolling.apply(
                         lambda x: (
                             x[x <= np.quantile(x, 0.05)].mean()
                             if np.any(x <= np.quantile(x, 0.05))
@@ -431,8 +430,8 @@ class StatisticalFeatures(BaseFeatureGenerator):
             # Outlier Frequency
             ############################################################
 
-            rolling_mean = rolling.mean()
-            rolling_std = rolling.std()
+            rolling_mean = return_rolling.mean()
+            rolling_std = return_rolling.std()
 
             z = (returns - rolling_mean) / (rolling_std + EPS)
 
@@ -495,13 +494,13 @@ class StatisticalFeatures(BaseFeatureGenerator):
             self.add_feature(
                 df=df,
                 name="MaxGain",
-                values=rolling.max(),
+                values=return_rolling.max(),
                 postfix=str(window),
             )
 
             self.add_feature(
                 df=df,
                 name="MaxLoss",
-                values=rolling.min(),
+                values=return_rolling.min(),
                 postfix=str(window),
             )
