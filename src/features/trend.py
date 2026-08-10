@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from typing import Literal, Optional
+from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -22,7 +22,6 @@ from .base import (
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
-    validate_non_blank,
     validate_windows,
 )
 
@@ -31,6 +30,11 @@ from .configuration import (
 ###############################################################################
 
 EPS = 1e-10
+
+NumericLike = Union[
+    pd.Series,
+    np.ndarray,
+]
 
 ###############################################################################
 # Configuration
@@ -43,9 +47,10 @@ class TrendConfig:
     """
 
     enabled: bool = True
-    copy: bool = True
-    fillna: bool = False
-    dtype: str = "float32"
+    copy: bool = False
+    float_dtype: str = ("float32",)
+    int_dtype: str = ("int8",)
+    strict_range_validation: bool = False
 
     ###########################################################################
     # Rolling windows
@@ -89,6 +94,35 @@ class TrendFeatures(BaseFeatureGenerator):
     """
     Production-quality trend feature generator.
 
+    Generate rolling linear- and quadratic-regression features.
+
+    The regression is performed primarily on log(Close), which makes
+    slope and curvature comparable across stocks with different
+    absolute price levels.
+
+    Features include
+    ----------------
+    - linear slope
+    - annualized / per-window trend return proxy
+    - linear R²
+    - residual standard deviation
+    - regression RMSE
+    - endpoint regression error
+    - quadratic curvature
+    - quadratic R²
+    - quadratic residual standard deviation
+    - instantaneous quadratic slope
+    - slope acceleration across horizons
+    - multi-window trend agreement
+    - R²-weighted trend strength
+
+    Notes
+    -----
+    Every rolling window ends at the current row. Therefore only
+    current and historical observations are used.
+
+    No future leakage is introduced.
+
     This class computes multiple groups of trend
     features, including:
 
@@ -121,7 +155,8 @@ class TrendFeatures(BaseFeatureGenerator):
             version="1.0.0",
             description="Trend feature generator.",
             feature_prefix="Trend",
-            tags="trend"
+            tags="trend",
+            feature_names=[]
         )
         
         super().__init__(
@@ -141,22 +176,26 @@ class TrendFeatures(BaseFeatureGenerator):
         """
         Generate all trend features.
         """
-
-        if not self.enabled:
+        
+        if not self._config.enabled:
             return df
 
-        self._validate(df)
+        data = df.copy() if self._config.copy else df
+
+        # Reset metadata for this transformation.
+        self._reset_feature_tracking()
 
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        self._trend_regression_features(df)
+        data = self._linear_regression_features(data)
 
-        # if self._config.fillna:
-        #     # df = self._fill_missing(df)
+        data = self._quadratic_regression_features(data)
 
-        return df
+        self._finalize_feature_tracking()
+
+        return data
 
     ###########################################################################
     # Validation
@@ -209,6 +248,39 @@ class TrendFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _linear_regression(y: np.ndarray):
+        """
+        Compute rolling ordinary least-squares regression metrics.
+
+        Fits:
+
+            y = intercept + slope * x
+
+        where:
+
+            x = 0, 1, ..., len(y) - 1
+
+        Parameters
+        ----------
+        y:
+            Input array.
+
+            Returns
+        -------
+        dict[str, Series]
+            slope
+            intercept
+            r2
+            residual_std
+            rmse
+            endpoint_residual
+
+        Notes
+        -----
+        Implemented analytically rather than repeatedly calling
+        sklearn.LinearRegression, which is substantially faster for
+        hundreds of symbols.
+        """
+
         x = np.arange(len(y))
 
         slope, intercept = np.polyfit(x, y, 1)
@@ -225,193 +297,638 @@ class TrendFeatures(BaseFeatureGenerator):
 
         rmse = np.sqrt(np.mean(residual**2))
 
-        return (
-            slope,
-            intercept,
-            r2,
-            rmse,
-            prediction,
-            residual,
-        )
+        return {
+            "slope": slope,
+            "intercept": intercept,
+            "r2": r2,
+            "rmse": rmse,
+            "prediction": prediction,
+            "residual": residual,
+        }
 
     @staticmethod
     def _quadratic_regression(y: np.ndarray):
+
         x = np.arange(len(y))
 
-        a, b, c = np.polyfit(x, y, 2)
+        quadratic, linear, intercept = np.polyfit(x, y, 2)
 
-        return a, b, c
+        prediction = quadratic * x**2 * linear * x + intercept
+
+        residual = y - prediction
+
+        ss_res = np.sum(residual**2)
+
+        ss_tot = np.sum((y - y.mean()) ** 2)
+
+        r2 = 1.0 - ss_res / (ss_tot + EPS)
+
+        rmse = np.sqrt(np.mean(residual**2))
+
+        return {
+            "quadratic": quadratic,
+            "linear": linear,
+            "intercept": intercept,
+            "r2": r2,
+            "rmse": rmse,
+            "prediction": prediction,
+            "residual": residual,
+        }
 
     ####################################################################
     # Trend Regression Features: 14 * regression_windows
     ####################################################################
 
-    def _trend_regression_features(
+    def _linear_regression_features(
             self,
             df: pd.DataFrame,
-    ) -> None:
+    ) -> pd.DataFrame:
 
-        close = df[CLOSE]
+        close = df[CLOSE].astype("float64")
 
-        for window in self._config.regression_windows:
-            slope = np.full(len(df), np.nan)
-            intercept = np.full(len(df), np.nan)
-            r2 = np.full(len(df), np.nan)
-            rmse = np.full(len(df), np.nan)
+        # ----------------------------------------------------------
+        # Prices must be positive for logarithms.
+        # ----------------------------------------------------------
 
-            angle = np.full(len(df), np.nan)
-            velocity = np.full(len(df), np.nan)
-            acceleration = np.full(len(df), np.nan)
+        safe_close = close.replace(0, np.nan)
 
-            quad = np.full(len(df), np.nan)
+        log_close = pd.Series(np.log(safe_close))
 
-            residual_std = np.full(len(df), np.nan)
-            max_residual = np.full(len(df), np.nan)
+        # Multiple horizons are useful because:
+        #
+        # 5  -> very short-term trend, close to target horizon
+        # 10 -> intermediate context
+        # 20 -> broader local trend
 
-            efficiency = np.full(len(df), np.nan)
+        windows = self._config.regression_windows
 
-            distance = np.full(len(df), np.nan)
+        slopes: dict = {}
+        r2s: dict = {}
 
-            upper = np.full(len(df), np.nan)
-            lower = np.full(len(df), np.nan)
+        for window in windows:
+            
+            slope = np.full(len(df), np.nan, dtype=np.float64)
+            intercept = np.full(len(df), np.nan, dtype=np.float64)
+            r2 = np.full(len(df), np.nan, dtype=np.float64)
+            rmse = np.full(len(df), np.nan, dtype=np.float64)
+
+            angle = np.full(len(df), np.nan, dtype=np.float64)
+            velocity = np.full(len(df), np.nan, dtype=np.float64)
+            acceleration = np.full(len(df), np.nan, dtype=np.float64)
+
+            residual_std = np.full(len(df), np.nan, dtype=np.float64)
+            max_residual = np.full(len(df), np.nan, dtype=np.float64)
+
+            efficiency = np.full(len(df), np.nan, dtype=np.float64)
+
+            distance = np.full(len(df), np.nan, dtype=np.float64)
+
+            upper = np.full(len(df), np.nan, dtype=np.float64)
+            lower = np.full(len(df), np.nan, dtype=np.float64)
 
             previous_slope = np.nan
 
             for i in range(window - 1, len(df)):
-                prices = close.iloc[i - window + 1 : i + 1].values
+                
+                prices = log_close.iloc[i - window + 1 : i + 1].to_numpy()
 
-                (
-                    s,
-                    b,
-                    r,
-                    e,
-                    pred,
-                    res,
-                ) = self._linear_regression(prices)
+                linear_results = self._linear_regression(prices)
 
-                slope[i] = s
-                intercept[i] = b
-                r2[i] = r
-                rmse[i] = e
-                angle[i] = np.degrees(np.arctan(s))
-                velocity[i] = s / prices.mean()
+                slope[i] = linear_results["slope"]
+                intercept[i] = linear_results["intercept"]
+                r2[i] = linear_results["r2"]
+                rmse[i] = linear_results["rmse"]
+                
+                angle[i] = np.degrees(np.arctan(linear_results["slope"]))
+                velocity[i] = linear_results["slope"] / prices.mean()
 
                 if not np.isnan(previous_slope):
-                    acceleration[i] = s - previous_slope
+                    acceleration[i] = linear_results["slope"] - previous_slope
 
-                previous_slope = s
+                previous_slope = linear_results["slope"]
 
-                residual_std[i] = res.std()
+                residual_std[i] = linear_results["residual"].std()
 
-                max_residual[i] = np.abs(res).max()
+                max_residual[i] = np.abs(linear_results["residual"]).max()
 
-                distance[i] = prices[-1] - pred[-1]
+                distance[i] = prices[-1] - linear_results["prediction"][-1]
 
-                upper[i] = pred[-1] + residual_std[i]
+                upper[i] = linear_results["prediction"][-1] + residual_std[i]
 
-                lower[i] = pred[-1] - residual_std[i]
-
-                a, _, _ = self._quadratic_regression(prices)
-
-                quad[i] = a
+                lower[i] = linear_results["prediction"][-1] - residual_std[i]
 
                 efficiency[i] = abs(prices[-1] - prices[0]) / (
                     np.abs(np.diff(prices)).sum() + EPS
                 )
 
-            self.add_feature(
+            slopes[window] = slope
+            r2s[window] = r2
+
+            # ==========================================================
+            # Add Linear regression features
+            # ==========================================================
+
+            self._add_feature(
                 df=df,
                 name= "Slope",
                 values=slope,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "Intercept",
                 values=intercept,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "R2",
                 values=r2,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "RMSE",
                 values=rmse,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "Angle",
                 values=angle,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "Velocity",
                 values=velocity,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "Acceleration",
                 values=acceleration,
                 postfix=str(window),
             )
 
-            self.add_feature(
-                df=df,
-                name= "Quadratic",
-                values=quad,
-                postfix=str(window),
-            )
-
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "ResidualStd",
                 values=residual_std,
                 postfix=str(window),
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "MaxResidual",
                 values=max_residual,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "Efficiency",
                 values=efficiency,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "Distance",
                 values=distance,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "UpperChannel",
                 values=upper,
                 postfix=str(window),
             )
 
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name= "LowerChannel",
                 values=lower,
                 postfix=str(window),
             )
+
+            # Approximate percentage return per candle.
+            self._add_feature(
+                df,
+                "TrendReturnPerBar",
+                np.expm1(slope),
+                postfix=str(window),
+            )
+
+            # Implied movement across the whole fitted window.
+            window_return = np.expm1(slope * (window - 1))
+
+            self._add_feature(
+                df,
+                "TrendReturn",
+                window_return,
+                postfix=str(window),
+            )
+
+            # ------------------------------------------------------
+            # R²-weighted slope
+            #
+            # A steep but noisy trend should be treated differently
+            # from an equally steep smooth trend.
+            # ------------------------------------------------------
+
+            trend_strength = slope * r2
+
+            self._add_feature(
+                df,
+                "TrendStrength",
+                trend_strength,
+                postfix=str(window),
+            )
+
+            # ------------------------------------------------------
+            # Direction-only trend quality
+            # ------------------------------------------------------
+
+            positive_strength = slope.clip(lower=0) * r2
+
+            negative_strength = (-slope).clip(lower=0) * r2
+
+            self._add_feature(
+                df,
+                "UpTrendStrength",
+                positive_strength,
+                postfix=str(window),
+                valid_range=(0.0, None),
+
+            )
+
+            self._add_feature(
+                df,
+                "DownTrendStrength",
+                negative_strength,
+                postfix=str(window),
+                valid_range=(0.0, None),
+            )
+
+        # ==========================================================
+        # Cross-horizon trend relationships
+        # ==========================================================
+
+        slope5 = slopes[5]
+        slope10 = slopes[10]
+        slope20 = slopes[20]
+
+        r2_5 = r2s[5]
+        r2_10 = r2s[10]
+        r2_20 = r2s[20]
+
+        # ----------------------------------------------------------
+        # Short-term acceleration relative to slower trend
+        # ----------------------------------------------------------
+
+        self._add_feature(
+            df,
+            "SlopeAcceleration_5_10",
+            slope5 - slope10,
+        )
+
+        self._add_feature(
+            df,
+            "SlopeAcceleration_5_20",
+            slope5 - slope20,
+        )
+
+        self._add_feature(
+            df,
+            "SlopeAcceleration_10_20",
+            slope10 - slope20,
+        )
+
+        # ==========================================================
+        # Relative slope ratios
+        # ==========================================================
+
+        self._add_feature(
+            df,
+            "SlopeRatio_5_20",
+            slope5 / slope20.abs().replace(0, np.nan),
+        )
+
+        self._add_feature(
+            df,
+            "SlopeRatio_10_20",
+            slope10 / slope20.abs().replace(0, np.nan),
+        )
+
+        # ==========================================================
+        # Multi-window trend agreement
+        #
+        # +1 : all windows bullish
+        # -1 : all windows bearish
+        #  0 : mixed
+        # ==========================================================
+
+        sign5 = np.sign(slope5)
+        sign10 = np.sign(slope10)
+        sign20 = np.sign(slope20)
+
+        all_up = (sign5 > 0) & (sign10 > 0) & (sign20 > 0)
+
+        all_down = (sign5 < 0) & (sign10 < 0) & (sign20 < 0)
+
+        trend_agreement = pd.Series(
+            0,
+            index=df.index,
+            dtype="int8",
+        )
+
+        trend_agreement.loc[all_up] = 1
+        trend_agreement.loc[all_down] = -1
+
+        self._add_feature(
+            df,
+            "TrendAgreement",
+            trend_agreement,
+            dtype="int8",
+            valid_range=(-1, 1),
+        )
+
+        # ==========================================================
+        # Fraction of horizons pointing upward
+        # ==========================================================
+
+        bullish_horizon_fraction = (
+            (sign5 > 0).astype(float)
+            + (sign10 > 0).astype(float)
+            + (sign20 > 0).astype(float)
+        ) / 3.0
+
+        self._add_feature(
+            df,
+            "BullishTrendHorizonFraction",
+            bullish_horizon_fraction,
+            normalized=True,
+        )
+
+        # ==========================================================
+        # Average trend quality
+        # ==========================================================
+
+        mean_r2 = (r2_5 + r2_10 + r2_20) / 3.0
+
+        self._add_feature(
+            df,
+            "MeanTrendR2",
+            mean_r2,
+            normalized=True,
+        )
+
+        # ==========================================================
+        # Trend dispersion
+        #
+        # Large value means the slopes from different horizons
+        # disagree substantially.
+        # ==========================================================
+
+        slopes = pd.concat(
+            [
+                slope5,
+                slope10,
+                slope20,
+            ],
+            axis=1,
+        )
+
+        slope_dispersion = slopes.std(
+            axis=1,
+            ddof=0,
+        )
+
+        self._add_feature(
+            df,
+            "TrendSlopeDispersion",
+            slope_dispersion,
+            valid_range=(0.0, None),
+        )
+
+        # ==========================================================
+        # Short-vs-long trend quality
+        # ==========================================================
+
+        self._add_feature(
+            df,
+            "TrendQualityChange_5_20",
+            r2_5 - r2_20,
+        )
+
+        # ==========================================================
+        # Trend reversal / transition indicators
+        #
+        # Useful for detecting situations such as:
+        #
+        # long-term negative trend
+        # short-term positive trend
+        #
+        # which may represent early reversal behavior.
+        # ==========================================================
+
+        bullish_reversal_structure = (slope20 < 0) & (slope10 <= 0) & (slope5 > 0)
+
+        bearish_reversal_structure = (slope20 > 0) & (slope10 >= 0) & (slope5 < 0)
+
+        self._add_feature(
+            df,
+            "PotentialBullishTrendReversal",
+            bullish_reversal_structure.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
+        )
+
+        self._add_feature(
+            df,
+            "PotentialBearishTrendReversal",
+            bearish_reversal_structure.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
+        )
+
+        # ==========================================================
+        # Strength of potential reversal
+        # ==========================================================
+
+        bullish_reversal_strength = (slope5 - slope20).where(
+            bullish_reversal_structure,
+            0.0,
+        )
+
+        bearish_reversal_strength = (slope20 - slope5).where(
+            bearish_reversal_structure,
+            0.0,
+        )
+
+        self._add_feature(
+            df,
+            "BullishTrendReversalStrength",
+            bullish_reversal_strength,
+            valid_range=(0.0, None),
+        )
+
+        self._add_feature(
+            df,
+            "BearishTrendReversalStrength",
+            bearish_reversal_strength,
+            valid_range=(0.0, None),
+        )
+        
+        return df
+
+
+    def _quadratic_regression_features(
+        self,
+        df: pd.DataFrame,
+    ) -> pd.DataFrame:
+
+        close = df[CLOSE].astype("float64")
+
+        # ----------------------------------------------------------
+        # Prices must be positive for logarithms.
+        # ----------------------------------------------------------
+
+        safe_close = close.replace(0, np.nan)
+
+        log_close = pd.Series(np.log(safe_close))
+
+        # Multiple horizons are useful because:
+        #
+        # 5  -> very short-term trend, close to target horizon
+        # 10 -> intermediate context
+        # 20 -> broader local trend
+
+        windows = self._config.regression_windows
+
+        for window in windows:
+            quad = np.full(len(df), np.nan, dtype=np.float64)
+            linear = np.full(len(df), np.nan, dtype=np.float64)
+            intercept = np.full(len(df), np.nan, dtype=np.float64)
+            r2 = np.full(len(df), np.nan, dtype=np.float64)
+            rmse = np.full(len(df), np.nan, dtype=np.float64)
+
+            residual_std = np.full(len(df), np.nan, dtype=np.float64)
+            max_residual = np.full(len(df), np.nan, dtype=np.float64)
+
+            distance = np.full(len(df), np.nan, dtype=np.float64)
+
+            for i in range(window - 1, len(df)):
+
+                prices = log_close.iloc[i - window + 1 : i + 1].to_numpy()
+
+                quadratic_results = self._quadratic_regression(prices)
+
+                quad[i] = quadratic_results["residual"]
+                linear[i] = quadratic_results["linear"]
+                intercept[i] = quadratic_results["intercept"]
+                r2[i] = quadratic_results["r2"]
+                rmse[i] = quadratic_results["rmse"]
+
+                residual_std[i] = quadratic_results["residual"].std()
+
+                max_residual[i] = np.abs(quadratic_results["residual"]).max()
+
+                distance[i] = prices[-1] - quadratic_results["prediction"][-1]
+
+            # ==========================================================
+            # Add quadratic regression features
+            # ==========================================================
+
+            # ------------------------------------------------------
+            # y = a*x² + b*x + c
+            #
+            # a > 0 -> convex/upward curvature
+            # a < 0 -> concave/downward curvature
+            # ------------------------------------------------------
+
+            self._add_feature(
+                df,
+                "QuadraticCurvature",
+                quad,
+                postfix=str(window),
+            )
+
+            self._add_feature(
+                df,
+                "QuadraticLinearCoef",
+                linear,
+                postfix=str(window),
+            )
+
+            self._add_feature(
+                df,
+                "QuadraticR2_",
+                r2,
+                postfix=str(window),
+                normalized=True,
+            )
+
+            self._add_feature(
+                df,
+                "QuadraticResidualStd",
+                residual_std,
+                postfix=str(window),
+                valid_range=(0.0, None),
+            )
+
+            # ------------------------------------------------------
+            # Instantaneous slope at the current/end point
+            #
+            # For y = ax² + bx + c:
+            #
+            # dy/dx = 2ax + b
+            #
+            # evaluated at x = window - 1.
+            # ------------------------------------------------------
+
+            endpoint_slope = (
+                2.0 * quad * (window - 1) + linear
+            )
+
+            self._add_feature(
+                df,
+                "QuadraticEndpointSlope",
+                endpoint_slope,
+                postfix=str(window),
+            )
+
+            # Current percentage momentum implied by quadratic trend.
+            self._add_feature(
+                df,
+                "QuadraticEndpointReturn",
+                np.expm1(endpoint_slope),
+                postfix=str(window),
+            )
+
+            # ------------------------------------------------------
+            # Acceleration
+            #
+            # Second derivative:
+            #
+            # d²y/dx² = 2a
+            # ------------------------------------------------------
+
+            acceleration = 2.0 * quad
+
+            self._add_feature(
+                df,
+                "TrendAcceleration",
+                acceleration,
+                postfix=str(window),
+            )
+
+        return df
+            

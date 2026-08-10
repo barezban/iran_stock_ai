@@ -5,14 +5,20 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self, List, Optional
+from typing import Any, Self, List, Optional, Union
 
 import pandas as pd
 import numpy as np
+from anaconda_navigator.utils.attribution import configuration
 from pandas.api.types import is_float_dtype, pandas_dtype
+
 
 from src.core.stage import PipelineStage
 
+NumericLike = Union[
+    pd.Series,
+    np.ndarray,
+]
 
 def _canonical_category(value: str) -> str:
     return value.strip().lower().replace("-", " ").replace(" ", "_")
@@ -162,7 +168,18 @@ class BaseFeatureGenerator(
     PipelineStage[pd.DataFrame, pd.DataFrame],
     ABC,
 ):
-    """Core-compatible contract for a single-stock DataFrame generator."""
+    """
+        Base class for all feature generators.
+
+    Provides:
+        - fit / transform interface
+        - feature metadata
+        - feature-name tracking
+        - duplicate protection
+        - dtype standardization
+        - infinity handling
+        - optional range validation
+    """
 
     def __init__(
         self,
@@ -171,12 +188,21 @@ class BaseFeatureGenerator(
         configuration: object | None = None,
         cache: bool = False,
     ) -> None:
+
         if not isinstance(metadata, FeatureMetadata):
             raise TypeError("metadata must be FeatureMetadata.")
 
         self._metadata = metadata
 
-        self.feature_names: list[str] = []
+        self._generated_features: list[str] = []
+        
+        configured_float_dtype= getattr(configuration, "float_dtype", "float32")
+        configured_int_dtype= getattr(configuration, "int_dtype", "int8")
+        strict_range_validation= getattr(configuration, "strict_range_validation", False)
+
+        self.float_dtype = configured_float_dtype
+        self.int_dtype = configured_int_dtype
+        self.strict_range_validation = strict_range_validation
 
         identity_config: dict[str, object] = {
             "category": metadata.category,
@@ -251,30 +277,280 @@ class BaseFeatureGenerator(
         if not df.index.is_unique:
             raise ValueError("Feature input index must be unique.")
 
-    def add_feature(
+
+    # ==========================================================
+    # Transformation lifecycle
+    # ==========================================================
+
+    def _reset_feature_tracking(self) -> None:
+        """
+        Reset generated-feature metadata before each transform.
+        """
+
+        self._generated_features = []
+        self._metadata.feature_names = []
+
+    def _finalize_feature_tracking(self) -> None:
+        """
+        Commit generated feature names to metadata.
+        """
+
+        self._metadata.feature_names = (
+            self._generated_features.copy()
+        )
+
+    # ==========================================================
+    # Central feature creation
+    # ==========================================================
+
+    def _add_feature(
         self,
         df: pd.DataFrame,
         name: str,
-        values: np.ndarray | pd.Series,
-        postfix: str | None = None
+        values: NumericLike,
+        *,
+        postfix: str | None = None,
+        dtype: Optional[str] = None,
+        normalized: bool = False,
+        valid_range: Optional[tuple[Optional[float], Optional[float]]] = None,
+        allow_existing: bool = False,
     ) -> None:
-        """Add one aligned, non-colliding feature and record its identity."""
+        """
+        Add a feature to the DataFrame in a controlled manner.
 
-        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + (postfix if postfix is not None else "")
+        Parameters
+        ----------
+        df:
+            Target DataFrame.
 
-        if not normalized_name:
-            raise ValueError("Feature name cannot be blank.")
+        name:
+            Name of the new feature.
 
-        if normalized_name in df.columns:
-            raise ValueError(f"Feature column {normalized_name!r} already exists.")
+        values:
+            Feature values. Maybe a Series or NumPy array.
 
-        if not isinstance(values, np.ndarray | pd.Series):
-            raise TypeError("Feature values must be a pandas Series.")
+        postfix: str | None
 
-        df[normalized_name] = pd.Series(values, index=df.index)
+        dtype:
+            Explicit dtype.
 
-        if normalized_name not in self.feature_names:
-            self.feature_names.append(normalized_name)
+            If None:
+                boolean / integer-like -> int8
+                continuous numeric     -> float32
+
+        normalized:
+            Whether this feature is conceptually normalized.
+
+            When True and `valid_range` is None,
+            the default expected range is [0, 1].
+
+        valid_range:
+            Optional expected range:
+
+                (minimum, maximum)
+
+            Examples:
+                (0.0, 1.0)
+                (-1.0, 1.0)
+                (0.0, None)
+
+        allow_existing:
+            If False, attempting to overwrite an existing
+            column raises an exception.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        This method mutates `df` intentionally.
+        """
+
+        # --------------------------------------------------------
+        # 1. Validate name
+        # --------------------------------------------------------
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                "Feature name must be a non-empty string."
+            )
+
+        normalized_name = (
+                self._metadata.feature_prefix +
+               "_" +
+               name.strip() +
+               (postfix if postfix is not None else "")
+        )
+
+        # --------------------------------------------------------
+        # 2. Duplicate protection: Prevent accidental overwrite
+        # --------------------------------------------------------
+
+        if (
+            normalized_name in df.columns
+            and not allow_existing
+        ):
+            raise ValueError(
+                f"Feature '{name}' already exists "
+                f"in DataFrame."
+            )
+
+        if (
+            normalized_name in self._generated_features and not allow_existing
+        ):
+            raise ValueError(
+                f"Feature '{name}' has already been "
+                f"generated in this transformation."
+            )
+
+        # --------------------------------------------------------
+        # 3. Convert input into a Series with matching index
+        # --------------------------------------------------------
+
+        if isinstance(values, pd.Series):
+            series = values.reindex(df.index)
+
+        else:
+            values_array = np.asarray(values)
+
+            if len(values_array) != len(df):
+                raise ValueError(
+                    f"Feature '{name}' length "
+                    f"({len(values_array)}) does not match "
+                    f"DataFrame length ({len(df)})."
+                )
+
+            series = pd.Series(
+                values_array,
+                index=df.index,
+                name=name,
+            )
+
+        # --------------------------------------------------------
+        # 4. Ensure numeric values
+        # --------------------------------------------------------
+
+        if not pd.api.types.is_numeric_dtype(series):
+            try:
+                series = pd.to_numeric(
+                    series,
+                    errors="raise",
+                )
+            except Exception as exc:
+                raise TypeError(
+                    f"Feature '{name}' must contain "
+                    f"numeric values."
+                ) from exc
+
+        # --------------------------------------------------------
+        # 5. Replace +/- infinity with NaN
+        # --------------------------------------------------------
+
+        series = series.replace(
+            [np.inf, -np.inf],
+            np.nan,
+        )
+
+        # --------------------------------------------------------
+        # 6. Choose dtype automatically
+        # --------------------------------------------------------
+
+        if dtype is None:
+            if (
+                pd.api.types.is_bool_dtype(series)
+                or pd.api.types.is_integer_dtype(series)
+            ):
+                dtype = self.int_dtype
+            else:
+                dtype = self.float_dtype
+
+        # --------------------------------------------------------
+        # 7. Validate range
+        # --------------------------------------------------------
+
+        if normalized and valid_range is None:
+            valid_range = (0.0, 1.0)
+
+        if valid_range is not None:
+
+            minimum, maximum = valid_range
+
+            finite_values = series.dropna()
+
+            if not finite_values.empty:
+
+                below_min = (
+                    minimum is not None
+                    and (finite_values < minimum).any()
+                )
+
+                above_max = (
+                    maximum is not None
+                    and (finite_values > maximum).any()
+                )
+
+                if below_min or above_max:
+
+                    observed_min = finite_values.min()
+                    observed_max = finite_values.max()
+
+                    message = (
+                        f"Feature '{name}' is outside "
+                        f"expected range "
+                        f"{valid_range}. "
+                        f"Observed range: "
+                        f"[{observed_min}, {observed_max}]"
+                    )
+
+                    if self.strict_range_validation:
+                        raise ValueError(message)
+
+                    # Non-strict mode:
+                    # clip only when both boundaries are meaningful.
+                    lower = (
+                        minimum
+                        if minimum is not None
+                        else -np.inf
+                    )
+
+                    upper = (
+                        maximum
+                        if maximum is not None
+                        else np.inf
+                    )
+
+                    series = series.clip(
+                        lower=lower,
+                        upper=upper,
+                    )
+
+        # --------------------------------------------------------
+        # 8. Cast to standardized dtype
+        # --------------------------------------------------------
+
+        try:
+            series = series.astype(dtype)
+
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"Unable to cast feature '{name}' "
+                f"to dtype '{dtype}'."
+            ) from exc
+
+        # --------------------------------------------------------
+        # 9. Add feature
+        # --------------------------------------------------------
+
+        df[normalized_name] = series
+
+        # --------------------------------------------------------
+        # 10. Record metadata
+        # --------------------------------------------------------
+
+        if normalized_name not in self._generated_features:
+            self._generated_features.append(normalized_name)
+
 
     def get_feature(
         self,

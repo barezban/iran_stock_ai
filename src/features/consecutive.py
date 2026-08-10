@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from typing import Literal, Optional
+from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -22,8 +22,6 @@ from .base import (
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
-    validate_non_blank,
-    validate_windows,
 )
 
 ###############################################################################
@@ -31,6 +29,11 @@ from .configuration import (
 ###############################################################################
 
 EPS = 1e-10
+
+NumericLike = Union[
+    pd.Series,
+    np.ndarray,
+]
 
 ###############################################################################
 # Configuration
@@ -43,9 +46,10 @@ class ConsecutiveConfig:
     """
 
     enabled: bool = True
-    copy: bool = True
-    fillna: bool = False
-    dtype: str = "float32"
+    copy: bool = False
+    float_dtype: str = ("float32",)
+    int_dtype: str = ("int8",)
+    strict_range_validation: bool = (False,)
 
 
     def __post_init__(self) -> None:
@@ -73,7 +77,23 @@ class ConsecutiveCache:
 class ConsecutiveFeatures(BaseFeatureGenerator):
     """
     Production-quality consecutive feature generator.
-    This class computes multiple groups of consecutive features, including:
+
+    The generated features describe:
+
+    - consecutive higher/lower closes
+    - consecutive higher/lower highs
+    - consecutive higher/lower lows
+    - consecutive higher/lower opens
+    - bullish and bearish candle streaks
+    - directional persistence
+    - recent bullish/bearish proportions
+    - consecutive return direction
+    - sequences of range expansion/contraction
+    - sequences of higher highs + higher lows
+    - sequences of lower highs + lower lows
+
+    All features use only current and historical information.
+    No future information is used.
 
     """
 
@@ -81,18 +101,19 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             self,
             config: ConsecutiveConfig | None = None,
     ) -> None:
+
         self._config = resolve_feature_config(config, ConsecutiveConfig)
 
         metadata = FeatureMetadata(
-
             name="ConsecutiveFeatures",
             category="consecutive",
             version="1.0.0",
             description="Consecutive feature generator.",
-            feature_prefix="Cons",
+            feature_prefix="CONS",
             tags=[
                 "consecutive",
             ],
+            feature_names=[]
         )
         
         super().__init__(
@@ -110,19 +131,23 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
 
-        if not self.enabled:
+        if not self._config.enabled:
             return df
+
+        data = df.copy() if self._config.copy else df
+
+        # Reset metadata for this transformation.
+        self._reset_feature_tracking()
 
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        self._consecutive_features(df)
+        data = self._consecutive_features(data)
 
-        # if self._config.fillna:
-        #     df[self.generated_features] = self._fill_missing(df[self.generated_features])
+        self._finalize_feature_tracking()
 
-        return df
+        return data
 
     ###############################################################################
     # Cache Builder
@@ -156,20 +181,30 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     @staticmethod
     def _consecutive_count(condition: pd.Series) -> pd.Series:
         """
-        Compute the length of the current consecutive run
-        where `condition` is True.
+        Count consecutive True observations.
 
         Example
         -------
-        condition:
-        F T T F T T T
+        False, True, True, False, True
 
-        output:
-        0 1 2 0 1 2 3
+        becomes
+
+        0, 1, 2, 0, 1
+
+        Fully vectorized using pandas groupby/cumsum.
         """
 
+        condition = condition.fillna(False).astype(bool)
+
         groups = (~condition).cumsum()
-        return condition.groupby(groups).cumsum().astype(np.int16)
+
+        result = (
+            condition.astype(np.int32)
+            .groupby(groups)
+            .cumsum()
+        )
+
+        return result
 
     ####################################################################
     # Consecutive Features: 22
@@ -178,248 +213,608 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     def _consecutive_features(
         self,
         df: pd.DataFrame,
-    ) -> None:
+    ) -> pd.DataFrame:
 
-        close = df[CLOSE]
-        open_ = df[OPEN]
-        high = df[HIGH]
-        low = df[LOW]
+        o = df[OPEN].astype("float64")
+        h = df[HIGH].astype("float64")
+        l = df[LOW].astype("float64")
+        c = df[CLOSE].astype("float64")
 
-        body = close - open_
-        body_abs = abs(body)
-        rng = high - low
-        upper_shadow = high - np.maximum(open_, close)
-        lower_shadow = np.minimum(open_, close) - low
-        upper_ratio = upper_shadow / (rng + EPS)
-        lower_ratio = lower_shadow / (rng + EPS)
-        marubozu_score = (
-            1.0 - (upper_shadow + lower_shadow) / (rng + EPS)
-        ).clip(0.0, 1.0)
+        # =========================================================
+        # Previous values
+        # ==========================================================
 
-        ################################################################
-        # Price Direction
-        ################################################################
+        prev_o = o.shift(1)
+        prev_h = h.shift(1)
+        prev_l = l.shift(1)
+        prev_c = c.shift(1)
 
-        higher_close = close > close.shift(1)
-        lower_close = close < close.shift(1)
+        # ==========================================================
+        # 1. Higher / lower close sequences
+        # ==========================================================
 
-        higher_open = open_ > open_.shift(1)
-        lower_open = open_ < open_.shift(1)
+        higher_close = c > prev_c
+        lower_close = c < prev_c
+        equal_close = c == prev_c
 
-        higher_high = high > high.shift(1)
-        lower_high = high < high.shift(1)
-
-        higher_low = low > low.shift(1)
-        lower_low = low < low.shift(1)
-
-        ################################################################
-        # Basic Streaks: 8
-        ################################################################
-
-        self.add_feature(
-            df=df,
-            name="HigherCloseStreak",
-            values= self._consecutive_count(higher_close)
+        self._add_feature(
+            df,
+            "HigherClose",
+            higher_close.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="LowerCloseStreak",
-            values= self._consecutive_count(lower_close)
+        self._add_feature(
+            df,
+            "LowerClose",
+            lower_close.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="HigherOpenStreak",
-            values= self._consecutive_count(higher_open)
+        self._add_feature(
+            df,
+            "EqualClose",
+            equal_close.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="LowerOpenStreak",
-            values= self._consecutive_count(lower_open)
+        self._add_feature(
+            df,
+            "HigherCloseStreak",
+            self._consecutive_count(higher_close),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="HigherHighStreak",
-            values= self._consecutive_count(higher_high)
+        self._add_feature(
+            df,
+            "LowerCloseStreak",
+            self._consecutive_count(lower_close),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="LowerHighStreak",
-            values= self._consecutive_count(lower_high)
+        # ==========================================================
+        # 2. Higher / lower high sequences
+        # ==========================================================
+
+        higher_high = h > prev_h
+        lower_high = h < prev_h
+
+        self._add_feature(
+            df,
+            "HigherHigh",
+            higher_high.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="HigherLowStreak",
-            values= self._consecutive_count(higher_low)
+        self._add_feature(
+            df,
+            "LowerHigh",
+            lower_high.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="LowerLowStreak",
-            values= self._consecutive_count(lower_low)
+        self._add_feature(
+            df,
+            "HigherHighStreak",
+            self._consecutive_count(higher_high),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        ################################################################
-        # Bull / Bear Candles: 2
-        ################################################################
-
-        bullish = body > 0
-        bearish = body < 0
-
-        self.add_feature(
-            df=df,
-            name="BullishStreak",
-            values= self._consecutive_count(bullish)
+        self._add_feature(
+            df,
+            "LowerHighStreak",
+            self._consecutive_count(lower_high),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="BearishStreak",
-            values= self._consecutive_count(bearish)
+        # ==========================================================
+        # 3. Higher / lower low sequences
+        # ==========================================================
+
+        higher_low = l > prev_l
+        lower_low = l < prev_l
+
+        self._add_feature(
+            df,
+            "HigherLow",
+            higher_low.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        ################################################################
-        # Larger Bodies: 2
-        ################################################################
-
-        larger_body = body_abs > body_abs.shift(1)
-        smaller_body = body_abs < body_abs.shift(1)
-
-        self.add_feature(
-            df=df,
-            name="GrowingBodyStreak",
-            values= self._consecutive_count(larger_body)
+        self._add_feature(
+            df,
+            "LowerLow",
+            lower_low.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="ShrinkingBodyStreak",
-            values= self._consecutive_count(smaller_body)
+        self._add_feature(
+            df,
+            "HigherLowStreak",
+            self._consecutive_count(higher_low),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        ################################################################
-        # Range Expansion: 2
-        ################################################################
-
-        expanding = rng > rng.shift(1)
-        contracting = rng < rng.shift(1)
-
-        self.add_feature(
-            df=df,
-            name="ExpandingRangeStreak",
-            values= self._consecutive_count(expanding)
+        self._add_feature(
+            df,
+            "LowerLowStreak",
+            self._consecutive_count(lower_low),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="ContractingRangeStreak",
-            values= self._consecutive_count(contracting)
+        # ==========================================================
+        # 4. Higher / lower open sequences
+        # ==========================================================
+
+        higher_open = o > prev_o
+        lower_open = o < prev_o
+
+        self._add_feature(
+            df,
+            "HigherOpenStreak",
+            self._consecutive_count(higher_open),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        ################################################################
-        # Breakout Sequence: 2
-        ################################################################
-
-        breakout = high > high.shift(1).rolling(5).max()
-
-        breakdown = low < low.shift(1).rolling(5).min()
-
-        self.add_feature(
-            df=df,
-            name="BreakoutStreak",
-            values= self._consecutive_count(breakout.fillna(False))
+        self._add_feature(
+            df,
+            "LowerOpenStreak",
+            self._consecutive_count(lower_open),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="BreakdownStreak",
-            values= self._consecutive_count(breakdown.fillna(False))
+        # ==========================================================
+        # 5. Bullish / bearish candle streak
+        # ==========================================================
+
+        bullish = c > o
+        bearish = c < o
+
+        bullish_streak = self._consecutive_count(bullish)
+        bearish_streak = self._consecutive_count(bearish)
+
+        self._add_feature(
+            df,
+            "BullishStreak",
+            bullish_streak,
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        ################################################################
-        # Strong Trend: 2
-        ################################################################
-
-        trend_up = higher_high & higher_low & higher_close
-
-        trend_down = lower_high & lower_low & lower_close
-
-        self.add_feature(
-            df=df,
-            name="TrendUpStreak",
-            values= self._consecutive_count(trend_up.fillna(False))
+        self._add_feature(
+            df,
+            "BearishStreak",
+            bearish_streak,
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        self.add_feature(
-            df=df,
-            name="TrendDownStreak",
-            values= self._consecutive_count(trend_down.fillna(False))
+        # ==========================================================
+        # 6. Net directional streak
+        #
+        # Positive = bullish streak
+        # Negative = bearish streak
+        # ==========================================================
+
+        signed_streak = bullish_streak - bearish_streak
+
+        self._add_feature(
+            df,
+            "SignedCandleStreak",
+            signed_streak,
+            dtype="int16",
         )
 
-        ################################################################
-        # Momentum Persistence: 2
-        ################################################################
+        # ==========================================================
+        # 7. Market structure sequence
+        #
+        # Higher high + higher low:
+        # classical short-term rising structure
+        #
+        # Lower high + lower low:
+        # classical falling structure
+        # ==========================================================
 
-        positive_return = close.pct_change() > 0
-        negative_return = close.pct_change() < 0
+        rising_structure = higher_high & higher_low
 
-        self.add_feature(
-            df=df,
-            name="PositiveReturnStreak",
-            values= self._consecutive_count(positive_return.fillna(False))
+        falling_structure = lower_high & lower_low
+
+        self._add_feature(
+            df,
+            "RisingStructure",
+            rising_structure.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="NegativeReturnStreak",
-            values= self._consecutive_count(negative_return.fillna(False))
+        self._add_feature(
+            df,
+            "FallingStructure",
+            falling_structure.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        ################################################################
-        # Consecutive Marubozu: 1
-        ################################################################
-
-        marubozu = marubozu_score > 0.85
-
-        self.add_feature(
-            df=df,
-            name="MarubozuStreak",
-            values= self._consecutive_count(marubozu.fillna(False))
+        self._add_feature(
+            df,
+            "RisingStructureStreak",
+            self._consecutive_count(rising_structure),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        ################################################################
-        # Consecutive Large Bodies: 1
-        ################################################################
-
-        large_body = body_abs > body_abs.rolling(20).mean()
-
-        self.add_feature(
-            df=df,
-            name="LargeBodyStreak",
-            values= self._consecutive_count(large_body.fillna(False))
+        self._add_feature(
+            df,
+            "FallingStructureStreak",
+            self._consecutive_count(falling_structure),
+            dtype="int16",
+            valid_range=(0, None),
         )
 
-        ################################################################
-        # Consecutive Long Upper Wick: 2
-        ################################################################
+        # ==========================================================
+        # 8. Close + high directional agreement
+        # ==========================================================
 
-        long_upper = upper_ratio > 0.6
+        bullish_confirmation = higher_close & higher_high
 
-        long_lower = lower_ratio > 0.6
+        bearish_confirmation = lower_close & lower_low
 
-        self.add_feature(
-            df=df,
-            name="LongUpperShadowStreak",
-            values= self._consecutive_count(long_upper.fillna(False))
+        self._add_feature(
+            df,
+            "BullishPriceConfirmation",
+            bullish_confirmation.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
 
-        self.add_feature(
-            df=df,
-            name="LongLowerShadowStreak",
-            values= self._consecutive_count(long_lower.fillna(False))
+        self._add_feature(
+            df,
+            "BearishPriceConfirmation",
+            bearish_confirmation.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
         )
+
+        # ==========================================================
+        # 9. Close return
+        # ==========================================================
+
+        close_return = c / prev_c.replace(0, np.nan) - 1.0
+
+        positive_return = close_return > 0
+        negative_return = close_return < 0
+
+        self._add_feature(
+            df,
+            "PositiveReturnStreak",
+            self._consecutive_count(positive_return),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        self._add_feature(
+            df,
+            "NegativeReturnStreak",
+            self._consecutive_count(negative_return),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        # ==========================================================
+        # 10. Recent directional proportions
+        #
+        # These often contain more information than the raw streak.
+        # ==========================================================
+
+        bullish_float = bullish.astype("float64")
+        bearish_float = bearish.astype("float64")
+
+        higher_close_float = higher_close.astype("float64")
+        lower_close_float = lower_close.astype("float64")
+
+        for window in (3, 5, 10):
+            self._add_feature(
+                df,
+                f"BullishFraction{window}",
+                bullish_float.rolling(
+                    window=window,
+                    min_periods=1,
+                ).mean(),
+                normalized=True,
+            )
+
+            self._add_feature(
+                df,
+                f"BearishFraction{window}",
+                bearish_float.rolling(
+                    window=window,
+                    min_periods=1,
+                ).mean(),
+                normalized=True,
+            )
+
+            self._add_feature(
+                df,
+                f"HigherCloseFraction{window}",
+                higher_close_float.rolling(
+                    window=window,
+                    min_periods=1,
+                ).mean(),
+                normalized=True,
+            )
+
+            self._add_feature(
+                df,
+                f"LowerCloseFraction{window}",
+                lower_close_float.rolling(
+                    window=window,
+                    min_periods=1,
+                ).mean(),
+                normalized=True,
+            )
+
+        # ==========================================================
+        # 11. Directional balance
+        #
+        # Range:
+        # -1 = fully bearish
+        # +1 = fully bullish
+        # ==========================================================
+
+        for window in (3, 5, 10):
+            bullish_count = bullish_float.rolling(
+                window=window,
+                min_periods=1,
+            ).sum()
+
+            bearish_count = bearish_float.rolling(
+                window=window,
+                min_periods=1,
+            ).sum()
+
+            available = bullish_float.rolling(
+                window=window,
+                min_periods=1,
+            ).count()
+
+            balance = (bullish_count - bearish_count) / available.replace(0, np.nan)
+
+            self._add_feature(
+                df,
+                f"DirectionalBalance{window}",
+                balance,
+                valid_range=(-1.0, 1.0),
+            )
+
+        # ==========================================================
+        # 12. Return sign persistence
+        #
+        # Measures how often consecutive returns keep the same sign.
+        # ==========================================================
+
+        return_sign = np.sign(close_return)
+
+        same_return_direction = (return_sign != 0) & (
+            return_sign == return_sign.shift(1)
+        )
+
+        self._add_feature(
+            df,
+            "ReturnDirectionPersistence",
+            same_return_direction.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
+        )
+
+        for window in (5, 10):
+            persistence = (
+                same_return_direction.astype(float)
+                .rolling(
+                    window=window,
+                    min_periods=2,
+                )
+                .mean()
+            )
+
+            self._add_feature(
+                df,
+                f"ReturnDirectionPersistence{window}",
+                persistence,
+                normalized=True,
+            )
+
+        # ==========================================================
+        # 13. Candle body direction persistence
+        # ==========================================================
+
+        candle_direction = pd.Series(
+            np.sign(c - o),
+            index=df.index,
+            dtype="float64",
+        )
+
+        same_candle_direction = (candle_direction != 0) & (
+            candle_direction == candle_direction.shift(1)
+        )
+
+        self._add_feature(
+            df,
+            "SameCandleDirection",
+            same_candle_direction.astype(np.int8),
+            dtype="int8",
+            valid_range=(0, 1),
+        )
+
+        # ==========================================================
+        # 14. Range expansion / contraction streak
+        #
+        # Detailed expansion features come in Iteration 7,
+        # but simple sequence information belongs here.
+        # ==========================================================
+
+        candle_range = h - l
+        prev_range = candle_range.shift(1)
+
+        expanding_range = candle_range > prev_range
+
+        contracting_range = candle_range < prev_range
+
+        self._add_feature(
+            df,
+            "RangeExpansionStreak",
+            self._consecutive_count(expanding_range),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        self._add_feature(
+            df,
+            "RangeContractionStreak",
+            self._consecutive_count(contracting_range),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        # ==========================================================
+        # 15. Body expansion / contraction streak
+        # ==========================================================
+
+        abs_body = (c - o).abs()
+        prev_abs_body = abs_body.shift(1)
+
+        expanding_body = abs_body > prev_abs_body
+
+        contracting_body = abs_body < prev_abs_body
+
+        self._add_feature(
+            df,
+            "BodyExpansionStreak",
+            self._consecutive_count(expanding_body),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        self._add_feature(
+            df,
+            "BodyContractionStreak",
+            self._consecutive_count(contracting_body),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        # ==========================================================
+        # 16. Consecutive closes above previous midpoint
+        # ==========================================================
+
+        prev_midpoint = (prev_h + prev_l) / 2.0
+
+        close_above_prev_mid = c > prev_midpoint
+
+        close_below_prev_mid = c < prev_midpoint
+
+        self._add_feature(
+            df,
+            "CloseAbovePrevMidStreak",
+            self._consecutive_count(close_above_prev_mid),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        self._add_feature(
+            df,
+            "CloseBelowPrevMidStreak",
+            self._consecutive_count(close_below_prev_mid),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        # ==========================================================
+        # 17. Higher close + bullish candle sequence
+        # ==========================================================
+
+        strong_up_sequence = higher_close & bullish
+
+        strong_down_sequence = lower_close & bearish
+
+        self._add_feature(
+            df,
+            "StrongUpSequenceStreak",
+            self._consecutive_count(strong_up_sequence),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        self._add_feature(
+            df,
+            "StrongDownSequenceStreak",
+            self._consecutive_count(strong_down_sequence),
+            dtype="int16",
+            valid_range=(0, None),
+        )
+
+        # ==========================================================
+        # 18. Monotonic close sequence over fixed windows
+        #
+        # 1 means every close within the trailing window increased
+        # or decreased sequentially.
+        # ==========================================================
+
+        for window in (3, 5):
+            required_moves = window - 1
+
+            higher_count = (
+                higher_close.astype(int)
+                .rolling(
+                    required_moves,
+                    min_periods=required_moves,
+                )
+                .sum()
+            )
+
+            lower_count = (
+                lower_close.astype(int)
+                .rolling(
+                    required_moves,
+                    min_periods=required_moves,
+                )
+                .sum()
+            )
+
+            monotonic_up = higher_count == required_moves
+
+            monotonic_down = lower_count == required_moves
+
+            self._add_feature(
+                df,
+                f"MonotonicUp{window}",
+                monotonic_up.astype(np.int8),
+                dtype="int8",
+                valid_range=(0, 1),
+            )
+
+            self._add_feature(
+                df,
+                f"MonotonicDown{window}",
+                monotonic_down.astype(np.int8),
+                dtype="int8",
+                valid_range=(0, 1),
+            )
+
+        return df
+
+
