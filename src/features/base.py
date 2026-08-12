@@ -558,7 +558,9 @@ class BaseFeatureGenerator(
         name: str,
         postfix: str | None = None
     ) -> pd.Series:
-        """Get one feature ."""
+        """
+        Get one feature .
+        """
         
         normalized_name = self._metadata.feature_prefix + "_" + name.strip() + (postfix if postfix is not None else "")
 
@@ -576,7 +578,9 @@ class BaseFeatureGenerator(
             names: list[str],
             postfixes: list[str] | None = None
     ) -> pd.DataFrame:
-        """Get a batch of feature ."""
+        """
+        Get a batch of feature .
+        """
 
         normalized_names = [(
             self._metadata.feature_prefix
