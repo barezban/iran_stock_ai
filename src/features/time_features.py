@@ -37,6 +37,7 @@ import pandas as pd
 from config.constants import JALALI_DATE_COLUMN
 
 from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
+
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
@@ -65,9 +66,10 @@ class TimeFeaturesConfig:
     """Configuration for TimeFeatures."""
 
     enabled: bool = True
-    copy: bool = True
-    fillna: bool = False
-    dtype: str = "float32"
+    copy: bool = False
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
+    strict_range_validation: bool = False
 
     ###########################################################################
     # Date column
@@ -79,10 +81,6 @@ class TimeFeaturesConfig:
     # Feature groups
     ###########################################################################
 
-    include_calendar: bool = True
-    include_cyclical: bool = True
-    include_history: bool = True
-    include_seasonality: bool = True
     trading_days_per_year: int = 245
 
     ###############################################################################
@@ -218,38 +216,36 @@ class TimeFeatures(BaseFeatureGenerator):
         Generate all Time features.
         """
         
-        if not self.enabled:
+        if not self._config.enabled:
             return df
 
         self._validate(df)
 
-        cache = self._build_cache(df)
+        source_columns = tuple(df.columns)
+
+        data = self.prepare_frame(df, context)
+
+        cache = self._build_cache(data)
 
         ###########################################################################
         # Feature generation iterations
         ###########################################################################
 
-        if self._config.include_calendar:
-            self._calendar_features(df, cache)
+        data = self._calendar_features(data, cache)
+        self.flush_feature_batch(data, continue_batch=True)
 
-        if self._config.include_cyclical:
-            self._cyclical_features(df, cache)
+        data = self._cyclical_features(data, cache)
+        self.flush_feature_batch(data, continue_batch=True)
 
-        if self._config.include_history:
-            self._history_features(df, cache)
+        data = self._history_features(data, cache)
+        self.flush_feature_batch(data, continue_batch=True)
 
-        if self._config.include_seasonality:
-            self._seasonality_features(df, cache)
+        data = self._seasonality_features(data, cache)
+        self.flush_feature_batch(data, continue_batch=True)
 
-        self._time_intelligence(df, cache)
+        data = self._time_intelligence(data, cache)
 
-        if self._config.fillna:
-            df[self.feature_names] = df[self.feature_names].replace(
-                [np.inf, -np.inf],
-                np.nan
-            )
-
-        return df
+        return self.finalize_frame(data, source_columns)
 
     ###############################################################################
     # Validation
@@ -282,19 +278,10 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
     ) -> TimeCache:
+
         column = self._config.date_column
 
         date = df[column].astype("string")
-
-        ###########################################################################
-        # Fast extraction
-        ###########################################################################
-
-        year = date.str[:4].astype(np.int16)
-
-        month = date.str[5:7].astype(np.int8)
-
-        day = date.str[8:10].astype(np.int8)
 
         ###########################################################################
         # Parse only once
@@ -303,16 +290,27 @@ class TimeFeatures(BaseFeatureGenerator):
         jalali = date.map(self._parse_jalali)
 
         ###########################################################################
+        # Fast extraction
+        ###########################################################################
+
+        year = jalali.map(lambda jdate: jdate.year).astype("int16")
+
+        month = jalali.map(lambda jdate: jdate.month).astype("int8")
+
+        day = jalali.map(lambda jdate: jdate.day).astype("int8")
+
+
+        ###########################################################################
         # Calendar fields
         ###########################################################################
 
-        weekday = jalali.map(lambda d: d.weekday()).astype(np.int8)
+        weekday = jalali.map(lambda jdate: jdate.weekday()).astype("int8")
 
-        day_of_year = jalali.map(lambda d: d.timetuple().tm_yday).astype(np.int16)
+        day_of_year = jalali.map(lambda jdate: jdate.timetuple().tm_yday).astype("int16")
 
-        week_of_year = (((day_of_year - 1) // 7) + 1).astype(np.int8)
+        week_of_year = day_of_year.map(lambda d: ((d - 1) // 7) + 1).astype("int8")
 
-        quarter = (((month - 1) // 3) + 1).astype(np.int8)
+        quarter = month.map(lambda m: ((m - 1) // 3) + 1).int("int8")
 
         ###########################################################################
         # Flags
@@ -332,14 +330,12 @@ class TimeFeatures(BaseFeatureGenerator):
         # Trading index
         ###########################################################################
 
-        trading_day_index = np.arange(
+        trading_day_index = pd.Series(np.arange(
             len(df),
             dtype=np.int32,
-        )
+        ), index = df.index)
 
-        days_in_month = month.map(lambda m: jdatetime.j_days_in_month[m - 1]).astype(
-            np.int8
-        )
+        days_in_month = month.map(lambda m: jdatetime.j_days_in_month[m - 1]).astype("int8")
 
         ###############################################################################
         # Days in Jalali year
@@ -437,8 +433,8 @@ class TimeFeatures(BaseFeatureGenerator):
         angle = 2.0 * np.pi * values.astype(np.float32) / period
 
         return (
-            np.sin(angle).astype(np.float32),
-            np.cos(angle).astype(np.float32),
+            pd.Series(np.sin(angle).astype(np.float32)),
+            pd.Series(np.cos(angle).astype(np.float32)),
         )
 
     ###############################################################################
@@ -450,7 +446,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: TimeCache,
-    ) -> None:
+    ) -> pd.DataFrame:
         """
         Generate Jalali calendar features.
 
@@ -479,30 +475,33 @@ class TimeFeatures(BaseFeatureGenerator):
         # Year
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliYear",
-            values=cache.year.astype(np.int8),
+            values=cache.year,
+            dtype=np.int16,
         )
 
         ###########################################################################
         # Month
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliMonth",
-            values=cache.month.astype(np.int8),
+            values=cache.month,
+            dtype=np.int8,
         )
 
         ###########################################################################
         # Day of month
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliDayOfMonth",
-            values=cache.day.astype(np.int8),
+            values=cache.day,
+            dtype = np.int8,
         )
 
         ###########################################################################
@@ -513,41 +512,47 @@ class TimeFeatures(BaseFeatureGenerator):
         # Friday = 6
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliDayOfWeek",
-            values=cache.weekday.astype(np.int8),
+            values=cache.weekday,
+            dtype=np.int8,
         )
 
         ###########################################################################
         # Week of year
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliWeekOfYear",
-            values=cache.week_of_year.astype(np.int8),
+            values=cache.week_of_year,
+            dtype=np.int8,
         )
 
         ###########################################################################
         # Month start
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="IsMonthStart",
-            values=cache.is_month_start.astype(np.int8),
+            values=cache.is_month_start,
+            dtype=np.int8,
         )
 
         ###########################################################################
         # Month end
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="IsMonthEnd",
-            values=cache.is_month_end.astype(np.int8),
+            values=cache.is_month_end,
+            dtype=np.int8,
         )
+
+        return df
 
     ###############################################################################
     # Iteration 3
@@ -558,7 +563,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: TimeCache,
-    ) -> None:
+    ) -> pd.DataFrame:
         """
         Generate cyclical calendar encodings.
 
@@ -592,16 +597,18 @@ class TimeFeatures(BaseFeatureGenerator):
             JALALI_MONTHS,
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliMonthSin",
             values=month_sin,
+            valid_range=(-1.0, 1.0)
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliMonthCos",
             values=month_cos,
+            valid_range=(-1.0, 1.0)
         )
 
         ###########################################################################
@@ -613,17 +620,21 @@ class TimeFeatures(BaseFeatureGenerator):
             JALALI_WEEKDAYS,
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliWeekdaySin",
             values=weekday_sin,
+            valid_range=(-1.0, 1.0)
         )
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="JalaliWeekdayCos",
             values=weekday_cos,
+            valid_range=(-1.0, 1.0)
         )
+
+        return df
 
     ###############################################################################
     # Iteration 4
@@ -634,7 +645,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: TimeCache,
-    ) -> None:
+    ) -> pd.DataFrame:
         """
         Generate trading-history features.
 
@@ -659,26 +670,28 @@ class TimeFeatures(BaseFeatureGenerator):
         # Trading Day Index
         ###########################################################################
 
-        trading_index = cache.trading_day_index.astype(np.int32)
+        trading_index = cache.trading_day_index
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="TradingDayIndex",
             values=trading_index,
+            dtype=np.int32,
         )
 
         ###########################################################################
         # Trading Progress
         ###########################################################################
 
-        total_days = max(len(df) - 1, 1)
+        total_days = float(max(len(df) - 1, 1))
 
         progress = trading_index.astype(np.float32) / total_days
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="TradingProgress",
             values=progress.astype(np.float32),
+            dtype=np.float32,
         )
 
         ###########################################################################
@@ -687,7 +700,7 @@ class TimeFeatures(BaseFeatureGenerator):
 
         centered_progress = 2.0 * progress - 1.0
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="TradingProgressCentered",
             values=centered_progress.astype(np.float32),
@@ -701,11 +714,13 @@ class TimeFeatures(BaseFeatureGenerator):
 
         years = trading_index.astype(np.float32) / self._config.trading_days_per_year
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="YearsSinceListing",
             values=years.astype(np.float32),
         )
+
+        return df
 
     ###############################################################################
     # Iteration 5
@@ -716,7 +731,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: TimeCache,
-    ) -> None:
+    ) -> pd.DataFrame:
         """
         Generate Jalali seasonality features.
 
@@ -738,20 +753,22 @@ class TimeFeatures(BaseFeatureGenerator):
         # Quarter start
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="IsQuarterStart",
-            values=cache.is_quarter_start.astype(np.int8),
+            values=cache.is_quarter_start,
+            dtype=np.int8,
         )
 
         ###########################################################################
         # Quarter end
         ###########################################################################
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="IsQuarterEnd",
-            values=cache.is_quarter_end.astype(np.int8),
+            values=cache.is_quarter_end,
+            dtype=np.int8,
         )
 
         ###########################################################################
@@ -766,11 +783,14 @@ class TimeFeatures(BaseFeatureGenerator):
 
         near_end = cache.day > (days_in_month - window)
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="NearMonthBoundary",
-            values=(near_start | near_end).astype(np.int8),
+            values=(near_start | near_end),
+            dtype=np.int8,
         )
+
+        return df
 
     ###############################################################################
     # Iteration 6
@@ -781,7 +801,7 @@ class TimeFeatures(BaseFeatureGenerator):
         self,
         df: pd.DataFrame,
         cache: TimeCache,
-    ) -> None:
+    ) -> pd.DataFrame:
         """
         Construct high-level temporal intelligence features.
 
@@ -802,16 +822,17 @@ class TimeFeatures(BaseFeatureGenerator):
         # 1. Monthly Cycle Progress
         ###########################################################################
 
-        monthly_progress = (cache.day.astype(np.float32) - 1.0) / (
+        monthly_progress = pd.Series((cache.day.astype(np.float32) - 1.0) / (
             cache.days_in_month.astype(np.float32) - 1.0 + EPS
-        )
+        ))
 
         monthly_progress = monthly_progress.clip(0.0, 1.0)
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="MonthlyCycleProgress",
-            values=monthly_progress.astype(np.float32),
+            values=monthly_progress,
+            dtype=np.float32,
         )
 
         ###########################################################################
@@ -824,7 +845,7 @@ class TimeFeatures(BaseFeatureGenerator):
 
         quarter_progress = quarter_progress.clip(0.0, 1.0)
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="QuarterCycleProgress",
             values=quarter_progress.astype(np.float32),
@@ -834,30 +855,30 @@ class TimeFeatures(BaseFeatureGenerator):
         # 3. Year Cycle Progress
         ###########################################################################
 
-        year_progress = (cache.day_of_year.astype(np.float32) - 1.0) / 365.0
+        year_progress = pd.Series((cache.day_of_year.astype(np.float32) - 1.0) / 365.0)
 
         year_progress = year_progress.clip(0.0, 1.0)
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="YearCycleProgress",
-            values=year_progress.astype(np.float32),
+            values=year_progress,
+            dtype=np.float32,
         )
 
         ###########################################################################
         # 4. Trading Lifecycle
         ###########################################################################
 
-        df = self.flush_feature_batch(df, continue_batch=True)
-
         lifecycle = 2.0 * self.get_feature(df, "TradingProgress") - 1.0
 
         lifecycle = lifecycle.clip(-1.0, 1.0)
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="TradingLifecycle",
-            values=lifecycle.astype(np.float32),
+            values=lifecycle,
+            dtype=np.float32,
         )
 
         ###########################################################################
@@ -882,8 +903,10 @@ class TimeFeatures(BaseFeatureGenerator):
 
         transition = np.maximum(transition, is_quarter_end.astype(np.float32))
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="SeasonalTransitionScore",
             values=transition.astype(np.float32),
         )
+
+        return df

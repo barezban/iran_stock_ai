@@ -69,8 +69,8 @@ class VolumeConfig:
     """
     enabled: bool = True
     copy: bool = False
-    float_dtype: str = ("float32",)
-    int_dtype: str = ("int8",)
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
     strict_range_validation: bool = False
 
     volume_z_window: tuple[int, ...] = (5, 10, 20)
@@ -174,7 +174,6 @@ class VolumeFeatures(BaseFeatureGenerator):
             description="Volume and money-flow feature generator.",
             feature_prefix= "Volume",
             tags=("volume", "liquidity", "money_flow"),
-            feature_names = []
         )
 
         super().__init__(
@@ -198,10 +197,9 @@ class VolumeFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        data = df.copy() if self._config.copy else df
+        source_columns = tuple(df.columns)
 
-        # Reset metadata for this transformation.
-        self._reset_feature_tracking()
+        data = self.prepare_frame(df, context)
 
         cache = self._build_cache(data)
 
@@ -210,20 +208,23 @@ class VolumeFeatures(BaseFeatureGenerator):
         ###################################################################
 
         data = self._classical_indicators(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._relative_volume(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._price_volume_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._volume_trend_features(data, cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._money_flow_intelligence(data, cache)
+        data = self._money_flow_intelligence(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._volume_intelligence(data)
 
-        self._finalize_feature_tracking()
-
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation
@@ -274,7 +275,7 @@ class VolumeFeatures(BaseFeatureGenerator):
     ###########################################################################
 
     @staticmethod
-    def rolling_zscore(
+    def _rolling_zscore(
         series: pd.Series,
         window: int,
     ) -> pd.Series:
@@ -292,10 +293,10 @@ class VolumeFeatures(BaseFeatureGenerator):
             min_periods=window,
         ).std()
 
-        return (series - mean) / (std + EPS)
+        return ((series - mean) / (std + EPS)).astype(np.float32)
 
     @staticmethod
-    def rolling_slope(
+    def _rolling_slope(
         series: pd.Series,
         window: int,
     ) -> pd.Series:
@@ -357,7 +358,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         )
 
     @staticmethod
-    def rolling_percentile(
+    def _rolling_percentile(
         series: pd.Series,
         window: int,
     ) -> pd.Series:
@@ -648,14 +649,14 @@ class VolumeFeatures(BaseFeatureGenerator):
             self._add_feature(
                 df=df,
                 name="VolumeZScore",
-                values=self.rolling_zscore(volume, window),
+                values=self._rolling_zscore(volume, window),
                 postfix=str(window)
             )
 
             self._add_feature(
                 df=df,
                 name="LogVolumeZScore",
-                values=self.rolling_zscore(log_volume, window),
+                values=self._rolling_zscore(log_volume, window),
                 postfix=str(window)
             )
 
@@ -668,7 +669,7 @@ class VolumeFeatures(BaseFeatureGenerator):
             self._add_feature(
                 df=df,
                 name="VolumePercentile",
-                values=self.rolling_percentile(volume, window),
+                values=self._rolling_percentile(volume, window),
                 postfix=str(window),
                 normalized=True,
                 valid_range=(0.0, 1.0),
@@ -1394,7 +1395,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # 1. Raw rolling volume slope
         # =================================================================
 
-        volume_slope = self.rolling_slope(
+        volume_slope = self._rolling_slope(
             volume,
             trend_window,
         )
@@ -1653,7 +1654,7 @@ class VolumeFeatures(BaseFeatureGenerator):
 
         log_volume = pd.Series(np.log1p(volume))
 
-        log_volume_slope = self.rolling_slope(
+        log_volume_slope = self._rolling_slope(
             log_volume,
             trend_window,
         )
@@ -1670,7 +1671,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # Trend of normalized participation rather than raw volume.
         # =================================================================
 
-        relative_volume_slope = self.rolling_slope(
+        relative_volume_slope = self._rolling_slope(
             relative_volume_20,
             trend_window,
         )
@@ -1702,7 +1703,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # Percentile of normalized slope over trailing 20 sessions.
         # =================================================================
 
-        volume_trend_percentile = self.rolling_percentile(
+        volume_trend_percentile = self._rolling_percentile(
             normalized_slope,
             20,
         )
@@ -1725,7 +1726,6 @@ class VolumeFeatures(BaseFeatureGenerator):
     def _money_flow_intelligence(
         self,
         df: pd.DataFrame,
-        cache: VolumeCache,
     ) -> pd.DataFrame:
         """
         Generate high-level money-flow intelligence features.
@@ -1858,7 +1858,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # comparison. Z-scoring solves that problem.
         # =================================================================
 
-        obv_zscore_20 = self.rolling_zscore(
+        obv_zscore_20 = self._rolling_zscore(
             obv,
             20,
         ).clip(-4.0, 4.0)
@@ -1873,7 +1873,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # 4. AD rolling z-score
         # =================================================================
 
-        ad_zscore_20 = self.rolling_zscore(
+        ad_zscore_20 = self._rolling_zscore(
             ad,
             20,
         ).clip(-4.0, 4.0)
@@ -1888,7 +1888,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # 5. OBV slope
         # =================================================================
 
-        obv_slope_10 = self.rolling_slope(
+        obv_slope_10 = self._rolling_slope(
             obv,
             10,
         )
@@ -1903,7 +1903,7 @@ class VolumeFeatures(BaseFeatureGenerator):
         # 6. AD slope
         # =================================================================
 
-        ad_slope_10 = self.rolling_slope(
+        ad_slope_10 = self._rolling_slope(
             ad,
             10,
         )
@@ -2326,16 +2326,6 @@ class VolumeFeatures(BaseFeatureGenerator):
             "VolumeConfirmationScore",
         ).astype("float64")
 
-        accumulation_pressure = self.get_feature(
-            df,
-            "AccumulationPressure",
-        ).astype("float64")
-
-        distribution_pressure = self.get_feature(
-            df,
-            "DistributionPressure",
-        ).astype("float64")
-
         net_pressure = self.get_feature(
             df,
             "NetPressure",
@@ -2378,11 +2368,6 @@ class VolumeFeatures(BaseFeatureGenerator):
         expansion_persistence = self.get_feature(
             df,
             "VolumeExpansionPersistence",
-        ).astype("float64")
-
-        relative_volume_slope = self.get_feature(
-            df,
-            "RelativeVolumeSlope",
         ).astype("float64")
 
         # =================================================================

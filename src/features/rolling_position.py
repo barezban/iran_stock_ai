@@ -22,8 +22,6 @@ from .base import (
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
-    validate_non_blank,
-    validate_windows,
 )
 
 ###############################################################################
@@ -44,8 +42,8 @@ class RollingPositionConfig:
 
     enabled: bool = True
     copy: bool = False
-    float_dtype: str = ("float32",)
-    int_dtype: str = ("int8",)
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
     strict_range_validation: bool = False
 
     ###########################################################################
@@ -145,7 +143,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             tags=[
                 "rolling-position",
             ],
-            feature_names=[]
         )
         
         super().__init__(
@@ -166,22 +163,20 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        data = df.copy() if self._config.copy else df
+        source_columns = tuple(df.columns)
 
-        # Reset metadata for this transformation.
-        self._reset_feature_tracking()
+        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
         data = self._rolling_position_features(data)
+        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._inclusive_rolling_position_features(data)
 
-        self._finalize_feature_tracking()
-
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation

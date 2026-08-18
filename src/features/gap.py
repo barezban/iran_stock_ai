@@ -13,6 +13,7 @@ from config.constants import (
     LOW,
     CLOSE,
 )
+
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -47,8 +48,8 @@ class GapConfig:
 
     enabled: bool = True
     copy: bool = False
-    float_dtype: str = ("float32",)
-    int_dtype: str = ("int8",)
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
     strict_range_validation: bool = False
 
     def __post_init__(self) -> None:
@@ -115,7 +116,6 @@ class GapFeatures(BaseFeatureGenerator):
             tags=[
                 "gap feature",
             ],
-            feature_names=[]
         )
         
         super().__init__(
@@ -136,10 +136,9 @@ class GapFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        data = df.copy() if self._config.copy else df
+        source_columns = tuple(df.columns)
 
-        # Reset metadata for this transformation.
-        self._reset_feature_tracking()
+        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation
@@ -147,9 +146,7 @@ class GapFeatures(BaseFeatureGenerator):
 
         data = self._gap_features(data)
 
-        self._finalize_feature_tracking()
-
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation

@@ -9,8 +9,6 @@ from typing import Any, Self, List, Optional, Union
 
 import pandas as pd
 import numpy as np
-from anaconda_navigator.utils.attribution import configuration
-from pandas.api.types import is_float_dtype, pandas_dtype
 
 
 from src.core.stage import PipelineStage
@@ -35,8 +33,6 @@ class FeatureMetadata:
     feature_prefix: str = ""
     dependencies: Sequence[str] = ()
     tags: Sequence[str] = ()
-    feature_names: List[str] = field(default_factory=list)
-    
 
     def __post_init__(self) -> None:
         name = self.name.strip()
@@ -193,15 +189,34 @@ class BaseFeatureGenerator(
             raise TypeError("metadata must be FeatureMetadata.")
 
         self._metadata = metadata
-
+        
+        self._configuration = configuration
+        
         self._generated_features: list[str] = []
+        
+        self._feature_batches: dict[int, dict[str, pd.Series]] = {}
+        self._active_batch_frame_id: int | None = None
+        self.batch_feature_assembly = True
+        
+        configured_enabled = getattr(configuration, "enabled", True)
+        if not isinstance(configured_enabled, bool):
+            raise TypeError("Feature configuration enabled must be boolean.")
+
+        self.copy_input = bool(getattr(configuration, "copy", True))
+        
+        configured_output_dtype = getattr(
+            configuration,
+            "dtype",
+            getattr(configuration, "float_dtype", None),
+        )
         
         configured_float_dtype= getattr(configuration, "float_dtype", "float32")
         configured_int_dtype= getattr(configuration, "int_dtype", "int8")
         strict_range_validation= getattr(configuration, "strict_range_validation", False)
 
-        self.float_dtype = configured_float_dtype
-        self.int_dtype = configured_int_dtype
+        self.float_dtype = self._normalize_dtype(configured_float_dtype)
+        self.int_dtype = self._normalize_dtype(configured_int_dtype)
+        self.output_dtype = self._normalize_dtype(configured_output_dtype)
         self.strict_range_validation = strict_range_validation
 
         identity_config: dict[str, object] = {
@@ -226,8 +241,20 @@ class BaseFeatureGenerator(
         return self._metadata
 
     @property
+    def enabled(self) -> bool:
+        return bool(getattr(self._configuration, "enabled", True))
+
+    @property
     def category(self) -> str:
         return self._metadata.category
+
+    @property
+    def generated_features(self) -> list[str]:
+        return self._generated_features
+
+    @generated_features.setter
+    def generated_features(self, value: Sequence[str]) -> None:
+        self._generated_features = list(value)
 
     @abstractmethod
     def transform(
@@ -269,6 +296,24 @@ class BaseFeatureGenerator(
             raise TypeError("context must be FeatureContext.")
 
     @staticmethod
+    def _normalize_dtype(dtype: object) -> object:
+        if isinstance(dtype, tuple) and len(dtype) == 1:
+            return dtype[0]
+        return dtype
+
+    def _feature_column_name(
+        self,
+        name: str,
+        postfix: str | None = None,
+    ) -> str:
+        clean_name = name.strip()
+        suffix = postfix if postfix is not None else ""
+        prefix = self._metadata.feature_prefix
+        if prefix:
+            return f"{prefix}_{clean_name}{suffix}"
+        return f"{clean_name}{suffix}"
+
+    @staticmethod
     def _validate_frame_contract(df: pd.DataFrame) -> None:
         if not isinstance(df, pd.DataFrame):
             raise TypeError("Feature generators require a pandas DataFrame.")
@@ -282,22 +327,75 @@ class BaseFeatureGenerator(
     # Transformation lifecycle
     # ==========================================================
 
-    def _reset_feature_tracking(self) -> None:
-        """
-        Reset generated-feature metadata before each transform.
-        """
+    def prepare_frame(
+        self,
+        df: pd.DataFrame,
+        context: FeatureContext | None = None,
+    ) -> pd.DataFrame:
+        """Return a frame suitable for feature insertion under pipeline ownership."""
+        self._validate_frame_contract(df)
 
-        self._generated_features = []
-        self._metadata.feature_names = []
+        # Reset transformation-local feature metadata
+        self._generated_features.clear()
 
-    def _finalize_feature_tracking(self) -> None:
-        """
-        Commit generated feature names to metadata.
-        """
+        if context is not None and not isinstance(context, FeatureContext):
+            raise TypeError("context must be FeatureContext when provided.")
+        if context is not None and context._pipeline_owns_dataframe:
+            return df
+        return df.copy(deep=self.copy_input)
 
-        self._metadata.feature_names = (
-            self._generated_features.copy()
-        )
+    def begin_feature_batch(self, df: pd.DataFrame) -> None:
+        """Begin buffering generated feature columns for one target frame."""
+        self._validate_frame_contract(df)
+
+        # Reset any stale batch state
+        self._feature_batches.clear()
+
+        frame_id = id(df)
+        self._active_batch_frame_id = frame_id
+        self._feature_batches[frame_id] = {}
+
+    def discard_feature_batch(self, df: pd.DataFrame | None = None) -> None:
+        """Discard buffered feature columns after a failed transform."""
+        if df is not None:
+            self._feature_batches.pop(id(df), None)
+            if self._active_batch_frame_id == id(df):
+                self._active_batch_frame_id = None
+            return
+        self._feature_batches.clear()
+        self._active_batch_frame_id = None
+
+    def flush_feature_batch(
+        self,
+        df: pd.DataFrame,
+        *,
+        continue_batch: bool = False,
+    ) -> pd.DataFrame:
+        """Append buffered columns to ``df`` in one concat operation."""
+        frame_id = id(df)
+        batch = self._feature_batches.pop(frame_id, {})
+        if batch:
+            df = pd.concat([df, pd.DataFrame(batch, index=df.index)], axis=1)
+        if continue_batch:
+            self._active_batch_frame_id = id(df)
+            self._feature_batches[id(df)] = {}
+        elif self._active_batch_frame_id == frame_id:
+            self._active_batch_frame_id = None
+        return df
+
+    def finalize_frame(
+        self,
+        df: pd.DataFrame,
+        source_columns: Sequence[str] | None = None,
+    ) -> pd.DataFrame:
+        """Flush pending feature columns and finalize feature metadata."""
+        df = self.flush_feature_batch(df)
+        if source_columns is not None:
+            self._generated_features = [
+                column for column in df.columns if column not in set(source_columns)
+            ]
+
+        return df
 
     # ==========================================================
     # Central feature creation
@@ -376,12 +474,7 @@ class BaseFeatureGenerator(
                 "Feature name must be a non-empty string."
             )
 
-        normalized_name = (
-                self._metadata.feature_prefix +
-               "_" +
-               name.strip() +
-               (postfix if postfix is not None else "")
-        )
+        normalized_name = self._feature_column_name(name, postfix)
 
         # --------------------------------------------------------
         # 2. Duplicate protection: Prevent accidental overwrite
@@ -394,6 +487,22 @@ class BaseFeatureGenerator(
             raise ValueError(
                 f"Feature '{name}' already exists "
                 f"in DataFrame."
+            )
+
+        batch = (
+            self._feature_batches.get(id(df))
+            if self._active_batch_frame_id == id(df)
+            else None
+        )
+
+        if (
+            batch is not None
+            and normalized_name in batch
+            and not allow_existing
+        ):
+            raise ValueError(
+                f"Feature '{name}' has already been "
+                f"generated in this transformation."
             )
 
         if (
@@ -412,6 +521,8 @@ class BaseFeatureGenerator(
             series = values.reindex(df.index)
 
         else:
+            if isinstance(values, tuple) and len(values) == 1:
+                values = values[0]
             values_array = np.asarray(values)
 
             if len(values_array) != len(df):
@@ -457,7 +568,9 @@ class BaseFeatureGenerator(
         # --------------------------------------------------------
 
         if dtype is None:
-            if (
+            if not self._metadata.feature_prefix:
+                dtype = series.dtype
+            elif (
                 pd.api.types.is_bool_dtype(series)
                 or pd.api.types.is_integer_dtype(series)
             ):
@@ -542,7 +655,10 @@ class BaseFeatureGenerator(
         # 9. Add feature
         # --------------------------------------------------------
 
-        df[normalized_name] = series
+        if batch is not None:
+            batch[normalized_name] = series
+        else:
+            df[normalized_name] = series
 
         # --------------------------------------------------------
         # 10. Record metadata
@@ -562,12 +678,24 @@ class BaseFeatureGenerator(
         Get one feature .
         """
         
-        normalized_name = self._metadata.feature_prefix + "_" + name.strip() + (postfix if postfix is not None else "")
+        normalized_name = self._feature_column_name(name, postfix)
 
         if not normalized_name:
             raise ValueError(f"Feature {name} cannot be blank.")
 
         if normalized_name not in df.columns:
+            batch = (
+                self._feature_batches.get(id(df))
+                if self._active_batch_frame_id == id(df)
+                else None
+            )
+            if batch is not None and normalized_name in batch:
+                return batch[normalized_name]
+            fallback_name = f"{name.strip()}{postfix if postfix is not None else ''}"
+            if fallback_name in df.columns:
+                return df[fallback_name]
+            if batch is not None and fallback_name in batch:
+                return batch[fallback_name]
             raise ValueError(f"Feature column {name} doesn't exist.")
 
         return df[normalized_name]
@@ -582,18 +710,37 @@ class BaseFeatureGenerator(
         Get a batch of feature .
         """
 
-        normalized_names = [(
-            self._metadata.feature_prefix
-            + "_"
-            + name.strip()
-            + (postfixes[i] if postfixes is not None else "")
-        ) for i, name in enumerate(names)]
+        if (postfixes is not None) & (len(names) != len(postfixes)):
+            raise ValueError("Number of names and postfixes do not match.")
+
+        normalized_names = [
+            self._feature_column_name(
+                name,
+                postfixes[i] if postfixes is not None else None,
+            )
+            for i, name in enumerate(names)
+        ]
 
         if not normalized_names:
             raise ValueError("Features cannot be blank.")
 
-        if not all(col in df.columns for col in normalized_names):
+        missing = [column for column in normalized_names if column not in df.columns]
+        batch = (
+            self._feature_batches.get(id(df))
+            if self._active_batch_frame_id == id(df)
+            else None
+        )
+        if batch is None and missing:
             raise ValueError("One of feature column doesn't exist.")
+        if batch is not None:
+            unavailable = [column for column in missing if column not in batch]
+            if unavailable:
+                raise ValueError("One of feature column doesn't exist.")
+            columns = {
+                column: df[column] if column in df.columns else batch[column]
+                for column in normalized_names
+            }
+            return pd.DataFrame(columns, index=df.index)
 
         return df[normalized_names]
 

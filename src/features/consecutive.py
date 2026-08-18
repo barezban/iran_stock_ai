@@ -47,9 +47,9 @@ class ConsecutiveConfig:
 
     enabled: bool = True
     copy: bool = False
-    float_dtype: str = ("float32",)
-    int_dtype: str = ("int8",)
-    strict_range_validation: bool = (False,)
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
+    strict_range_validation: bool = False
 
 
     def __post_init__(self) -> None:
@@ -113,7 +113,6 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             tags=[
                 "consecutive",
             ],
-            feature_names=[]
         )
         
         super().__init__(
@@ -134,10 +133,9 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        data = df.copy() if self._config.copy else df
+        source_columns = tuple(df.columns)
 
-        # Reset metadata for this transformation.
-        self._reset_feature_tracking()
+        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation iterations
@@ -145,9 +143,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         data = self._consecutive_features(data)
 
-        self._finalize_feature_tracking()
-
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###############################################################################
     # Cache Builder

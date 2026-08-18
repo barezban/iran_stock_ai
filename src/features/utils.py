@@ -6,137 +6,408 @@ import pandas as pd
 
 EPS = 1e-12
 
+###########################################################################
+# General Rolling Utilities
+###########################################################################
 
-@dataclass(slots=True)
-class RollingRegressionResult:
-    """
-    Result of a rolling linear regression.
-
-    Attributes
-    ----------
-    slope
-        Raw regression slope.
-
-    normalized_slope
-        Slope divided by the rolling mean level.
-
-    r2
-        Coefficient of determination.
-
-    intercept
-        Regression intercept.
-    """
-
-    slope: pd.Series
-
-    normalized_slope: pd.Series
-
-    r2: pd.Series
-
-    intercept: pd.Series
-
-@staticmethod
-def rolling_regression(
+def rolling_zscore(
     series: pd.Series,
     window: int,
-) -> RollingRegressionResult:
+) -> pd.Series:
     """
-    Compute rolling linear regression statistics.
+    Causal rolling z-score.
+    """
 
-    Parameters
-    ----------
-    series : pd.Series
+    mean = series.rolling(
+        window,
+        min_periods=window,
+    ).mean()
 
-    window : int
+    std = series.rolling(
+        window,
+        min_periods=window,
+    ).std()
 
-    Returns
-    -------
-    RollingRegressionResult
+    return (series - mean) / (std + EPS)
 
-    Notes
-    -----
-    Computes
 
-    • slope
+def rolling_position(
+    series: pd.Series,
+    window: int,
+    *,
+    min_periods: int | None = None,
+) -> pd.Series:
+    """
+    Position of current value within its trailing rolling range.
 
-    • normalized slope
+    Returns approximately [0, 1].
+    """
 
-    • intercept
+    minimum_periods = window if min_periods is None else min_periods
 
-    • R²
+    rolling = series.rolling(
+        window=window,
+        min_periods=minimum_periods,
+    )
 
-    using a single rolling pass.
+    low = rolling.min()
+    high = rolling.max()
+
+    return (series - low) / (high - low + EPS)
+
+
+def rolling_percentile(
+    series: pd.Series,
+    window: int,
+) -> pd.Series:
+    """
+    Percentile rank of the current observation in its trailing window.
+
+    Result
+    ------
+    Values are approximately in [0, 1].
+    """
+
+    return series.rolling(
+        window=window,
+        min_periods=window,
+    ).rank(
+        method="average",
+        pct=True,
+    )
+
+
+def rolling_slope(
+    series: pd.Series,
+    window: int,
+) -> pd.Series:
+    """
+    Rolling least-squares slope.
+
+    The method is scale preserving; later volume-trend features
+    should normalize the resulting slope before exposing it as a
+    cross-stock ML feature.
+    """
+
+    if window < 2:
+        raise ValueError("Rolling slope window must be >= 2.")
+
+    x = np.arange(
+        window,
+        dtype=np.float64,
+    )
+
+    x_centered = x - x.mean()
+
+    denominator = np.dot(
+        x_centered,
+        x_centered,
+    )
+
+    def calculate(
+        values: np.ndarray,
+    ) -> float:
+        if np.isnan(values).any():
+            return np.nan
+
+        y = np.asarray(
+            values,
+            dtype=np.float64,
+        )
+
+        y_centered = y - y.mean()
+
+        return float(
+            np.dot(
+                x_centered,
+                y_centered,
+            )
+            / denominator
+        )
+
+    return series.rolling(
+        window=window,
+        min_periods=window,
+    ).apply(
+        calculate,
+        raw=True,
+    )
+
+
+def rolling_r2(
+    series: pd.Series,
+    window: int,
+) -> pd.Series:
+    """
+    Rolling linear regression coefficient of determination.
     """
 
     x = np.arange(window, dtype=np.float64)
 
-    x_mean = x.mean()
+    def calc(y):
+        y = np.asarray(y, dtype=np.float64)
 
-    x_center = x - x_mean
+        if np.any(np.isnan(y)):
+            return np.nan
 
-    denominator = np.sum(x_center ** 2)
+        coef = np.polyfit(x, y, 1)
 
-    n = len(series)
+        pred = coef[0] * x + coef[1]
 
-    slope = np.full(n, np.nan, dtype=np.float32)
+        ss_res = np.sum((y - pred) ** 2)
 
-    normalized = np.full(n, np.nan, dtype=np.float32)
-
-    intercept = np.full(n, np.nan, dtype=np.float32)
-
-    r2 = np.full(n, np.nan, dtype=np.float32)
-
-    values = series.to_numpy(dtype=np.float64)
-
-    for i in range(window - 1, n):
-
-        y = values[i - window + 1:i + 1]
-
-        if np.isnan(y).any():
-            continue
-
-        y_mean = y.mean()
-
-        y_center = y - y_mean
-
-        m = np.sum(x_center * y_center) / denominator
-
-        b = y_mean - m * x_mean
-
-        prediction = m * x + b
-
-        ss_res = np.sum((y - prediction) ** 2)
-
-        ss_tot = np.sum((y - y_mean) ** 2)
+        ss_tot = np.sum((y - y.mean()) ** 2)
 
         if ss_tot < EPS:
-            score = np.nan
-        else:
-            score = 1.0 - ss_res / ss_tot
+            return np.nan
 
-        slope[i] = m
+        return 1.0 - ss_res / ss_tot
 
-        intercept[i] = b
+    return (
+        series.rolling(window, min_periods=window)
+        .apply(calc, raw=True)
+        .astype(np.float32)
+    )
 
-        normalized[i] = m / (y_mean + EPS)
+def consecutive_true_count(
+    condition: pd.Series,
+) -> pd.Series:
+    """
+    Current run length of consecutive True values.
 
-        r2[i] = score
+    Example
+    -------
+    False, True, True, False, True
+    ->
+    0, 1, 2, 0, 1
+    """
 
-    return RollingRegressionResult(
-        slope=pd.Series(
-            slope,
-            index=series.index,
+    boolean = (
+        condition
+        .fillna(False)
+        .astype(bool)
+    )
+
+    groups = (
+        ~boolean
+    ).cumsum()
+
+    return boolean.groupby(groups).cumsum()
+
+###########################################################################
+# Scaling Utilities
+###########################################################################
+
+def safe_ratio(
+    numerator: pd.Series,
+    denominator: pd.Series,
+) -> pd.Series:
+    """
+    Numerically stable ratio.
+    """
+
+    return numerator / (
+        denominator
+        + EPS
+    )
+
+def signed_tanh(
+    series: pd.Series,
+    scale: float = 1.0,
+) -> pd.Series:
+    """
+    Robustly compress an unbounded signed feature into [-1, 1].
+    """
+
+    if scale <= 0:
+        raise ValueError(
+            "scale must be > 0."
+        )
+
+    return pd.Series(
+        np.tanh(
+            series / scale
         ),
-        normalized_slope=pd.Series(
-            normalized,
-            index=series.index,
+        index=series.index,
+    )
+
+def squash_signed(
+    series: pd.Series | np.ndarray,
+    scale: float,
+) -> pd.Series | np.ndarray:
+    """
+    Smoothly compress a signed continuous quantity into [-1, 1].
+    """
+
+    return np.tanh(
+            series * scale
+        )
+
+def clip01(
+    series: pd.Series,
+) -> pd.Series:
+    """
+    Clip continuous score to [0, 1].
+    """
+
+    return series.clip(
+        lower=0.0,
+        upper=1.0,
+    )
+
+def center_oscillator(
+    series: pd.Series,
+    midpoint: float = 50.0,
+    half_range: float = 50.0,
+) -> pd.Series:
+    """
+    Convert bounded oscillator to approximately [-1, 1].
+
+    Example
+    -------
+    RSI:
+        0   -> -1
+        50  ->  0
+        100 -> +1
+    """
+
+    if half_range <= 0:
+        raise ValueError(
+            "half_range must be > 0."
+        )
+
+    return ((series - midpoint) / half_range).clip(
+        -1.0,
+        1.0,
+    )
+
+def relative_difference(
+    left: pd.Series,
+    right: pd.Series,
+    reference: pd.Series,
+) -> pd.Series:
+    """
+    Scale-independent signed difference.
+
+    Returns
+    -------
+    (left - right) / |reference|
+    """
+
+    return (
+        (left - right)
+        /
+        (reference.abs() + EPS)
+    )
+
+def bars_since(
+    event: pd.Series,
+) -> pd.Series:
+    """
+    Number of bars since the most recent True event.
+
+    Current event -> 0.
+
+    Before the first event -> NaN.
+    """
+
+    boolean = (
+        event
+        .fillna(False)
+        .astype(bool)
+    )
+
+    positions = np.arange(
+        len(boolean),
+        dtype=np.float64,
+    )
+
+    last_event = pd.Series(
+        np.where(
+            boolean.to_numpy(),
+            positions,
+            np.nan,
         ),
-        r2=pd.Series(
-            r2,
-            index=series.index,
-        ),
-        intercept=pd.Series(
-            intercept,
-            index=series.index,
-        ),
+        index=boolean.index,
+    ).ffill()
+
+    return (
+        pd.Series(
+            positions,
+            index=boolean.index,
+        )
+        - last_event
+    )
+
+def cross_above(
+    left: pd.Series,
+    right: pd.Series,
+) -> pd.Series:
+    """
+    True only on the bar where left crosses above right.
+    """
+
+    return (
+        (left > right)
+        &
+        (left.shift(1) <= right.shift(1))
+    )
+
+def cross_below(
+    left: pd.Series,
+    right: pd.Series,
+) -> pd.Series:
+    """
+    True only on the bar where left crosses below right.
+    """
+
+    return (
+        (left < right)
+        &
+        (left.shift(1) >= right.shift(1))
+    )
+######################################################################
+
+def normalize_trend_series(
+    series: pd.Series,
+    window: int,
+) -> pd.Series:
+    """
+    Robustly normalize a rolling trend series.
+
+    Normalization is based on the trailing mean absolute magnitude rather than
+    global statistics, so only information available at the current candle is
+    used.
+
+    Parameters
+    ----------
+    series:
+        Trend or slope series.
+
+    window:
+        Trailing normalization window.
+
+    Returns
+    -------
+    pandas.Series
+        Approximately scale-independent trend series.
+    """
+
+    scale = (
+        series
+        .abs()
+        .rolling(
+            window=window,
+            min_periods=window,
+        )
+        .mean()
+    )
+
+    return (
+        series
+        /
+        (
+            scale
+            + EPS
+        )
     )

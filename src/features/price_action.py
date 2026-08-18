@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from typing import Optional, Union
 
@@ -46,9 +46,9 @@ class PriceActionConfig:
     """
     enabled: bool = True
     copy: bool = True
-    float_dtype: str = ("float32",)
-    int_dtype: str = ("int8",)
-    strict_range_validation: bool = (False,)
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
+    strict_range_validation: bool = False
 
     ###########################################################################
     # Thresholds
@@ -105,8 +105,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
                 "price",
                 "candlestick",
                 "geometry",
-            ],
-            feature_names=[]
+            ]
         )
         
         super().__init__(
@@ -127,12 +126,11 @@ class PriceActionFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        data = df.copy() if self._config.copy else df
+        self._validate(df)
 
-        self._validate(data)
+        source_columns = tuple(df.columns)
 
-        # Reset metadata for this transformation.
-        self._reset_feature_tracking()
+        data = self.prepare_frame(df, context)
 
         #######################################################################
         # Feature generation
@@ -140,9 +138,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         data = self._candle_geometry(data)
 
-        self._finalize_feature_tracking()
-
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation
