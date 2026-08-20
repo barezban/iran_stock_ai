@@ -36,13 +36,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from numpy.typing import NDArray
-
-from config.constants import (
-    HIGH,
-    LOW,
-    CLOSE,
-)
 
 from .base import (
     BaseFeatureGenerator,
@@ -3319,7 +3312,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 1. Bars Since Bullish TK Cross
         ###########################################################################
 
-        bars_since_tk_bullish = utils.bars_since(tk_bullish_cross)
+        bars_since_tk_bullish = utils.bars_since_event(tk_bullish_cross)
 
         self._add_feature(
             df=df,
@@ -3332,7 +3325,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 2. Bars Since Bearish TK Cross
         ###########################################################################
 
-        bars_since_tk_bearish = utils.bars_since(tk_bearish_cross)
+        bars_since_tk_bearish = utils.bars_since_event(tk_bearish_cross)
 
         self._add_feature(
             df=df,
@@ -3347,7 +3340,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         any_tk_cross = tk_bullish_cross | tk_bearish_cross
 
-        bars_since_tk_cross = utils.bars_since(any_tk_cross)
+        bars_since_tk_cross = utils.bars_since_event(any_tk_cross)
 
         self._add_feature(
             df=df,
@@ -3365,7 +3358,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 4. Bars Since Bullish Kumo Breakout
         ###########################################################################
 
-        bars_since_bullish_breakout = utils.bars_since(bullish_kumo_breakout)
+        bars_since_bullish_breakout = utils.bars_since_event(bullish_kumo_breakout)
 
         self._add_feature(
             df=df,
@@ -3378,7 +3371,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 5. Bars Since Bearish Kumo Breakout
         ###########################################################################
 
-        bars_since_bearish_breakout = utils.bars_since(bearish_kumo_breakout)
+        bars_since_bearish_breakout = utils.bars_since_event(bearish_kumo_breakout)
 
         self._add_feature(
             df=df,
@@ -3393,7 +3386,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         any_kumo_breakout = bullish_kumo_breakout | bearish_kumo_breakout
 
-        bars_since_kumo_breakout = utils.bars_since(any_kumo_breakout)
+        bars_since_kumo_breakout = utils.bars_since_event(any_kumo_breakout)
 
         self._add_feature(
             df=df,
@@ -3411,7 +3404,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 7. Bars Since Bullish Cloud Twist
         ###########################################################################
 
-        bars_since_bullish_twist = utils.bars_since(bullish_cloud_twist)
+        bars_since_bullish_twist = utils.bars_since_event(bullish_cloud_twist)
 
         self._add_feature(
             df=df,
@@ -3424,7 +3417,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 8. Bars Since Bearish Cloud Twist
         ###########################################################################
 
-        bars_since_bearish_twist = utils.bars_since(bearish_cloud_twist)
+        bars_since_bearish_twist = utils.bars_since_event(bearish_cloud_twist)
 
         self._add_feature(
             df=df,
@@ -3439,7 +3432,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         any_cloud_twist = bullish_cloud_twist | bearish_cloud_twist
 
-        bars_since_cloud_twist = utils.bars_since(any_cloud_twist)
+        bars_since_cloud_twist = utils.bars_since_event(any_cloud_twist)
 
         self._add_feature(
             df=df,

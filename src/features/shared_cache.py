@@ -33,19 +33,21 @@ class SharedFeatureCache:
     high: pd.Series
     low: pd.Series
     close: pd.Series
-    volume: pd.Series | None = None
+    volume: pd.Series
 
-    previous_open: pd.Series | None = None
-    previous_high: pd.Series | None = None
-    previous_low: pd.Series | None = None
-    previous_close: pd.Series | None = None
+    safe_close: pd.Series
 
-    returns: pd.Series | None = None
-    log_returns: pd.Series | None = None
+    previous_open: pd.Series
+    previous_high: pd.Series
+    previous_low: pd.Series
+    previous_close: pd.Series
 
-    true_range: pd.Series | None = None
+    returns: pd.Series
+    log_returns: pd.Series
 
-    typical_price: pd.Series | None = None
+    true_range: pd.Series
+
+    typical_price: pd.Series
 
 @dataclass(frozen=True, slots=True)
 class SharedFeatureCacheEntry:
@@ -129,11 +131,13 @@ def clear_shared_feature_cache(context: FeatureContext) -> None:
 def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     """Build reusable source and derived OHLCV series."""
 
-    open_ = df[OPEN].astype("float64")
-    high = df[HIGH].astype("float64")
-    low = df[LOW].astype("float64")
-    close = df[CLOSE].astype("float64")
-    volume = df[VOLUME].astype("float64") if VOLUME in df else None
+    open_ = df[OPEN].astype(np.float64, copy=False)
+    high = df[HIGH].astype(np.float64, copy=False)
+    low = df[LOW].astype(np.float64, copy=False)
+    close = df[CLOSE].astype(np.float64, copy=False)
+    volume = df[VOLUME].astype(np.float64, copy=False)
+
+    safe_close = close.replace(0, np.nan)
 
     previous_open = open_.shift(1)
     previous_high = high.shift(1)
@@ -141,7 +145,12 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     previous_close = close.shift(1)
 
     returns = close.pct_change()
-    log_returns = pd.Series(np.log(close.pct_change()), index=df.index)
+
+    log_returns = pd.Series(
+        np.log(close.pct_change()),
+        index=df.index
+    )
+
     true_range = pd.concat(
         [
             high - low,
@@ -159,6 +168,7 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
         low=low,
         close=close,
         volume=volume,
+        safe_close=safe_close,
         previous_open=previous_open,
         previous_high=previous_high,
         previous_low=previous_low,

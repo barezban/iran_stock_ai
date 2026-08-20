@@ -32,13 +32,6 @@ import numpy as np
 import pandas as pd
 import pandas_ta as ta
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
-
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -50,11 +43,9 @@ from .configuration import (
     validate_common_config,
 )
 
-from .utils import (
-    rolling_zscore, 
-    rolling_percentile, 
-    rolling_slope,
-)
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
+import utils
 
 ###############################################################################
 # Constants
@@ -98,22 +89,11 @@ class VolatilityCache:
     Frequently used cached series.
     """
 
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
-
-    prev_close: pd.Series
-
-    returns: pd.Series
-    log_returns: pd.Series
-
     log_hl: pd.Series
     log_co: pd.Series
     log_ho: pd.Series
     log_lo: pd.Series
 
-    true_range: pd.Series
     intraday_range: pd.Series
     relative_range: pd.Series
 
@@ -136,10 +116,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
         feature_metadata = FeatureMetadata(
             name="VolatilityFeatures",
             category="volatility",
-            version="1.0.0",
             description="Volatility and volatility-regime feature generator.",
             feature_prefix="VOLA",
-            tags=("price", "volatility", "risk"),
         )
 
         super().__init__(
@@ -167,19 +145,21 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
-        cache = self._build_cache(data)
+        external_cache = get_shared_feature_cache(data, context)
+
+        internal_cache = self._build_cache(data, external_cache)
 
         ###################################################################
         # Feature generation
         ###################################################################
 
-        data = self._core_volatility_estimators(data, cache)
+        data = self._core_volatility_estimators(data, external_cache, internal_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._volatility_regime_features(data, cache)
+        data = self._volatility_regime_features(data, external_cache, internal_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._volatility_dynamics(data, cache)
+        data = self._volatility_dynamics(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
         data = self._volatility_intelligence(data)
@@ -195,48 +175,25 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _validate(
         df: pd.DataFrame,
     ) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
+        pass
 
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
-
-    ###########################################################################
+    #####################################################
     # Cache Builder
     ###########################################################################
 
     @staticmethod
     def _build_cache(
         df: pd.DataFrame,
+        external_cache: SharedFeatureCache
     ) -> VolatilityCache:
         """
         Build reusable intermediate volatility series.
         """
         
-        open_ = df[OPEN].astype(np.float64, copy=False)
-        high = df[HIGH].astype(np.float64, copy=False)
-        low = df[LOW].astype(np.float64, copy=False)
-        close = df[CLOSE].astype(np.float64, copy=False)
-
-        prev_close = close.shift(1)
-
-        # ---------------------------------------------------------------------
-        # Returns
-        # ---------------------------------------------------------------------
-
-        returns = close.pct_change(
-            fill_method=None,
-        )
-
-        log_returns = np.log(
-            close / prev_close
-        )
+        open_ = external_cache.open
+        high = external_cache.high
+        low = external_cache.low
+        close = external_cache.close
 
         # ---------------------------------------------------------------------
         # OHLC logarithmic components
@@ -245,50 +202,27 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Rogers-Satchell and related estimators in Iteration 2.
         # ---------------------------------------------------------------------
 
-        log_hl = np.log(
+        log_hl = pd.Series(np.log(
             high / low
-        )
+        ))
 
-        log_co = np.log(
+        log_co = pd.Series(np.log(
             close / open_
-        )
+        ))
 
-        log_ho = np.log(
+        log_ho = pd.Series(np.log(
             high / open_
-        )
+        ))
 
-        log_lo = np.log(
+        log_lo = pd.Series(np.log(
             low / open_
-        )
+        ))
 
         # ---------------------------------------------------------------------
         # True range
         # ---------------------------------------------------------------------
 
         intraday_range = high - low
-
-        tr_components = pd.concat(
-            (
-                intraday_range,
-                (high - prev_close).abs(),
-                (low - prev_close).abs(),
-            ),
-            axis=1,
-        )
-
-        true_range = tr_components.max(
-            axis=1,
-            skipna=True,
-        )
-
-        # On the first observation there is no previous close. The normal
-        # definition therefore reduces naturally to High - Low.
-        first_valid = prev_close.isna()
-
-        true_range = true_range.where(
-            ~first_valid,
-            intraday_range,
-        )
 
         relative_range = (
             intraday_range
@@ -297,18 +231,10 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
 
         return VolatilityCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-            prev_close=prev_close,
-            returns=returns,
-            log_returns=log_returns,
             log_hl=log_hl,
             log_co=log_co,
             log_ho=log_ho,
             log_lo=log_lo,
-            true_range=true_range,
             intraday_range=intraday_range,
             relative_range=relative_range,
         )
@@ -321,53 +247,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
     # =========================================================================
     # Mathematical utilities
     # =========================================================================
-
-    @staticmethod
-    def _safe_ratio(
-        numerator: pd.Series,
-        denominator: pd.Series,
-    ) -> pd.Series:
-        """
-        Divide two numeric series while avoiding +/- infinity.
-        """
-
-        result = (
-            numerator
-            / (
-                denominator.abs()
-                + EPS
-            )
-        )
-
-        return result.replace(
-            [np.inf, -np.inf],
-            np.nan,
-        )
-
-    @staticmethod
-    def _signed_tanh(
-        values: pd.Series,
-        scale: float = 1.0,
-    ) -> pd.Series:
-        """
-        Map an unbounded signed series smoothly into [-1, 1].
-        """
-
-        if scale <= 0:
-            raise ValueError(
-                "scale must be positive."
-            )
-
-        return pd.Series(
-            np.tanh(
-                values.to_numpy(
-                    dtype=np.float64,
-                    na_value=np.nan,
-                )
-                / scale
-            ),
-            index=values.index,
-        )
 
     @staticmethod
     def _annualization_factor(
@@ -394,7 +273,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _core_volatility_estimators(
         self,
         df: pd.DataFrame,
-        cache: VolatilityCache,
+        external_cache: SharedFeatureCache,
+        internal_cache: VolatilityCache,
     ) -> pd.DataFrame:
         """
         Generate the core volatility estimators.
@@ -441,9 +321,9 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # -------------------------------------------------------------------------
 
         atr = ta.atr(
-            high=cache.high,
-            low=cache.low,
-            close=cache.close,
+            high=external_cache.high,
+            low=external_cache.low,
+            close=external_cache.close,
             length=atr_length,
         )
 
@@ -464,7 +344,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Scale-independent ATR measure.
         # -------------------------------------------------------------------------
 
-        atr_ratio = atr / (cache.close.abs() + EPS)
+        atr_ratio = atr / (external_cache.close.abs() + EPS)
 
         self._add_feature(
             df,
@@ -481,7 +361,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Unlike ATRRatio this represents only the current bar's volatility.
         # -------------------------------------------------------------------------
 
-        true_range_ratio = cache.true_range / (cache.close.abs() + EPS)
+        true_range_ratio = external_cache.true_range / (external_cache.close.abs() + EPS)
 
         self._add_feature(
             df,
@@ -498,7 +378,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # -------------------------------------------------------------------------
 
         realized_vol = (
-            cache.log_returns.rolling(
+            external_cache.log_returns.rolling(
                 window=window,
                 min_periods=window,
             ).std(ddof=1)
@@ -523,7 +403,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # mean(log(H/L)^2) / (4 * log(2))
         # -------------------------------------------------------------------------
 
-        parkinson_variance = cache.log_hl.pow(2).rolling(
+        parkinson_variance = internal_cache.log_hl.pow(2).rolling(
             window=window,
             min_periods=window,
         ).mean() / (4.0 * np.log(2.0))
@@ -551,9 +431,9 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # - (2*log(2)-1) * log(C/O)^2
         # -------------------------------------------------------------------------
 
-        gk_bar_variance = 0.5 * cache.log_hl.pow(2) - (
+        gk_bar_variance = 0.5 * internal_cache.log_hl.pow(2) - (
             2.0 * np.log(2.0) - 1.0
-        ) * cache.log_co.pow(2)
+        ) * internal_cache.log_co.pow(2)
 
         gk_variance = (
             gk_bar_variance.rolling(
@@ -588,11 +468,11 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # log(H/O)*log(H/C) + log(L/O)*log(L/C)
         # -------------------------------------------------------------------------
 
-        log_hc = cache.log_ho - cache.log_co
+        log_hc = internal_cache.log_ho - internal_cache.log_co
 
-        log_lc = cache.log_lo - cache.log_co
+        log_lc = internal_cache.log_lo - internal_cache.log_co
 
-        rs_bar_variance = cache.log_ho * log_hc + cache.log_lo * log_lc
+        rs_bar_variance = internal_cache.log_ho * log_hc + internal_cache.log_lo * log_lc
 
         rs_variance = (
             rs_bar_variance.rolling(
@@ -623,7 +503,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _volatility_regime_features(
         self,
         df: pd.DataFrame,
-        cache: VolatilityCache,
+        external_cache: SharedFeatureCache,
+        internal_cache: VolatilityCache,
     ) -> pd.DataFrame:
         """
         Generate relative-volatility and volatility-regime features.
@@ -722,7 +603,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # 2. Realized-volatility z-score
         # =========================================================================
 
-        vol_zscore = rolling_zscore(
+        vol_zscore = utils.rolling_zscore(
             realized,
             window=medium_window,
         )
@@ -738,7 +619,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # 3. Volatility percentile
         # =========================================================================
 
-        vol_percentile = rolling_percentile(
+        vol_percentile = utils.rolling_percentile(
             realized,
             window=long_window,
         )
@@ -759,12 +640,12 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # volatility. tanh produces a stable bounded score in [-1, +1].
         # =========================================================================
 
-        short_vol = cache.log_returns.rolling(
+        short_vol = external_cache.log_returns.rolling(
             window=short_window,
             min_periods=short_window,
         ).std(ddof=1)
 
-        medium_vol = cache.log_returns.rolling(
+        medium_vol = external_cache.log_returns.rolling(
             window=medium_window,
             min_periods=medium_window,
         ).std(ddof=1)
@@ -879,7 +760,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
     def _volatility_dynamics(
         self,
         df: pd.DataFrame,
-        cache: VolatilityCache,
+        external_cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Generate volatility-dynamics features.
@@ -940,7 +821,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # comparability.
         # =========================================================================
 
-        raw_slope = rolling_slope(
+        raw_slope = utils.rolling_slope(
             realized_vol,
             window=short_window,
         )
@@ -1039,7 +920,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         vol_change = realized_vol.diff()
 
-        vol_direction = np.sign(vol_change)
+        vol_direction = pd.Series(np.sign(vol_change))
 
         current_direction = vol_direction
 
@@ -1100,7 +981,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # downside semivariance over the complete trailing window.
         # =========================================================================
 
-        negative_returns = cache.log_returns.clip(upper=0.0)
+        negative_returns = external_cache.log_returns.clip(upper=0.0)
 
         downside_variance = (
             negative_returns.pow(2)
@@ -1125,7 +1006,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # 6. Upside Volatility
         # =========================================================================
 
-        positive_returns = cache.log_returns.clip(lower=0.0)
+        positive_returns = external_cache.log_returns.clip(lower=0.0)
 
         upside_variance = (
             positive_returns.pow(2)

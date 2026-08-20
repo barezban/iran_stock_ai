@@ -7,12 +7,6 @@ from typing import Optional, Union
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -23,6 +17,8 @@ from .configuration import (
     resolve_feature_config,
     validate_common_config,
 )
+
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
 ###############################################################################
 # Constants
@@ -71,11 +67,6 @@ class PriceActionCache:
     """
     Frequently reused series in PriceActionFeatures.
     """
-
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -126,39 +117,23 @@ class PriceActionFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        self._validate(df)
-
         source_columns = tuple(df.columns)
 
         data = self.prepare_frame(df, context)
+
+        external_cache = get_shared_feature_cache(data, context)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._candle_geometry(data)
+        data = self._candle_geometry(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Validation
     ###########################################################################
-
-    @staticmethod
-    def _validate(
-        df: pd.DataFrame,
-    ) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
 
     ###############################################################################
     # Cache Builder
@@ -169,21 +144,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> PriceActionCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open_ = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return PriceActionCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return PriceActionCache()
 
     ####################################################################
     # Candle Geometry: 26
@@ -192,12 +153,13 @@ class PriceActionFeatures(BaseFeatureGenerator):
     def _candle_geometry(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
 
-        o = df[OPEN].astype("float64")
-        h = df[HIGH].astype("float64")
-        l = df[LOW].astype("float64")  # noqa: E741
-        c = df[CLOSE].astype("float64")
+        o = cache.open
+        h = cache.high
+        l = cache.low  # noqa: E741
+        c = cache.close
 
         ################################################################
         # Basic Geometry
@@ -229,25 +191,29 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="AbsBody",
-            values=abs_body
+            values=abs_body,
+            valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
             name="Range",
-            values=candle_range
+            values=candle_range,
+            valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
             name="UpperShadow",
-            values=upper_shadow
+            values=upper_shadow,
+            valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
             name="LowerShadow",
-            values=lower_shadow
+            values=lower_shadow,
+            valid_range=(0.0, None)
         )
 
         ################################################################
@@ -288,35 +254,40 @@ class PriceActionFeatures(BaseFeatureGenerator):
             df=df,
             name="AbsBodyRatio",
             values=(abs_body / rng),
-            normalized=True
+            normalized=True,
+            valid_range=(0, 1.0),
         )
 
         self._add_feature(
             df=df,
             name="BodyRatio",
             values=(body / rng),
-            normalized=True
+            normalized=True,
+            valid_range=(-1.0, 1.0),
         )
 
         self._add_feature(
             df=df,
             name="UpperShadowRatio",
             values=(upper_shadow / rng),
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         self._add_feature(
             df=df,
             name="LowerShadowRatio",
             values=(lower_shadow / rng),
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         self._add_feature(
             df=df,
             name="ShadowRatio",
             values=total_shadow / rng,
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         ################################################################
@@ -353,21 +324,24 @@ class PriceActionFeatures(BaseFeatureGenerator):
             df=df,
             name="CloseLocation",
             values=(c - l) / rng,
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         self._add_feature(
             df=df,
             name="OpenLocation",
             values=(o - l) / rng,
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         self._add_feature(
             df=df,
             name="BodyCenterLocation",
             values=((o + c) / 2.0 - l) / rng,
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         # ========================================================
@@ -383,6 +357,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
             df,
             "BodyPctClose",
             body / safe_close,
+            valid_range=(0.0, None),
         )
 
         self._add_feature(
@@ -441,7 +416,8 @@ class PriceActionFeatures(BaseFeatureGenerator):
             df=df,
             name="MarubozuScore",
             values=1.0 - (total_shadow / rng),
-            normalized=True
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         ################################################################

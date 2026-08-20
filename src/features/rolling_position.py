@@ -7,12 +7,6 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -23,6 +17,8 @@ from .configuration import (
     resolve_feature_config,
     validate_common_config,
 )
+
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
 ###############################################################################
 # Constants
@@ -68,11 +64,6 @@ class RollingPositionCache:
     """
     Frequently reused series in RollingPositionFeatures.
     """
-
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -137,12 +128,8 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             name="RollingPositionFeatures",
             category="rolling-position ",
-            version="1.0.0",
-            description="Rolling position  feature generator.",
-            feature_prefix="Roll",
-            tags=[
-                "rolling-position",
-            ],
+            description="Rolling position feature generator.",
+            feature_prefix="ROL",
         )
         
         super().__init__(
@@ -167,14 +154,16 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
+        external_cache = get_shared_feature_cache(data, context)
+
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        data = self._rolling_position_features(data)
+        data = self._rolling_position_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._inclusive_rolling_position_features(data)
+        data = self._inclusive_rolling_position_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -186,17 +175,7 @@ class RollingPositionFeatures(BaseFeatureGenerator):
     def _validate(
         df: pd.DataFrame,
     ) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
+        pass
 
     ###############################################################################
     # Cache Builder
@@ -207,21 +186,7 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> RollingPositionCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open_ = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return RollingPositionCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return RollingPositionCache()
 
     ####################################################################
     # Utility Functions
@@ -234,13 +199,12 @@ class RollingPositionFeatures(BaseFeatureGenerator):
     def _rolling_position_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
 
-        close = df[CLOSE].astype("float64")
-        high = df[HIGH].astype("float64")
-        low = df[LOW].astype("float64")
-
-        safe_close = close.replace(0, np.nan)
+        close = cache.close
+        high = cache.high
+        low = cache.low
 
         for window in self._config.position_windows:
 
@@ -251,8 +215,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             rolling_mean = close.rolling(window).mean().shift(1)
 
             rolling_std = close.rolling(window).std().shift(1)
-
-            rolling_median = close.rolling(window).median().shift(1)
 
             rolling_range = rolling_high - rolling_low
 
@@ -509,20 +471,20 @@ class RollingPositionFeatures(BaseFeatureGenerator):
                 postfix=str(window)
             )
 
-
         return df
 
 
     def _inclusive_rolling_position_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
 
-        c = df[CLOSE].astype("float64")
-        h = df[HIGH].astype("float64")
-        l = df[LOW].astype("float64")
+        c = cache.close
+        h = cache.high
+        l = cache.low  # noqa: E741
 
-        safe_close = c.replace(0, np.nan)
+        safe_close = cache.safe_close
 
         # Keep values for cross-window features.
         range_positions: dict[int, pd.Series] = {}

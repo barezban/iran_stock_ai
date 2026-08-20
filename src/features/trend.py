@@ -2,17 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from typing import Optional, Union
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -25,16 +19,15 @@ from .configuration import (
     validate_windows,
 )
 
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
+import utils
+
 ###############################################################################
 # Constants
 ###############################################################################
 
 EPS = 1e-10
-
-NumericLike = Union[
-    pd.Series,
-    np.ndarray,
-]
 
 ###############################################################################
 # Configuration
@@ -81,11 +74,6 @@ class TrendCache:
     Frequently reused series in trend features generator engine.
     """
 
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
-
 ###############################################################################
 # Feature Generator
 ###############################################################################
@@ -118,7 +106,7 @@ class TrendFeatures(BaseFeatureGenerator):
 
     Notes
     -----
-    Every rolling window ends at the current row. Therefore only
+    Every rolling window ends at the current row. Therefor only
     current and historical observations are used.
 
     No future leakage is introduced.
@@ -152,10 +140,8 @@ class TrendFeatures(BaseFeatureGenerator):
         feature_metadata = FeatureMetadata(
             name="TrendFeatures",
             category="trend",
-            version="1.0.0",
             description="Trend feature generator.",
-            feature_prefix="Trend",
-            tags="trend",
+            feature_prefix="TRN",
         )
         
         super().__init__(
@@ -183,14 +169,16 @@ class TrendFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
+        external_cache = get_shared_feature_cache(data, context)
+
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        data = self._linear_regression_features(data)
+        data = self._linear_regression_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._quadratic_regression_features(data)
+        data = self._quadratic_regression_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -202,17 +190,7 @@ class TrendFeatures(BaseFeatureGenerator):
     def _validate(
         df: pd.DataFrame,
     ) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
+        pass
 
     ###############################################################################
     # Cache Builder
@@ -223,85 +201,11 @@ class TrendFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> TrendCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return TrendCache(
-            open=open,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return TrendCache()
 
     ####################################################################
     # Utility Functions
     ####################################################################
-
-    @staticmethod
-    def _linear_regression(y: np.ndarray):
-        """
-        Compute rolling ordinary least-squares regression metrics.
-
-        Fits:
-
-            y = intercept + slope * x
-
-        where:
-
-            x = 0, 1, ..., len(y) - 1
-
-        Parameters
-        ----------
-        y:
-            Input array.
-
-            Returns
-        -------
-        dict[str, Series]
-            slope
-            intercept
-            r2
-            residual_std
-            rmse
-            endpoint_residual
-
-        Notes
-        -----
-        Implemented analytically rather than repeatedly calling
-        sklearn.LinearRegression, which is substantially faster for
-        hundreds of symbols.
-        """
-
-        x = np.arange(len(y))
-
-        slope, intercept = np.polyfit(x, y, 1)
-
-        prediction = slope * x + intercept
-
-        residual = y - prediction
-
-        ss_res = np.sum(residual**2)
-
-        ss_tot = np.sum((y - y.mean()) ** 2)
-
-        r2 = 1.0 - ss_res / (ss_tot + EPS)
-
-        rmse = np.sqrt(np.mean(residual**2))
-
-        return {
-            "slope": slope,
-            "intercept": intercept,
-            "r2": r2,
-            "rmse": rmse,
-            "prediction": prediction,
-            "residual": residual,
-        }
 
     @staticmethod
     def _quadratic_regression(y: np.ndarray):
@@ -334,89 +238,47 @@ class TrendFeatures(BaseFeatureGenerator):
 
     ####################################################################
     # Trend Regression Features: 14 * regression_windows
+
+    # Multiple horizons are useful because:
+    #
+    # 5  -> very short-term trend, close to target horizon
+    # 10 -> intermediate context
+    # 20 -> broader local trend
     ####################################################################
 
     def _linear_regression_features(
             self,
             df: pd.DataFrame,
+            cache: SharedFeatureCache,
     ) -> pd.DataFrame:
-
-        close = df[CLOSE].astype("float64")
 
         # ----------------------------------------------------------
         # Prices must be positive for logarithms.
         # ----------------------------------------------------------
 
-        safe_close = close.replace(0, np.nan)
+        safe_close = cache.safe_close
 
         log_close = pd.Series(np.log(safe_close))
 
-        # Multiple horizons are useful because:
-        #
-        # 5  -> very short-term trend, close to target horizon
-        # 10 -> intermediate context
-        # 20 -> broader local trend
-
         windows = self._config.regression_windows
 
-        slopes: dict = {}
-        r2s: dict = {}
+        slopes: dict[int, pd.Series] = {}
+        r2s: dict[int, pd.Series] = {}
 
         for window in windows:
             
-            slope = np.full(len(df), np.nan, dtype=np.float64)
-            intercept = np.full(len(df), np.nan, dtype=np.float64)
-            r2 = np.full(len(df), np.nan, dtype=np.float64)
-            rmse = np.full(len(df), np.nan, dtype=np.float64)
+            linear_results = utils.linear_regression(log_close, window)
 
-            angle = np.full(len(df), np.nan, dtype=np.float64)
-            velocity = np.full(len(df), np.nan, dtype=np.float64)
-            acceleration = np.full(len(df), np.nan, dtype=np.float64)
+            slope = linear_results.slope
+            intercept = linear_results.intercept
+            r2 = linear_results.r2
+            rmse = linear_results.rmse
 
-            residual_std = np.full(len(df), np.nan, dtype=np.float64)
-            max_residual = np.full(len(df), np.nan, dtype=np.float64)
+            angle = np.degrees(np.arctan(slope))
+            acceleration = slope.diff()
 
-            efficiency = np.full(len(df), np.nan, dtype=np.float64)
-
-            distance = np.full(len(df), np.nan, dtype=np.float64)
-
-            upper = np.full(len(df), np.nan, dtype=np.float64)
-            lower = np.full(len(df), np.nan, dtype=np.float64)
-
-            previous_slope = np.nan
-
-            for i in range(window - 1, len(df)):
-                
-                prices = log_close.iloc[i - window + 1 : i + 1].to_numpy()
-
-                linear_results = self._linear_regression(prices)
-
-                slope[i] = linear_results["slope"]
-                intercept[i] = linear_results["intercept"]
-                r2[i] = linear_results["r2"]
-                rmse[i] = linear_results["rmse"]
-                
-                angle[i] = np.degrees(np.arctan(linear_results["slope"]))
-                velocity[i] = linear_results["slope"] / prices.mean()
-
-                if not np.isnan(previous_slope):
-                    acceleration[i] = linear_results["slope"] - previous_slope
-
-                previous_slope = linear_results["slope"]
-
-                residual_std[i] = linear_results["residual"].std()
-
-                max_residual[i] = np.abs(linear_results["residual"]).max()
-
-                distance[i] = prices[-1] - linear_results["prediction"][-1]
-
-                upper[i] = linear_results["prediction"][-1] + residual_std[i]
-
-                lower[i] = linear_results["prediction"][-1] - residual_std[i]
-
-                efficiency[i] = abs(prices[-1] - prices[0]) / (
-                    np.abs(np.diff(prices)).sum() + EPS
-                )
+            residual_std = linear_results.residual_std
+            max_residual = linear_results.max_residual
 
             slopes[window] = slope
             r2s[window] = r2
@@ -462,13 +324,6 @@ class TrendFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df=df,
-                name= "Velocity",
-                values=velocity,
-                postfix=str(window),
-            )
-
-            self._add_feature(
-                df=df,
                 name= "Acceleration",
                 values=acceleration,
                 postfix=str(window),
@@ -484,34 +339,6 @@ class TrendFeatures(BaseFeatureGenerator):
                 df=df,
                 name= "MaxResidual",
                 values=max_residual,
-                postfix=str(window),
-            )
-
-            self._add_feature(
-                df=df,
-                name= "Efficiency",
-                values=efficiency,
-                postfix=str(window),
-            )
-
-            self._add_feature(
-                df=df,
-                name= "Distance",
-                values=distance,
-                postfix=str(window),
-            )
-
-            self._add_feature(
-                df=df,
-                name= "UpperChannel",
-                values=upper,
-                postfix=str(window),
-            )
-
-            self._add_feature(
-                df=df,
-                name= "LowerChannel",
-                values=lower,
                 postfix=str(window),
             )
 
@@ -694,19 +521,9 @@ class TrendFeatures(BaseFeatureGenerator):
         # disagree substantially.
         # ==========================================================
 
-        slopes = pd.concat(
-            [
-                slope5,
-                slope10,
-                slope20,
-            ],
-            axis=1,
-        )
+        concat_slopes = pd.concat(slopes, axis=1)
 
-        slope_dispersion = slopes.std(
-            axis=1,
-            ddof=0,
-        )
+        slope_dispersion = concat_slopes.std(axis=1, ddof=0)
 
         self._add_feature(
             df,
@@ -790,15 +607,14 @@ class TrendFeatures(BaseFeatureGenerator):
     def _quadratic_regression_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
-
-        close = df[CLOSE].astype("float64")
 
         # ----------------------------------------------------------
         # Prices must be positive for logarithms.
         # ----------------------------------------------------------
 
-        safe_close = close.replace(0, np.nan)
+        safe_close = cache.safe_close
 
         log_close = pd.Series(np.log(safe_close))
 
@@ -891,7 +707,7 @@ class TrendFeatures(BaseFeatureGenerator):
             # evaluated at x = window - 1.
             # ------------------------------------------------------
 
-            endpoint_slope = (
+            endpoint_slope = pd.Series(
                 2.0 * quad * (window - 1) + linear
             )
 
@@ -918,7 +734,7 @@ class TrendFeatures(BaseFeatureGenerator):
             # d²y/dx² = 2a
             # ------------------------------------------------------
 
-            acceleration = 2.0 * quad
+            acceleration = pd.Series(2.0 * quad)
 
             self._add_feature(
                 df,

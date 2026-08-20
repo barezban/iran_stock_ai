@@ -14,18 +14,20 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
 
-from config.constants import CLOSE, HIGH, LOW, OPEN
+from .base import (
+    BaseFeatureGenerator,
+    FeatureContext,
+    FeatureMetadata,
+)
 
-from .base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
-from .causality import decayed_event_strength
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
-    validate_non_blank,
-    validate_non_negative_float,
-    validate_positive_integer,
-    validate_windows,
 )
+
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
+import utils
 
 ###############################################################################
 # Constants
@@ -69,29 +71,14 @@ class SupportResistanceConfig:
 
     failed_break_window: int = 3
 
-
-
     def __post_init__(self) -> None:
 
         validate_common_config(self)
 
 
-
 @dataclass(frozen=True, slots=True)
 class SupportResistanceCache:
     """Per-transform state derived entirely from the supplied frame."""
-
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
-
-    previous_close: pd.Series
-
-    returns: pd.Series
-    log_returns: pd.Series
-
-    true_range: pd.Series
 
 class SupportResistanceFeatures(BaseFeatureGenerator):
     """
@@ -108,17 +95,12 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name="SupportResistanceFeatures",
             category="support_resistance",
-            version="1.0.0",
             description="Causal support and resistance feature generator.",
             feature_prefix="SR",
-            tags=("support", "resistance"),
-            dependencies=(
-                ("VolumeFeatures",) if self._config.require_volume_confirmation else ()
-            ),
         )
         
         super().__init__(
-            metadata, 
+            metadata=metadata,
             configuration=self._config
         )
 
@@ -144,34 +126,34 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
-        cache = self._build_cache(df)
+        external_cache = get_shared_feature_cache(data, context)
 
         ###################################################################
         # Feature Generation iterations
         ###################################################################
 
-        data = self._atr_features(data, cache)
+        data = self._atr_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._structural_levels(data, cache)
+        data = self._structural_levels(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._level_dynamics(data, cache)
+        data = self._level_dynamics(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._distance_proximity_features(data, cache)
+        data = self._distance_proximity_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._range_structure_features(data, cache)
+        data = self._range_structure_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._level_quality_features(data, cache)
+        data = self._level_quality_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._breakout_features(data, cache)
+        data = self._breakout_features(data, external_cache)
         self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._sr_intelligence(data, cache)
+        data = self._sr_intelligence(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -181,255 +163,24 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _validate_input(df: pd.DataFrame) -> None:
+        pass
 
-        required = (OPEN, HIGH, LOW, CLOSE)
+    ###############################################################################
+    # Cache Builder
+    ###############################################################################
 
-        missing = [column for column in required if column not in df]
+    @staticmethod
+    def _build_cache(df: pd.DataFrame) -> SupportResistanceCache:
 
-        if missing:
-            raise ValueError(f"SupportResistanceFeatures requires columns: {missing}.")
-
-        non_numeric = [
-            column for column in required if not is_numeric_dtype(df[column].dtype)
-        ]
-        if non_numeric:
-            raise TypeError(
-                "Support/resistance price columns must be numeric: " f"{non_numeric}."
-            )
-
-        if np.isinf(df.loc[:, required].to_numpy(dtype=np.float64)).any():
-            raise ValueError(
-                "Support/resistance price columns cannot contain infinity."
-            )
-
-    def _expected_feature_names(self) -> tuple[str, ...]:
-        names: list[str] = []
-        for window in self._config.sr_windows:
-            names.extend(
-                (
-                    f"DistanceToSupport{window}",
-                    f"DistanceToResistance{window}",
-                    f"BreakAboveResistance{window}",
-                    f"BreakBelowSupport{window}",
-                    f"ResistanceBreakStrength{window}",
-                    f"SupportBreakStrength{window}",
-                    f"RangePosition{window}",
-                    f"RangeWidth{window}",
-                    f"NearRangeEdge{window}",
-                    f"SupportStrength{window}",
-                    f"ResistanceStrength{window}",
-                )
-            )
-        names.extend(
-            (
-                "SRTrendBias",
-                "SRCompression",
-                "SRBreakoutPressure",
-                "SRLevelQuality",
-                "SRCompositeScore",
-            )
-        )
-        return tuple(names)
-
-    def _build_cache(self, df: pd.DataFrame) -> SupportResistanceCache:
-        open_ = df[OPEN].astype(np.float64, copy=False)
-        high = df[HIGH].astype(np.float64, copy=False)
-        low = df[LOW].astype(np.float64, copy=False)
-        close = df[CLOSE].astype(np.float64, copy=False)
-
-        previous_close = close.shift(1)
-
-        #######################################################################
-        # Returns
-        #######################################################################
-
-        returns = close.pct_change(
-            fill_method=None,
-        )
-
-        with np.errstate(
-            divide="ignore",
-            invalid="ignore",
-        ):
-            log_returns = np.log(
-                close / previous_close
-            )
-
-        log_returns = pd.Series(
-            log_returns,
-            index=df.index,
-            dtype="float64",
-        )
-
-        #######################################################################
-        # True Range
-        #######################################################################
-
-        true_range = pd.concat(
-            [
-                high - low,
-                (high - previous_close).abs(),
-                (low - previous_close).abs(),
-            ],
-            axis=1,
-        ).max(
-            axis=1,
-            skipna=True,
-        )
-
-        true_range = true_range.astype(
-            "float64"
-        )
-
-        return SupportResistanceCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-            previous_close=previous_close,
-            returns=returns,
-            log_returns=log_returns,
-            true_range=true_range,
-        )
+        return SupportResistanceCache()
 
     ###########################################################################
     # Utility Helpers
     ###########################################################################
 
-    @staticmethod
-    def _compress_signed(
-        values: pd.Series | np.ndarray,
-        scale: float = 1.0,
-    ) -> pd.Series | np.ndarray:
-        """
-        Smoothly bound a signed quantity to [-1, 1].
-        """
-
-        if scale <= 0.0:
-            raise ValueError(
-                "scale must be > 0."
-            )
-
-        return np.tanh(
-            np.asarray(values)
-            / scale
-        )
-
-    @staticmethod
-    def _safe_ratio(
-        numerator: pd.Series,
-        denominator: pd.Series,
-    ) -> pd.Series:
-        """
-        Safe numeric ratio preserving the numerator's index.
-
-        Infinity handling is ultimately centralized in _add_feature().
-        """
-
-        return numerator / (
-            denominator + EPS
-        )
-
-    @staticmethod
-    def _fresh_event(
-        condition: pd.Series,
-    ) -> pd.Series:
-        """
-        Convert a persistent boolean state into a one-bar event.
-
-        Example
-        -------
-        False, True, True, True, False, True
-
-            ->
-
-        False, True, False, False, False, True
-        """
-
-        condition = (
-            condition
-            .fillna(False)
-            .astype(bool)
-        )
-
-        return (
-            condition
-            &
-            ~condition.shift(
-                1,
-                fill_value=False,
-            )
-        )
-
-    @staticmethod
-    def _unchanged_run_length(
-        series: pd.Series,
-        *,
-        rtol: float = 1e-10,
-        atol: float = 1e-12,
-    ) -> pd.Series:
-        """
-        Count consecutive candles for which a structural level has remained
-        effectively unchanged.
-
-        Examples
-        --------
-        Level:
-            100, 100, 100, 102, 102, 102
-
-        Output:
-              1,   2,   3,   1,   2,   3
-
-        Notes
-        -----
-        np.isclose() is used rather than exact equality to make the calculation
-        robust to floating-point representation.
-
-        Missing values produce NaN and restart the run.
-        """
-
-        values = series.to_numpy(dtype=np.float64)
-
-        result = np.full(
-            len(values),
-            np.nan,
-            dtype=np.float64,
-        )
-
-        run = 0
-
-        for i in range(len(values)):
-            current = values[i]
-
-            if not np.isfinite(current):
-                run = 0
-                continue
-
-            if i == 0 or not np.isfinite(values[i - 1]):
-                run = 1
-
-            elif np.isclose(
-                current,
-                values[i - 1],
-                rtol=rtol,
-                atol=atol,
-            ):
-                run += 1
-
-            else:
-                run = 1
-
-            result[i] = run
-
-        return pd.Series(
-            result,
-            index=series.index,
-            dtype="float64",
-        )
-
-    ###############################################################################
+    # -------------------------------------------------------------------------
     # Touch / Interaction Helpers
-    ###############################################################################
+    # -------------------------------------------------------------------------
 
     @staticmethod
     def _decayed_event_strength(
@@ -491,32 +242,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             dtype="float64",
         )
 
-    @staticmethod
-    def _fresh_boolean_event(
-        condition: pd.Series,
-    ) -> pd.Series:
-        """
-        Convert a persistent boolean condition into a one-bar event.
-
-        Example
-        -------
-        False, True, True, True, False, True
-
-        becomes
-
-        False, True, False, False, False, True
-        """
-
-        state = condition.fillna(False).astype(bool)
-
-        return state & ~state.shift(
-            1,
-            fill_value=False,
-        )
-
-    ###############################################################################
+    # -------------------------------------------------------------------------
     # Breakout Persistence Helper
-    ###############################################################################
+    # -------------------------------------------------------------------------
 
     @staticmethod
     def _rolling_state_persistence(
@@ -546,49 +274,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             min_periods=1,
         ).mean()
 
-    @staticmethod
-    def normalize(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
-        """Safely divide aligned series using stable feature precision."""
-        return (numerator / (denominator + EPS)).astype(np.float32)
-
-    @staticmethod
-    def compress(series: pd.Series, scale: float = 5.0) -> pd.Series:
-        """Compress a series to ``[-1, 1]`` while retaining its index."""
-        if scale <= 0.0:
-            raise ValueError("scale must be greater than zero.")
-        return pd.Series(
-            np.tanh(series.to_numpy(dtype=np.float64) / scale),
-            index=series.index,
-            dtype=np.float32,
-        )
-
-    @staticmethod
-    def _compute_atr(
-        high: pd.Series,
-        low: pd.Series,
-        close: pd.Series,
-        window: int,
-    ) -> pd.Series:
-        """Compute a simple rolling true-range average without TA globals."""
-        previous_close = close.shift(1)
-        true_range = pd.concat(
-            (
-                high - low,
-                (high - previous_close).abs(),
-                (low - previous_close).abs(),
-            ),
-            axis=1,
-        ).max(axis=1)
-        return true_range.rolling(window, min_periods=window).mean()
-
-    @staticmethod
-    def _weighted_touch_strength(
-        touches: pd.Series,
-        decay: float,
-        lookback: int | None = None,
-    ) -> pd.Series:
-        """Return bounded, causal validation strength for touch events."""
-        return decayed_event_strength(touches, decay, lookback)
 
     def _volume_confirmation(self, df: pd.DataFrame) -> pd.Series:
 
@@ -616,7 +301,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _atr_features(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Generate ATR values required by subsequent S/R feature groups.
@@ -672,7 +357,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _structural_levels(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Generate causal structural support and resistance levels.
@@ -724,7 +409,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             #######################################################################
 
             support = (
-                cache.low.shift(1)
+                cache.previous_low
                 .rolling(
                     window=window,
                     min_periods=window,
@@ -737,7 +422,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             #######################################################################
 
             resistance = (
-                cache.high.shift(1)
+                cache.previous_high
                 .rolling(
                     window=window,
                     min_periods=window,
@@ -765,22 +450,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 values=resistance,
                 normalized=False,
                 valid_range=(0.0, None),
-            )
-
-            #######################################################################
-            # Retrieve generated levels through BaseFeatureGenerator API
-            #######################################################################
-
-            support = self.get_feature(
-                df=df,
-                name="Support",
-                postfix=str(window),
-            )
-
-            resistance = self.get_feature(
-                df=df,
-                name="Resistance",
-                postfix=str(window),
             )
 
             #######################################################################
@@ -908,7 +577,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _level_dynamics(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Measure how support/resistance structures evolve through time.
@@ -1012,7 +681,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
             support_change_atr = support.diff() / atr_safe
 
-            support_migration = np.tanh(support_change_atr)
+            support_migration = utils.signed_tanh(support_change_atr)
 
             self._add_feature(
                 df=df,
@@ -1029,7 +698,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
             resistance_change_atr = resistance.diff() / atr_safe
 
-            resistance_migration = np.tanh(resistance_change_atr)
+            resistance_migration = utils.signed_tanh(resistance_change_atr)
 
             self._add_feature(
                 df=df,
@@ -1049,7 +718,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # S/R window.
             #######################################################################
 
-            support_age = self._unchanged_run_length(support)
+            support_age = utils.unchanged_run_length(support)
 
             support_persistence = (support_age / float(window)).clip(
                 lower=0.0,
@@ -1069,7 +738,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # 4. Resistance Persistence
             #######################################################################
 
-            resistance_age = self._unchanged_run_length(resistance)
+            resistance_age = utils.unchanged_run_length(resistance)
 
             resistance_persistence = (resistance_age / float(window)).clip(
                 lower=0.0,
@@ -1083,25 +752,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 values=resistance_persistence,
                 normalized=True,
                 valid_range=(0.0, 1.0),
-            )
-
-            #######################################################################
-            # Retrieve the generated migration features
-            #
-            # This deliberately demonstrates the new BaseFeatureGenerator
-            # retrieval contract rather than carrying parallel temporary state.
-            #######################################################################
-
-            support_migration = self.get_feature(
-                df=df,
-                name="SupportMigration",
-                postfix=str(window),
-            )
-
-            resistance_migration = self.get_feature(
-                df=df,
-                name="ResistanceMigration",
-                postfix=str(window),
             )
 
             #######################################################################
@@ -1167,7 +817,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _distance_proximity_features(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Construct price-to-support/resistance distance and proximity features.
@@ -1304,7 +954,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # large distances -> asymptotically ±1
             #######################################################################
 
-            distance_support = np.tanh(distance_support_atr / 3.0)
+            distance_support = utils.signed_tanh(distance_support_atr, scale=3.0)
 
             self._add_feature(
                 df=df,
@@ -1321,7 +971,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
             distance_resistance_atr = (resistance - close) / atr_safe
 
-            distance_resistance = np.tanh(distance_resistance_atr / 3.0)
+            distance_resistance = utils.signed_tanh(distance_resistance_atr, scale=3.0)
 
             self._add_feature(
                 df=df,
@@ -1345,7 +995,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # score still describes geometric proximity rather than direction.
             #######################################################################
 
-            support_proximity = np.exp(-np.abs(distance_support_atr))
+            support_proximity = np.exp(-abs(distance_support_atr))
 
             self._add_feature(
                 df=df,
@@ -1360,7 +1010,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # 4. Resistance Proximity
             #######################################################################
 
-            resistance_proximity = np.exp(-np.abs(distance_resistance_atr))
+            resistance_proximity = np.exp(-abs(distance_resistance_atr))
 
             self._add_feature(
                 df=df,
@@ -1377,10 +1027,10 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # First calculate absolute distance to both boundaries in ATR units.
             #######################################################################
 
-            nearest_distance_atr = np.minimum(
-                np.abs(distance_support_atr),
-                np.abs(distance_resistance_atr),
-            )
+            nearest_distance_atr = pd.Series(min(
+                abs(distance_support_atr),
+                abs(distance_resistance_atr),
+            ))
 
             #######################################################################
             # Convert [0, +inf) to [0, 1)
@@ -1389,7 +1039,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # larger values -> farther from both boundaries
             #######################################################################
 
-            nearest_level_distance = np.tanh(nearest_distance_atr / 3.0)
+            nearest_level_distance = utils.signed_tanh(nearest_distance_atr, scale=3.0)
 
             self._add_feature(
                 df=df,
@@ -1415,9 +1065,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             #     approximately centered.
             #######################################################################
 
-            support_abs = np.abs(distance_support_atr)
+            support_abs = abs(distance_support_atr)
 
-            resistance_abs = np.abs(distance_resistance_atr)
+            resistance_abs = abs(distance_resistance_atr)
 
             level_side_bias = (support_abs - resistance_abs) / (
                 support_abs + resistance_abs + EPS
@@ -1465,7 +1115,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _range_structure_features(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Construct structural range features.
@@ -1568,22 +1218,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 postfix=str(window),
             )
 
-            #######################################################################
-            # Retrieve Iteration 4 distances
-            #######################################################################
-
-            distance_support = self.get_feature(
-                df=df,
-                name="DistanceToSupport",
-                postfix=str(window),
-            )
-
-            distance_resistance = self.get_feature(
-                df=df,
-                name="DistanceToResistance",
-                postfix=str(window),
-            )
-
             close = cache.close
 
             atr_safe = atr.abs() + EPS
@@ -1627,7 +1261,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # tanh preserves direction and severity while bounding the feature.
             #######################################################################
 
-            range_position = np.tanh(position_symmetric)
+            range_position = utils.signed_tanh(position_symmetric, scale=1.0)
 
             self._add_feature(
                 df=df,
@@ -1655,7 +1289,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # Compress positive unbounded width to [0,1).
             #######################################################################
 
-            range_width_atr = np.tanh(range_width_atr_raw / 5.0)
+            range_width_atr = utils.signed_tanh(range_width_atr_raw, scale=5.0)
 
             self._add_feature(
                 df=df,
@@ -1677,7 +1311,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # wide ranges         -> close to 0
             #######################################################################
 
-            range_compression = np.exp(-range_width_atr_raw / 5.0)
+            range_compression = pd.Series(np.exp(-range_width_atr_raw / 5.0))
 
             range_compression = range_compression.clip(
                 lower=0.0,
@@ -1704,12 +1338,12 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             raw_resistance_distance = (resistance - close) / atr_safe
 
             range_asymmetry = (raw_support_distance - raw_resistance_distance) / (
-                np.abs(raw_support_distance) + np.abs(raw_resistance_distance) + EPS
+                abs(raw_support_distance) + abs(raw_resistance_distance) + EPS
             )
 
             range_asymmetry = range_asymmetry.clip(
                 lower=-1.0,
-                upper=1.0,
+                upper=1.0
             )
 
             self._add_feature(
@@ -1730,7 +1364,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
             center_distance_atr = (close - range_midpoint) / atr_safe
 
-            center_distance = np.tanh(center_distance_atr / 3.0)
+            center_distance = utils.signed_tanh(center_distance_atr, scale=3.0)
 
             self._add_feature(
                 df=df,
@@ -1780,7 +1414,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _level_quality_features(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Measure how strongly price has validated support and resistance.
@@ -1902,9 +1536,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # Convert persistent interaction states into fresh events
             #######################################################################
 
-            support_touch_event = self._fresh_boolean_event(support_zone_touch)
+            support_touch_event = utils.fresh_event(support_zone_touch)
 
-            resistance_touch_event = self._fresh_boolean_event(resistance_zone_touch)
+            resistance_touch_event = utils.fresh_event(resistance_zone_touch)
 
             #######################################################################
             # Add fresh binary touch events
@@ -1994,7 +1628,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 0.0,
             ).clip(lower=0.0)
 
-            support_rejection = np.tanh(support_rejection_raw)
+            support_rejection = utils.signed_tanh(support_rejection_raw)
 
             self._add_feature(
                 df=df,
@@ -2019,7 +1653,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 0.0,
             ).clip(lower=0.0)
 
-            resistance_rejection = np.tanh(resistance_rejection_raw)
+            resistance_rejection = utils.signed_tanh(resistance_rejection_raw)
 
             self._add_feature(
                 df=df,
@@ -2028,34 +1662,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 values=resistance_rejection,
                 normalized=True,
                 valid_range=(0.0, 1.0),
-            )
-
-            #######################################################################
-            # Retrieve generated interaction features using Base API
-            #######################################################################
-
-            support_touch_strength = self.get_feature(
-                df=df,
-                name="SupportTouchStrength",
-                postfix=str(window),
-            )
-
-            resistance_touch_strength = self.get_feature(
-                df=df,
-                name="ResistanceTouchStrength",
-                postfix=str(window),
-            )
-
-            support_rejection = self.get_feature(
-                df=df,
-                name="SupportRejection",
-                postfix=str(window),
-            )
-
-            resistance_rejection = self.get_feature(
-                df=df,
-                name="ResistanceRejection",
-                postfix=str(window),
             )
 
             #######################################################################
@@ -2113,22 +1719,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             )
 
             #######################################################################
-            # Retrieve quality features
-            #######################################################################
-
-            support_quality = self.get_feature(
-                df=df,
-                name="SupportQuality",
-                postfix=str(window),
-            )
-
-            resistance_quality = self.get_feature(
-                df=df,
-                name="ResistanceQuality",
-                postfix=str(window),
-            )
-
-            #######################################################################
             # 8. Level Quality Balance
             #
             # Normalized directional comparison.
@@ -2162,7 +1752,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _breakout_features(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Construct confirmed breakout and breakdown features.
@@ -2221,10 +1811,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                     "SupportResistanceFeatures."
                 )
 
-            relative_volume = pd.to_numeric(
-                df[volume_column],
-                errors="coerce",
-            )
+            relative_volume = df[volume_column]
 
             volume_confirmed = (
                 relative_volume >= self._config.breakout_volume_multiplier
@@ -2324,9 +1911,9 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             # 3. Fresh breakout events
             #######################################################################
 
-            bullish_event = self._fresh_boolean_event(bullish_confirmed_state)
+            bullish_event = utils.fresh_event(bullish_confirmed_state)
 
-            bearish_event = self._fresh_boolean_event(bearish_confirmed_state)
+            bearish_event = utils.fresh_event(bearish_confirmed_state)
 
             self._add_feature(
                 df=df,
@@ -2360,7 +1947,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 0.0,
             ).clip(lower=0.0)
 
-            bullish_strength = np.tanh(bullish_strength_raw / 2.0)
+            bullish_strength = utils.signed_tanh(bullish_strength_raw, scale=2.0)
 
             self._add_feature(
                 df=df,
@@ -2382,7 +1969,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
                 0.0,
             ).clip(lower=0.0)
 
-            bearish_strength = np.tanh(bearish_strength_raw / 2.0)
+            bearish_strength = utils.signed_tanh(bearish_strength_raw, scale=2.0)
 
             self._add_feature(
                 df=df,
@@ -2584,7 +2171,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
     def _sr_intelligence(
         self,
         df: pd.DataFrame,
-        cache: SupportResistanceCache,
     ) -> pd.DataFrame:
         """
         Construct high-level multi-horizon support/resistance intelligence.
@@ -2913,8 +2499,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
         mean_support_proximity = horizon_mean(support_proximities)
 
-        mean_resistance_proximity = horizon_mean(resistance_proximities)
-
         mean_nearest_distance = horizon_mean(nearest_level_distances)
 
         mean_breakout_quality = horizon_mean(breakout_qualities)
@@ -2949,7 +2533,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             0.50 * mean_position + 0.35 * mean_migration + 0.15 * mean_expansion
         )
 
-        structural_bias = np.tanh(structural_bias)
+        structural_bias = utils.signed_tanh(structural_bias)
 
         self._add_feature(
             df=df,
@@ -3017,7 +2601,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             + 0.20 * persistence_balance
         )
 
-        breakout_pressure = np.tanh(breakout_pressure)
+        breakout_pressure = utils.signed_tanh(breakout_pressure)
 
         self._add_feature(
             df=df,
@@ -3130,35 +2714,6 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
         )
 
         ###########################################################################
-        # Retrieve high-level features through Base API
-        ###########################################################################
-
-        structural_bias = self.get_feature(
-            df=df,
-            name="StructuralBias",
-        )
-
-        support_dominance = self.get_feature(
-            df=df,
-            name="SupportDominance",
-        )
-
-        breakout_pressure = self.get_feature(
-            df=df,
-            name="BreakoutPressure",
-        )
-
-        failed_break_bias = self.get_feature(
-            df=df,
-            name="FailedBreakBias",
-        )
-
-        structure_confidence = self.get_feature(
-            df=df,
-            name="StructureConfidence",
-        )
-
-        ###########################################################################
         # 6. Entry Setup Score
         #
         # This is specifically oriented toward LONG-entry quality.
@@ -3204,7 +2759,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
         entry_setup = entry_setup * (0.50 + 0.50 * structure_confidence)
 
-        entry_setup = np.tanh(entry_setup)
+        entry_setup = utils.signed_tanh(entry_setup)
 
         self._add_feature(
             df=df,
@@ -3235,7 +2790,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
 
         composite = composite * (0.50 + 0.50 * structure_confidence)
 
-        composite = np.tanh(composite)
+        composite = utils.signed_tanh(composite)
 
         self._add_feature(
             df=df,

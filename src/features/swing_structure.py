@@ -7,23 +7,23 @@ from typing import Literal, Optional
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
     FeatureMetadata,
 )
+
 from .causality import confirmed_pivot
+
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
     validate_windows,
 )
+
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
+import utils
 
 ###############################################################################
 # Constants
@@ -71,10 +71,6 @@ class SwingStructureCache:
     """
     Frequently reused series in SwingStructureFeatures.
     """
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -136,13 +132,8 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name="SwingStructureFeatures",
             category="swing structure",
-            version="1.0.0",
             description="Swing Structure feature generator.",
-            feature_prefix="SwingStructure",
-            tags=[
-                "swing structure",
-                "market structure",
-            ],
+            feature_prefix="SS",
         )
 
         super().__init__(
@@ -166,12 +157,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         source_columns = tuple(df.columns)
 
         data = self.prepare_frame(df, context)
+        
+        external_cache = get_shared_feature_cache(data, context)
 
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._swing_features(data)
+        data = self._swing_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -183,17 +176,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
     def _validate(
         df: pd.DataFrame,
     ) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
+        pass
 
     ###############################################################################
     # Cache Builder
@@ -204,21 +187,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
     ) -> SwingStructureCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return SwingStructureCache(
-            open=open,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return SwingStructureCache()
 
     ####################################################################
     # Utility Functions
@@ -247,73 +216,6 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         """
         return confirmed_pivot(series, window, mode)
 
-    @staticmethod
-    def _boolean_streak(
-        condition: pd.Series,
-    ) -> pd.Series:
-        """
-        Vectorized consecutive-True counter.
-
-        Example
-        -------
-        False, True, True, False, True
-
-        ->
-        0, 1, 2, 0, 1
-        """
-
-        condition = condition.fillna(False).astype(bool)
-
-        groups = (~condition).cumsum()
-
-        return condition.astype("int32").groupby(groups).cumsum()
-
-    @staticmethod
-    def _bars_since_event(
-        event: pd.Series,
-    ) -> pd.Series:
-        """
-        Number of bars elapsed since the most recent True event.
-
-        Example
-        -------
-        event:
-            False False True False False True False
-
-        result:
-            NaN NaN 0 1 2 0 1
-
-        This implementation is fully causal.
-        """
-
-        event = event.fillna(False).astype(bool)
-
-        positions = np.arange(
-            len(event),
-            dtype="float64",
-        )
-
-        event_positions = np.where(
-            event.to_numpy(),
-            positions,
-            np.nan,
-        )
-
-        last_event = pd.Series(
-            event_positions,
-            index=event.index,
-        ).ffill()
-
-        result = (
-            pd.Series(
-                positions,
-                index=event.index,
-            )
-            - last_event
-        )
-
-        return result
-
     ####################################################################
     # Swing Structure Features
     ####################################################################
@@ -321,6 +223,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
     def _swing_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
         """
         Generate causal swing and market-structure features.
@@ -360,16 +263,15 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         No future observations are used.
         """
 
-        o = df[OPEN].astype("float64")
-        h = df[HIGH].astype("float64")
-        l = df[LOW].astype("float64")
-        c = df[CLOSE].astype("float64")
+        o = cache.open
+        h = cache.high
+        l = cache.low  # noqa: E741
+        c = cache.close
 
-        prev_h = h.shift(1)
-        prev_l = l.shift(1)
-        prev_c = c.shift(1)
+        prev_h = cache.previous_high
+        prev_l = cache.previous_low
 
-        safe_close = c.replace(0, np.nan)
+        safe_close = cache.safe_close
 
         candle_range = h - l
         safe_candle_range = candle_range.replace(0, np.nan)
@@ -426,7 +328,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # 3. Inside-bar streak
         # ==========================================================
 
-        inside_streak = self._boolean_streak(inside_bar)
+        inside_streak = utils.consecutive_true_count(inside_bar)
 
         self._add_feature(
             df,
@@ -485,7 +387,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "PositiveStructureStreak",
-            self._boolean_streak(positive_structure),
+            utils.consecutive_true_count(positive_structure),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -493,7 +395,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "NegativeStructureStreak",
-            self._boolean_streak(negative_structure),
+            utils.consecutive_true_count(negative_structure),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -663,9 +565,9 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # 11. Bars since swing high / low
         # ==========================================================
 
-        bars_since_high = self._bars_since_event(swing_high)
+        bars_since_high = utils.bars_since_event(swing_high)
 
-        bars_since_low = self._bars_since_event(swing_low)
+        bars_since_low = utils.bars_since_event(swing_low)
 
         self._add_feature(
             df,

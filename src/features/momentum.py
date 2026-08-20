@@ -189,7 +189,6 @@ class MomentumFeatures(BaseFeatureGenerator):
                 category="momentum",
                 description="Momentum feature generator.",
                 feature_prefix="MOM",
-                tags=("price", "momentum", "oscillator"),
             )
         
         super().__init__(

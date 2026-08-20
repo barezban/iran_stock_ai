@@ -2,17 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from typing import Optional, Union
+from typing import Optional
 
 import numpy as np
 import pandas as pd
-
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 
 from .base import (
     BaseFeatureGenerator,
@@ -25,16 +18,13 @@ from .configuration import (
     validate_common_config,
 )
 
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
 ###############################################################################
 # Constants
 ###############################################################################
 
 EPS = 1e-10
-
-NumericLike = Union[
-    pd.Series,
-    np.ndarray,
-]
 
 ###############################################################################
 # Configuration
@@ -64,11 +54,6 @@ class GapCache:
     """
     Frequently reused series in GapFeatures.
     """
-
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -140,11 +125,13 @@ class GapFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
+        external_cache = get_shared_feature_cache(data, context)
+
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._gap_features(data)
+        data = self._gap_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -154,17 +141,7 @@ class GapFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _validate(df: pd.DataFrame) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
+        pass
 
     ###############################################################################
     # Cache Builder
@@ -175,21 +152,7 @@ class GapFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> GapCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open_ = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return GapCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return GapCache()
 
     ####################################################################
     # Gap Features: 12
@@ -198,26 +161,22 @@ class GapFeatures(BaseFeatureGenerator):
     def _gap_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
 
-        h = df[HIGH].astype("float64")
-        c = df[CLOSE].astype("float64")
-        o = df[OPEN].astype("float64")
-        l = df[LOW].astype("float64")  # noqa: E741
+        h = cache.high
+        c = cache.close
+        o = cache.open
+        l = cache.low  # noqa: E741
 
-        prev_o = c.shift(1)
-        prev_h = h.shift(1)
-        prev_l = l.shift(1)
-        prev_c = c.shift(1)
+        prev_h = cache.previous_high
+        prev_l = cache.previous_low
+        prev_c = cache.previous_close
 
         prev_range = prev_h - prev_l
 
         safe_prev_close = prev_c.replace(0, np.nan)
         safe_prev_range = prev_range.replace(0, np.nan)
-
-        gap = o - prev_o
-
-        gap_abs = gap.abs()
 
         ################################################################
         # 1. Basic opening gap

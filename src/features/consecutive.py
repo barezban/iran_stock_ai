@@ -2,17 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from typing import Optional, Union
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -24,16 +18,15 @@ from .configuration import (
     validate_common_config,
 )
 
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
+import utils
+
 ###############################################################################
 # Constants
 ###############################################################################
 
 EPS = 1e-10
-
-NumericLike = Union[
-    pd.Series,
-    np.ndarray,
-]
 
 ###############################################################################
 # Configuration
@@ -64,11 +57,6 @@ class ConsecutiveCache:
     """
     Frequently reused series in ConsecutiveFeatures.
     """
-
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -107,7 +95,6 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name="ConsecutiveFeatures",
             category="consecutive",
-            version="1.0.0",
             description="Consecutive feature generator.",
             feature_prefix="CONS",
             tags=[
@@ -136,12 +123,14 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         source_columns = tuple(df.columns)
 
         data = self.prepare_frame(df, context)
+        
+        external_cache = get_shared_feature_cache(data, context)
 
         #######################################################################
         # Feature generation iterations
         #######################################################################
 
-        data = self._consecutive_features(data)
+        data = self._consecutive_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -154,53 +143,11 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df: pd.DataFrame,
     ) -> ConsecutiveCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open_ = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return ConsecutiveCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return ConsecutiveCache()
 
     ####################################################################
     # Utility Functions
     ####################################################################
-
-    @staticmethod
-    def _consecutive_count(condition: pd.Series) -> pd.Series:
-        """
-        Count consecutive True observations.
-
-        Example
-        -------
-        False, True, True, False, True
-
-        becomes
-
-        0, 1, 2, 0, 1
-
-        Fully vectorized using pandas groupby/cumsum.
-        """
-
-        condition = condition.fillna(False).astype(bool)
-
-        groups = (~condition).cumsum()
-
-        result = (
-            condition.astype(np.int32)
-            .groupby(groups)
-            .cumsum()
-        )
-
-        return result
 
     ####################################################################
     # Consecutive Features: 22
@@ -209,21 +156,18 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     def _consecutive_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache
     ) -> pd.DataFrame:
 
-        o = df[OPEN].astype("float64")
-        h = df[HIGH].astype("float64")
-        l = df[LOW].astype("float64")
-        c = df[CLOSE].astype("float64")
+        o = cache.open
+        h = cache.high
+        l = cache.low  # noqa: E741
+        c = cache.close
 
-        # =========================================================
-        # Previous values
-        # ==========================================================
-
-        prev_o = o.shift(1)
-        prev_h = h.shift(1)
-        prev_l = l.shift(1)
-        prev_c = c.shift(1)
+        prev_o = cache.previous_open
+        prev_h = cache.previous_high
+        prev_l = cache.previous_low
+        prev_c = cache.previous_close
 
         # ==========================================================
         # 1. Higher / lower close sequences
@@ -260,7 +204,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "HigherCloseStreak",
-            self._consecutive_count(higher_close),
+            utils.consecutive_true_count(higher_close),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -268,7 +212,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "LowerCloseStreak",
-            self._consecutive_count(lower_close),
+            utils.consecutive_true_count(lower_close),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -299,7 +243,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "HigherHighStreak",
-            self._consecutive_count(higher_high),
+            utils.consecutive_true_count(higher_high),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -307,7 +251,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "LowerHighStreak",
-            self._consecutive_count(lower_high),
+            utils.consecutive_true_count(lower_high),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -338,7 +282,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "HigherLowStreak",
-            self._consecutive_count(higher_low),
+            utils.consecutive_true_count(higher_low),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -346,7 +290,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "LowerLowStreak",
-            self._consecutive_count(lower_low),
+            utils.consecutive_true_count(lower_low),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -361,7 +305,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "HigherOpenStreak",
-            self._consecutive_count(higher_open),
+            utils.consecutive_true_count(higher_open),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -369,7 +313,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "LowerOpenStreak",
-            self._consecutive_count(lower_open),
+            utils.consecutive_true_count(lower_open),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -381,8 +325,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         bullish = c > o
         bearish = c < o
 
-        bullish_streak = self._consecutive_count(bullish)
-        bearish_streak = self._consecutive_count(bearish)
+        bullish_streak = utils.consecutive_true_count(bullish)
+        bearish_streak = utils.consecutive_true_count(bearish)
 
         self._add_feature(
             df,
@@ -449,7 +393,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "RisingStructureStreak",
-            self._consecutive_count(rising_structure),
+            utils.consecutive_true_count(rising_structure),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -457,7 +401,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "FallingStructureStreak",
-            self._consecutive_count(falling_structure),
+            utils.consecutive_true_count(falling_structure),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -490,7 +434,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # 9. Close return
         # ==========================================================
 
-        close_return = c / prev_c.replace(0, np.nan) - 1.0
+        close_return = cache.returns - 1.0
 
         positive_return = close_return > 0
         negative_return = close_return < 0
@@ -498,7 +442,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "PositiveReturnStreak",
-            self._consecutive_count(positive_return),
+            utils.consecutive_true_count(positive_return),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -506,7 +450,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "NegativeReturnStreak",
-            self._consecutive_count(negative_return),
+            utils.consecutive_true_count(negative_return),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -603,7 +547,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Measures how often consecutive returns keep the same sign.
         # ==========================================================
 
-        return_sign = np.sign(close_return)
+        return_sign = pd.Series(np.sign(close_return))
 
         same_return_direction = (return_sign != 0) & (
             return_sign == return_sign.shift(1)
@@ -673,7 +617,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "RangeExpansionStreak",
-            self._consecutive_count(expanding_range),
+            utils.consecutive_true_count(expanding_range),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -681,7 +625,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "RangeContractionStreak",
-            self._consecutive_count(contracting_range),
+            utils.consecutive_true_count(contracting_range),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -700,7 +644,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "BodyExpansionStreak",
-            self._consecutive_count(expanding_body),
+            utils.consecutive_true_count(expanding_body),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -708,7 +652,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "BodyContractionStreak",
-            self._consecutive_count(contracting_body),
+            utils.consecutive_true_count(contracting_body),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -726,7 +670,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "CloseAbovePrevMidStreak",
-            self._consecutive_count(close_above_prev_mid),
+            utils.consecutive_true_count(close_above_prev_mid),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -734,7 +678,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "CloseBelowPrevMidStreak",
-            self._consecutive_count(close_below_prev_mid),
+            utils.consecutive_true_count(close_below_prev_mid),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -750,7 +694,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "StrongUpSequenceStreak",
-            self._consecutive_count(strong_up_sequence),
+            utils.consecutive_true_count(strong_up_sequence),
             dtype="int16",
             valid_range=(0, None),
         )
@@ -758,7 +702,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "StrongDownSequenceStreak",
-            self._consecutive_count(strong_down_sequence),
+            utils.consecutive_true_count(strong_down_sequence),
             dtype="int16",
             valid_range=(0, None),
         )

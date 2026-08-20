@@ -7,12 +7,6 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -24,6 +18,8 @@ from .configuration import (
     validate_common_config,
     validate_windows,
 )
+
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
 ###############################################################################
 # Constants
@@ -70,10 +66,6 @@ class StatisticalCache:
     """
     Frequently reused series in StatisticalFeatures.
     """
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -123,12 +115,8 @@ class StatisticalFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name="StatisticalFeatures",
             category="statistical",
-            version="1.0.0",
             description="Statistical feature generator.",
-            feature_prefix="Stat",
-            tags=[
-                "statistical",
-            ],
+            feature_prefix="STAT",
         )
 
         super().__init__(
@@ -153,11 +141,13 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
+        external_cache = get_shared_feature_cache(data, context)
+
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._statistical_features(data)
+        data = self._statistical_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -170,21 +160,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
     ) -> StatisticalCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open_ = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return StatisticalCache(
-            open=open_,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return StatisticalCache()
 
     ####################################################################
     # Utility Functions
@@ -197,18 +173,19 @@ class StatisticalFeatures(BaseFeatureGenerator):
     def _statistical_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
 
-        c = df[CLOSE].astype("float64")
-        h = df[HIGH].astype("float64")
-        l = df[LOW].astype("float64")  # noqa: E741
+        c = cache.close
+        h = cache.high
+        l = cache.low  # noqa: E741
 
-        safe_close = c.where(c > 0)
+        safe_close = cache.safe_close
 
         log_close = pd.Series(np.log(safe_close))
         log_return = log_close.diff()
 
-        simple_return = c.pct_change()
+        simple_return = cache.returns
 
         abs_log_return = log_return.abs()
 

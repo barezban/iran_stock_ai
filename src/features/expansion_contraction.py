@@ -7,12 +7,6 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -24,6 +18,10 @@ from .configuration import (
     validate_common_config,
     validate_windows,
 )
+
+from .shared_cache import get_shared_feature_cache, SharedFeatureCache
+
+import utils
 
 ###############################################################################
 # Constants
@@ -76,11 +74,6 @@ class ExpansionContractionCache:
     Frequently reused series in Expansion/Contraction features generator.
     """
 
-    open: pd.Series
-    high: pd.Series
-    low: pd.Series
-    close: pd.Series
-
 ###############################################################################
 # Feature Generator
 ###############################################################################
@@ -128,13 +121,8 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name="ExpansionContractionFeatures",
             category="expansion-contraction",
-            version="1.0.0",
             description="Expansion-Contraction feature generator.",
-            feature_prefix="ExpCont",
-            tags=[
-                "expansion-contraction",
-            ],
-            feature_names=[]
+            feature_prefix="EXP",
         )
 
         super().__init__(
@@ -159,11 +147,13 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         data = self.prepare_frame(df, context)
 
+        external_cache = get_shared_feature_cache(data, context)
+
         #######################################################################
         # Feature generation
         #######################################################################
 
-        data = self._expansion_features(data)
+        data = self._expansion_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
 
@@ -173,17 +163,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _validate(df: pd.DataFrame) -> None:
-        required = (
-            OPEN,
-            HIGH,
-            LOW,
-            CLOSE,
-        )
-
-        missing = [c for c in required if c not in df.columns]
-
-        if missing:
-            raise ValueError(f"Missing required columns: {missing}")
+        pass
 
     ###############################################################################
     # Cache Builder
@@ -194,65 +174,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         df: pd.DataFrame,
     ) -> ExpansionContractionCache:
 
-        close = df[CLOSE]
-        high = df[HIGH]
-        low = df[LOW]
-        open = df[OPEN]
-
-        ###########################################################################
-        # Build cache
-        ###########################################################################
-
-        return ExpansionContractionCache(
-            open=open,
-            high=high,
-            low=low,
-            close=close,
-        )
+        return ExpansionContractionCache()
 
     ####################################################################
     # Utility Functions
     ####################################################################
-
-    @staticmethod
-    def _consecutive_count(condition: pd.Series) -> pd.Series:
-        """
-        Compute the length of the current consecutive run
-        where `condition` is True.
-
-        Example
-        -------
-        condition:
-        F T T F T T T
-
-        output:
-        0 1 2 0 1 2 3
-        """
-
-        groups = (~condition).cumsum()
-        return condition.groupby(groups).cumsum().astype(np.int16)
-
-    @staticmethod
-    def _boolean_streak(
-        condition: pd.Series,
-    ) -> pd.Series:
-        """
-        Vectorized consecutive-True counter.
-
-        Example
-        -------
-        False, True, True, False, True
-
-        ->
-        0, 1, 2, 0, 1
-        """
-
-        condition = condition.fillna(False).astype(bool)
-
-        groups = (~condition).cumsum()
-
-        return condition.astype("int32").groupby(groups).cumsum()
-
 
     ####################################################################
     # Expansion / Contraction Features Generator
@@ -261,14 +187,13 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
     def _expansion_features(
         self,
         df: pd.DataFrame,
+        cache: SharedFeatureCache,
     ) -> pd.DataFrame:
 
-        o = df[OPEN].astype("float64")
-        h = df[HIGH].astype("float64")
-        l = df[LOW].astype("float64")  # noqa: E741
-        c = df[CLOSE].astype("float64")
-
-        prev_c = c.shift(1)
+        o = cache.open
+        h = cache.high
+        l = cache.low  # noqa: E741
+        c = cache.close
 
         # ==========================================================
         # Basic components
@@ -303,14 +228,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # True Range
         # ==========================================================
 
-        true_range = pd.concat(
-            [
-                candle_range,
-                (h - prev_c).abs(),
-                (l - prev_c).abs(),
-            ],
-            axis=1,
-        ).max(axis=1)
+        true_range = cache.true_range
 
         # ==========================================================
         # 1. One-bar range expansion / contraction
@@ -628,7 +546,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         compression_state = range_compression < 0.80
 
-        compression_duration = self._boolean_streak(compression_state)
+        compression_duration = utils.consecutive_true_count(compression_state)
 
         self._add_feature(
             df,
@@ -792,7 +710,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         expansion_state = range_vs_mean[20] > 1.10
 
-        expansion_duration = self._boolean_streak(expansion_state)
+        expansion_duration = utils.consecutive_true_count(expansion_state)
 
         self._add_feature(
             df,

@@ -15,7 +15,7 @@ def rolling_zscore(
     window: int,
 ) -> pd.Series:
     """
-    Causal rolling z-score.
+    Causal rolling z-score using only current and historical observations.
     """
 
     mean = series.rolling(
@@ -173,7 +173,7 @@ def consecutive_true_count(
     condition: pd.Series,
 ) -> pd.Series:
     """
-    Current run length of consecutive True values.
+    Count consecutive True observations.
 
     Example
     -------
@@ -182,17 +182,107 @@ def consecutive_true_count(
     0, 1, 2, 0, 1
     """
 
-    boolean = (
+    condition = condition.fillna(False).astype(bool)
+
+    groups = (~condition).cumsum()
+
+    return condition.astype("int32").groupby(groups).cumsum()
+
+def fresh_event(
+    condition: pd.Series,
+) -> pd.Series:
+    """
+    Convert a persistent boolean state into a one-bar event.
+
+    Example
+    -------
+    False, True, True, True, False, True
+
+        ->
+
+    False, True, False, False, False, True
+    """
+
+    condition = (
         condition
         .fillna(False)
         .astype(bool)
     )
 
-    groups = (
-        ~boolean
-    ).cumsum()
+    return (
+        condition
+        &
+        ~condition.shift(
+            1,
+            fill_value=False,
+        )
+    )
 
-    return boolean.groupby(groups).cumsum()
+def unchanged_run_length(
+    series: pd.Series,
+    *,
+    rtol: float = 1e-10,
+    atol: float = 1e-12,
+) -> pd.Series:
+    """
+    Count consecutive candles for which a structural level has remained
+    effectively unchanged.
+
+    Examples
+    --------
+    Level:
+        100, 100, 100, 102, 102, 102
+
+    Output:
+          1,   2,   3,   1,   2,   3
+
+    Notes
+    -----
+    np.isclose() is used rather than exact equality to make the calculation
+    robust to floating-point representation.
+
+    Missing values produce NaN and restart the run.
+    """
+
+    values = series.to_numpy(dtype=np.float64)
+
+    result = np.full(
+        len(values),
+        np.nan,
+        dtype=np.float64,
+    )
+
+    run = 0
+
+    for i in range(len(values)):
+        current = values[i]
+
+        if not np.isfinite(current):
+            run = 0
+            continue
+
+        if i == 0 or not np.isfinite(values[i - 1]):
+            run = 1
+
+        elif np.isclose(
+            current,
+            values[i - 1],
+            rtol=rtol,
+            atol=atol,
+        ):
+            run += 1
+
+        else:
+            run = 1
+
+        result[i] = run
+
+    return pd.Series(
+        result,
+        index=series.index,
+        dtype="float64",
+    )
+
 
 ###########################################################################
 # Scaling Utilities
@@ -210,6 +300,19 @@ def safe_ratio(
         denominator
         + EPS
     )
+
+def min_max_normalize(
+    value: pd.Series,
+    minimum: float,
+    maximum: float,
+) -> pd.Series:
+    """
+    Normalize values into [0, 1].
+    """
+
+    x = (value - minimum) / (maximum - minimum + EPS)
+
+    return x.clip(0.0, 1.0)
 
 def signed_tanh(
     series: pd.Series,
@@ -300,7 +403,7 @@ def relative_difference(
         (reference.abs() + EPS)
     )
 
-def bars_since(
+def bars_since_event(
     event: pd.Series,
 ) -> pd.Series:
     """
@@ -309,35 +412,45 @@ def bars_since(
     Current event -> 0.
 
     Before the first event -> NaN.
+    
+    Example
+    -------
+    event:
+        False False True False False True False
+
+    result:
+        NaN NaN 0 1 2 0 1
+
+    This implementation is fully causal.
     """
 
-    boolean = (
-        event
-        .fillna(False)
-        .astype(bool)
-    )
+    event = event.fillna(False).astype(bool)
 
     positions = np.arange(
-        len(boolean),
+        len(event),
         dtype=np.float64,
     )
 
+    event_positions = np.where(
+        event.to_numpy(),
+        positions,
+        np.nan,
+    )
+
     last_event = pd.Series(
-        np.where(
-            boolean.to_numpy(),
-            positions,
-            np.nan,
-        ),
-        index=boolean.index,
+        event_positions,
+        index=event.index,
     ).ffill()
 
-    return (
+    result = (
         pd.Series(
             positions,
-            index=boolean.index,
+            index=event.index,
         )
         - last_event
     )
+
+    return result
 
 def cross_above(
     left: pd.Series,
@@ -411,3 +524,289 @@ def normalize_trend_series(
             + EPS
         )
     )
+
+#######################################################################
+
+###############################################################################
+# Rolling Regression Result
+###############################################################################
+
+@dataclass(slots=True)
+class RollingRegressionResult:
+    """
+    Results from one rolling least-squares regression calculation.
+
+    These values are primarily internal diagnostics.
+
+    Attributes
+    ----------
+    slope
+        Raw regression slope.
+
+    normalized_slope
+        Slope divided by the rolling mean level of the regressed series.
+
+    intercept
+        Rolling regression intercept.
+
+    r2
+        Coefficient of determination in [0, 1].
+
+    The normalized slope will eventually be exposed as an ML feature,
+    while R² will be retained internally and used by Trend Intelligence
+    to distinguish smooth trends from noisy ones.
+    """
+
+    slope: pd.Series
+    normalized_slope: pd.Series
+    intercept: pd.Series
+    r2: pd.Series
+    rmse: pd.Series
+    prediction: pd.Series
+    max_residual: pd.Series
+    residual_std: pd.Series
+
+def linear_regression(
+    series: pd.Series,
+    window: int,
+) -> RollingRegressionResult:
+    """
+    Compute rolling ordinary least-squares regression statistics.
+
+    For every complete rolling window, calculate:
+
+        slope
+        normalized slope
+        intercept
+        R²
+        RMSE
+        Prediction
+        Max_Residual
+        Residual_std
+
+    Parameters
+    ----------
+    series
+        Input series, typically one generated EMA.
+
+    window
+        Rolling regression window.
+
+    Returns
+    -------
+    RollingRegressionResult
+
+    Notes
+    -----
+    normalized_slope is defined as:
+
+        slope / abs(mean(series_window))
+
+    This makes the slope approximately scale-independent across stocks
+    with very different nominal prices.
+
+    R² measures how consistently the EMA follows a linear trend:
+
+        R² near 1
+            smooth, persistent trend
+
+        R² near 0
+            noisy / poorly defined trend
+    """
+
+    ###########################################################################
+    # Validation
+    ###########################################################################
+
+    if not isinstance(series, pd.Series):
+        raise TypeError("series must be a pandas Series.")
+
+    if not isinstance(window, int) or isinstance(window, bool) or window < 2:
+        raise ValueError("window must be an integer >= 2.")
+
+    ###########################################################################
+    # Fixed X coordinates
+    ###########################################################################
+
+    x = np.arange(
+        window,
+        dtype=np.float64,
+    )
+
+    x_mean: int = x.mean()
+
+    x_centered = x - x_mean
+
+    ss_x = np.sum(x_centered**2)
+
+    ###########################################################################
+    # Input
+    ###########################################################################
+
+    values = series.to_numpy(
+        dtype=np.float64,
+        copy=False,
+    )
+
+    n = len(values)
+
+    ###########################################################################
+    # Output arrays
+    ###########################################################################
+
+    slopes = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    normalized_slopes = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    intercepts = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    r2_values = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    rmse_values = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    fitted_values = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    max_residuals = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    residuals_std = np.full(
+        n,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    ###########################################################################
+    # Rolling regression
+    ###########################################################################
+
+    for end in range(
+        window - 1,
+        n,
+    ):
+        start = end - window + 1
+
+        y = values[start : end + 1]
+
+        #######################################################################
+        # Skip incomplete / invalid windows
+        #######################################################################
+
+        if not np.all(np.isfinite(y)):
+            continue
+
+        #######################################################################
+        # Center Y
+        #######################################################################
+
+        y_mean = y.mean()
+
+        y_centered = y - y_mean
+
+        #######################################################################
+        # Regression slope
+        #######################################################################
+
+        slope = np.sum(x_centered * y_centered) / ss_x
+
+        #######################################################################
+        # Intercept
+        #######################################################################
+
+        intercept = y_mean - slope * x_mean
+
+        #######################################################################
+        # Fitted values
+        #######################################################################
+
+        fitted = intercept + slope * x
+
+        #######################################################################
+        # R²
+        #######################################################################
+
+        ss_total = np.sum(y_centered**2)
+
+        residual = y - fitted
+
+        ss_residual = np.sum(residual ** 2)
+
+        if ss_total <= EPS:
+            r2 = 0.0
+        else:
+            r2 = 1.0 - ss_residual / ss_total
+
+        r2 = np.clip(
+            r2,
+            0.0,
+            1.0,
+        )
+
+        #######################################################################
+        # Normalized slope
+        #######################################################################
+
+        normalized_slope = slope / (abs(y_mean) + EPS)
+
+        #######################################################################
+        # Store
+        #######################################################################
+
+        slopes[end] = slope
+
+        normalized_slopes[end] = normalized_slope
+
+        intercepts[end] = intercept
+
+        r2_values[end] = r2
+
+        rmse_values[end] = np.sqrt(np.sum((y - fitted) ** 2) / n)
+
+        fitted_values[end] = fitted[-1]
+
+        max_residuals[end] = residual.max()
+
+        residuals_std[end] = residual.std()
+
+
+    ###########################################################################
+    # Return indexed Series
+    ###########################################################################
+
+    return RollingRegressionResult(
+        slope=pd.Series(slopes, index=series.index),
+        normalized_slope=pd.Series(normalized_slopes, index=series.index),
+        intercept=pd.Series(intercepts, index=series.index),
+        r2=pd.Series(r2_values, index=series.index),
+        rmse=pd.Series(rmse_values, index=series.index),
+        prediction=pd.Series(fitted_values, index=series.index),
+        max_residual=pd.Series(max_residuals, index=series.index),
+        residual_std=pd.Series(residuals_std, index=series.index),
+    )
+

@@ -34,13 +34,6 @@ import numpy as np
 import pandas as pd
 import pandas_ta as ta
 
-from config.constants import (
-    OPEN,
-    HIGH,
-    LOW,
-    CLOSE,
-)
-
 from .base import (
     BaseFeatureGenerator,
     FeatureContext,
@@ -57,6 +50,8 @@ from .configuration import (
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
 import utils
+
+from utils import RollingRegressionResult
 
 ###############################################################################
 # Constants
@@ -136,41 +131,6 @@ class MovingAverageCache:
     """
     
     ema: dict[int, pd.Series]
-
-###############################################################################
-# Rolling Regression Result
-###############################################################################
-
-@dataclass(slots=True)
-class RollingRegressionResult:
-    """
-    Results from one rolling least-squares regression calculation.
-
-    These values are primarily internal diagnostics.
-
-    Attributes
-    ----------
-    slope
-        Raw regression slope.
-
-    normalized_slope
-        Slope divided by the rolling mean level of the regressed series.
-
-    intercept
-        Rolling regression intercept.
-
-    r2
-        Coefficient of determination in [0, 1].
-
-    The normalized slope will eventually be exposed as an ML feature,
-    while R² will be retained internally and used by Trend Intelligence
-    to distinguish smooth trends from noisy ones.
-    """
-
-    slope: pd.Series
-    normalized_slope: pd.Series
-    intercept: pd.Series
-    r2: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -321,208 +281,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 periods[:-1],
                 periods[1:],
             )
-        )
-
-    @staticmethod
-    def _rolling_regression(
-        series: pd.Series,
-        window: int,
-    ) -> RollingRegressionResult:
-        """
-        Compute rolling ordinary least-squares regression statistics.
-
-        For every complete rolling window, calculate:
-
-            slope
-            normalized slope
-            intercept
-            R²
-
-        Parameters
-        ----------
-        series
-            Input series, typically one generated EMA.
-
-        window
-            Rolling regression window.
-
-        Returns
-        -------
-        RollingRegressionResult
-
-        Notes
-        -----
-        normalized_slope is defined as:
-
-            slope / abs(mean(series_window))
-
-        This makes the slope approximately scale-independent across stocks
-        with very different nominal prices.
-
-        R² measures how consistently the EMA follows a linear trend:
-
-            R² near 1
-                smooth, persistent trend
-
-            R² near 0
-                noisy / poorly defined trend
-        """
-
-        ###########################################################################
-        # Validation
-        ###########################################################################
-
-        if not isinstance(series, pd.Series):
-            raise TypeError("series must be a pandas Series.")
-
-        if not isinstance(window, int) or isinstance(window, bool) or window < 2:
-            raise ValueError("window must be an integer >= 2.")
-
-        ###########################################################################
-        # Fixed X coordinates
-        ###########################################################################
-
-        x = np.arange(
-            window,
-            dtype=np.float64,
-        )
-
-        x_mean = x.mean()
-
-        x_centered = x - x_mean
-
-        ss_x = np.sum(x_centered**2)
-
-        ###########################################################################
-        # Input
-        ###########################################################################
-
-        values = series.to_numpy(
-            dtype=np.float64,
-            copy=False,
-        )
-
-        n = len(values)
-
-        ###########################################################################
-        # Output arrays
-        ###########################################################################
-
-        slopes = np.full(
-            n,
-            np.nan,
-            dtype=np.float64,
-        )
-
-        normalized_slopes = np.full(
-            n,
-            np.nan,
-            dtype=np.float64,
-        )
-
-        intercepts = np.full(
-            n,
-            np.nan,
-            dtype=np.float64,
-        )
-
-        r2_values = np.full(
-            n,
-            np.nan,
-            dtype=np.float64,
-        )
-
-        ###########################################################################
-        # Rolling regression
-        ###########################################################################
-
-        for end in range(
-            window - 1,
-            n,
-        ):
-            start = end - window + 1
-
-            y = values[start : end + 1]
-
-            #######################################################################
-            # Skip incomplete / invalid windows
-            #######################################################################
-
-            if not np.all(np.isfinite(y)):
-                continue
-
-            #######################################################################
-            # Center Y
-            #######################################################################
-
-            y_mean = y.mean()
-
-            y_centered = y - y_mean
-
-            #######################################################################
-            # Regression slope
-            #######################################################################
-
-            slope = np.sum(x_centered * y_centered) / ss_x
-
-            #######################################################################
-            # Intercept
-            #######################################################################
-
-            intercept = y_mean - slope * x_mean
-
-            #######################################################################
-            # Fitted values
-            #######################################################################
-
-            fitted = intercept + slope * x
-
-            #######################################################################
-            # R²
-            #######################################################################
-
-            ss_total = np.sum(y_centered**2)
-
-            ss_residual = np.sum((y - fitted) ** 2)
-
-            if ss_total <= EPS:
-                r2 = 0.0
-            else:
-                r2 = 1.0 - ss_residual / ss_total
-
-            r2 = np.clip(
-                r2,
-                0.0,
-                1.0,
-            )
-
-            #######################################################################
-            # Normalized slope
-            #######################################################################
-
-            normalized_slope = slope / (abs(y_mean) + EPS)
-
-            #######################################################################
-            # Store
-            #######################################################################
-
-            slopes[end] = slope
-
-            normalized_slopes[end] = normalized_slope
-
-            intercepts[end] = intercept
-
-            r2_values[end] = r2
-
-        ###########################################################################
-        # Return indexed Series
-        ###########################################################################
-
-        return RollingRegressionResult(
-            slope=pd.Series(slopes, index=series.index),
-            normalized_slope=pd.Series(normalized_slopes, index=series.index),
-            intercept=pd.Series(intercepts, index=series.index),
-            r2=pd.Series(r2_values, index=series.index),
         )
 
     ###############################################################################
@@ -916,7 +674,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             # Rolling regression
             #######################################################################
 
-            regression = self._rolling_regression(
+            regression = utils.linear_regression(
                 series=ema,
                 window=self._config.slope_window,
             )
