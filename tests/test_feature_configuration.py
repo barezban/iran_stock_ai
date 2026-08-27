@@ -57,7 +57,7 @@ class DummyFeature(BaseFeatureGenerator):
     def transform(self, df: pd.DataFrame, context=None) -> pd.DataFrame:
         self.executed = True
         result = df.copy()
-        self.add_feature(
+        self._add_feature(
             result,
             f"{self.category}_dummy",
             pd.Series(1.0, index=result.index),
@@ -239,7 +239,7 @@ def test_pipeline_wraps_generator_failure_in_domain_error() -> None:
         lambda: ExpansionContractionConfig(expansion_windows=()),
         lambda: StatisticalConfig(statistical_windows=(20, 10)),
         lambda: SwingStructureConfig(swing_windows=(3, 3)),
-        lambda: PriceActionConfig(dojiLike_bodyToRange_ratio=1.0),
+        lambda: PriceActionConfig(doji_like_body_to_range_ratio=1.0),
         lambda: IchimokuConfig(tenkan=26, kijun=9, senkou=52),
         lambda: TimeFeaturesConfig(boundary_window=0),
         lambda: CrossSectionalConfig(minimum_symbols=1),
@@ -321,11 +321,11 @@ def test_split_generators_use_their_configured_prefixes_and_windows() -> None:
 
     expected_columns = (
         "Custom_Body",
-        "Custom_Slope_3",
-        "Custom_Position_4",
-        "Custom_RangeExpansion_W4",
-        "Custom_PivotHigh_W2",
-        "Custom_MeanReturn_W6",
+        "Custom_Slope3",
+        "Custom_PriorRangePosition4",
+        "Custom_RangeVsMean4",
+        "Custom_SwingHigh2",
+        "Custom_MeanAbsReturn6",
     )
     assert all(column in result for column, result in zip(expected_columns, results))
     assert "Custom_Slope_5" not in results[1]

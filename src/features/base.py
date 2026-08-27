@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self, List, Optional, Union
+from typing import Any, Self, Optional, Union
 
 import pandas as pd
 import numpy as np
@@ -33,6 +33,7 @@ class FeatureMetadata:
     feature_prefix: str = ""
     dependencies: Sequence[str] = ()
     tags: Sequence[str] = ()
+    feature_names: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         name = self.name.strip()
@@ -158,6 +159,7 @@ class FeatureContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     identity: dict[str, Any] = field(default_factory=dict)
     _pipeline_owns_dataframe: bool = field(default=False, repr=False)
+    _pipeline_validated_ohlc: bool = field(default=False, repr=False)
 
 
 class BaseFeatureGenerator(
@@ -249,12 +251,21 @@ class BaseFeatureGenerator(
         return self._metadata.category
 
     @property
+    def feature_names(self) -> list[str]:
+        return self._metadata.feature_names
+
+    @feature_names.setter
+    def feature_names(self, value: Sequence[str]) -> None:
+        self._metadata.feature_names = list(value)
+
+    @property
     def generated_features(self) -> list[str]:
         return self._generated_features
 
     @generated_features.setter
     def generated_features(self, value: Sequence[str]) -> None:
         self._generated_features = list(value)
+        self._metadata.feature_names = list(value)
 
     @abstractmethod
     def transform(
@@ -341,8 +352,16 @@ class BaseFeatureGenerator(
         if context is not None and not isinstance(context, FeatureContext):
             raise TypeError("context must be FeatureContext when provided.")
         if context is not None and context._pipeline_owns_dataframe:
-            return df
-        return df.copy(deep=self.copy_input)
+            prepared = df
+        else:
+            prepared = df.copy(deep=self.copy_input)
+        if (
+            context is None
+            and self.batch_feature_assembly
+            and self._active_batch_frame_id != id(prepared)
+        ):
+            self.begin_feature_batch(prepared)
+        return prepared
 
     def begin_feature_batch(self, df: pd.DataFrame) -> None:
         """Begin buffering generated feature columns for one target frame."""
@@ -394,6 +413,7 @@ class BaseFeatureGenerator(
             self._generated_features = [
                 column for column in df.columns if column not in set(source_columns)
             ]
+        self._metadata.feature_names = list(self._generated_features)
 
         return df
 
@@ -668,15 +688,13 @@ class BaseFeatureGenerator(
             self._generated_features.append(normalized_name)
 
 
-    def get_feature(
+    def _get_feature(
         self,
         df: pd.DataFrame,
         name: str,
         postfix: str | None = None
     ) -> pd.Series:
-        """
-        Get one feature .
-        """
+        """Return one generated feature, including pending batched columns."""
         
         normalized_name = self._feature_column_name(name, postfix)
 
@@ -700,17 +718,15 @@ class BaseFeatureGenerator(
 
         return df[normalized_name]
 
-    def get_features(
+    def _get_features(
             self,
             df: pd.DataFrame,
             names: list[str],
             postfixes: list[str] | None = None
     ) -> pd.DataFrame:
-        """
-        Get a batch of feature .
-        """
+        """Return generated features, including pending batched columns."""
 
-        if (postfixes is not None) & (len(names) != len(postfixes)):
+        if postfixes is not None and len(names) != len(postfixes):
             raise ValueError("Number of names and postfixes do not match.")
 
         normalized_names = [

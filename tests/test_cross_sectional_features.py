@@ -6,10 +6,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from config.constants import CLOSE, DATE_COLUMN, HIGH, LOW, OPEN, VALUE
+from config.constants import CLOSE, DATE_COLUMN, HIGH, LOW, OPEN
 from config.paths import Paths
 from src.features.base import BaseFeatureGenerator, FeatureContext, FeatureMetadata
-from src.features.cross_sectional import CrossSectionalConfig, CrossSectionalFeatures
+from src.features.cross_sectional import (
+    CrossSectionalConfig,
+    CrossSectionalFeatures,
+    Market,
+)
 from src.features.cross_sectional_pipeline import CrossSectionalFeaturePipeline
 from src.features.pipeline import FeaturePipeline, FeaturePipelineConfig
 from src.features.universe_pipeline import UniverseFeatureConfig, UniverseFeaturePipeline
@@ -139,6 +143,32 @@ def test_constant_rank_group_receives_neutral_score() -> None:
     assert result["CS_ROC_3_Rank"].eq(0.5).all()
 
 
+def test_percentile_rank_has_market_and_sector_endpoints() -> None:
+    panel = _panel()
+    generator = CrossSectionalFeatures(
+        CrossSectionalConfig(
+            minimum_symbols=3,
+            minimum_sector_symbols=3,
+            minimum_valid_fraction=1.0,
+            minimum_sector_valid_fraction=1.0,
+            strict_source_columns=False,
+        )
+    )
+    cache = generator._build_cache(panel)
+
+    market_rank = generator._percentile_rank(panel["ROC_3"], cache)
+    sector_rank = generator._percentile_rank(
+        panel["ROC_3"], cache, market=Market.SECTOR
+    )
+    constant_rank = generator._percentile_rank(
+        pd.Series(1.0, index=panel.index), cache
+    )
+
+    assert market_rank.tolist() == pytest.approx([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    assert sector_rank.tolist() == pytest.approx([0.0, 0.5, 1.0, 0.0, 0.5, 1.0])
+    assert constant_rank.eq(0.5).all()
+
+
 def test_transform_rejects_existing_generated_feature_columns() -> None:
     panel = _panel()
     panel["CS_ROC_3_Rank"] = -1.0
@@ -146,6 +176,20 @@ def test_transform_rejects_existing_generated_feature_columns() -> None:
     with pytest.raises(ValueError, match="would be overwritten"):
         CrossSectionalFeatures(
             CrossSectionalConfig(
+                minimum_symbols=3,
+                strict_source_columns=False,
+            )
+        ).transform(panel)
+
+
+def test_collision_detection_uses_the_configured_output_prefix() -> None:
+    panel = _panel()
+    panel["Universe_ROC_3_Rank"] = -1.0
+
+    with pytest.raises(ValueError, match="would be overwritten"):
+        CrossSectionalFeatures(
+            CrossSectionalConfig(
+                feature_prefix="Universe",
                 minimum_symbols=3,
                 strict_source_columns=False,
             )
@@ -273,7 +317,7 @@ def test_disabled_feature_families_do_not_require_their_source_columns() -> None
     result = CrossSectionalFeatures(config).transform(panel)
 
     assert "CS_ROC_3_Rank" not in result
-    assert "CS_RelativeVolume20_Rank" not in result
+    assert "CS_VOL_RelativeVolume20_Rank" not in result
     assert "CS_ATRRatio14_SafetyRank" not in result
     assert "CS_TrendAlignment_StrengthRank" not in result
     assert "CS_CrossSectionalOpportunityScore" in result
@@ -367,15 +411,15 @@ def test_default_strict_source_schema_executes_all_feature_families() -> None:
     result = CrossSectionalFeatures(config).transform(panel)
 
     expected = {
-        "CS_ROC_3_Rank",
-        "CS_VolumeCompositeScore_Rank",
-        f"CS_{VALUE}_Rank",
-        "CS_HistoricalVolatility20_SafetyRank",
-        "CS_ST20_CVaR95_SafetyRank",
-        "CS_ST20_EfficiencyRatio_QualityRank",
-        "CS_EMAAlignmentScore_StrengthRank",
-        "CS_SRCompositeScore_StrengthRank",
-        "CS_IchimokuCompositeStrength_StrengthRank",
+        "CS_MOM_ROC3_Rank",
+        "CS_VOL_VolumeCompositeScore_Rank",
+        "CS_VOL_Turnover_LiquidityRank",
+        "CS_VOLA_RealizedVol20_SafetyRank",
+        "CS_RISK_CVaR95_20_SafetyRank",
+        "CS_RISK_EfficiencyRatio20_QualityRank",
+        "CS_MA_EMAAlignmentScore_StrengthRank",
+        "CS_SR_SupportQuality20_StrengthRank",
+        "CS_ICH_IchimokuTrendStrength_StrengthRank",
         "CS_CrossSectionalOpportunityScore",
     }
     assert expected.issubset(result.columns)
@@ -465,6 +509,16 @@ def test_panel_pipeline_consumes_universe_pipeline_output() -> None:
 def test_single_symbol_pipeline_rejects_cross_sectional_generator() -> None:
     with pytest.raises(TypeError, match="CrossSectionalFeaturePipeline"):
         FeaturePipeline().add(CrossSectionalFeatures())
+
+
+def test_generator_exposes_its_validated_configuration() -> None:
+    config = CrossSectionalConfig(
+        minimum_symbols=3,
+        strict_source_columns=False,
+    )
+    generator = CrossSectionalFeatures(config)
+
+    assert generator.config is config
 
 
 def test_panel_pipeline_uses_validated_feature_cache(tmp_path) -> None:

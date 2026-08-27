@@ -14,20 +14,17 @@ from .base import (
 )
 
 from .configuration import (
+    SUPPORTED_FLOAT_DTYPES,
     resolve_feature_config,
     validate_common_config,
+    validate_non_blank,
+    validate_positive_float,
     validate_windows,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
-import utils
-
-###############################################################################
-# Constants
-###############################################################################
-
-EPS = 1e-10
+from . import utils
 
 ###############################################################################
 # Configuration
@@ -42,8 +39,8 @@ class ExpansionContractionConfig:
     enabled: bool = True
     copy: bool = False
     float_dtype: str = "float32"
-    int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "EXP"
 
     ###########################################################################
     # Rolling windows
@@ -55,24 +52,112 @@ class ExpansionContractionConfig:
     # Thresholds
     ###########################################################################
 
+    deep_compression_ratio_threshold: float = 0.60
+    squeeze_ratio_threshold: float = 0.70
+    compression_ratio_threshold: float = 0.80
+
+    expansion_persistence_ratio_threshold: float = 1.10
+    directional_expansion_ratio_threshold: float = 1.25
+    expansion_release_ratio_threshold: float = 1.50
+
+    volatility_contraction_ratio_threshold: float = 0.70
+    volatility_expansion_ratio_threshold: float = 1.30
+
+    wick_body_fraction_threshold: float = 0.35
+    strong_body_fraction_threshold: float = 0.65
+
     def __post_init__(self) -> None:
         validate_common_config(self)
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
+
+        try:
+            float_dtype = np.dtype(self.float_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError(
+                "float_dtype must identify a NumPy floating dtype."
+            ) from cause
+        if float_dtype.name not in SUPPORTED_FLOAT_DTYPES:
+            choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
+            raise ValueError(f"float_dtype must be one of: {choices}.")
+        object.__setattr__(self, "float_dtype", float_dtype.name)
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
 
         object.__setattr__(
             self,
             "expansion_windows",
-            validate_windows("expansion_windows", getattr(self, "expansion_windows")),
+            validate_windows(
+                "expansion_windows",
+                self.expansion_windows,
+                minimum_count=2,
+            ),
         )
 
-###############################################################################
-# Cache
-###############################################################################
+        threshold_names = (
+            "deep_compression_ratio_threshold",
+            "squeeze_ratio_threshold",
+            "compression_ratio_threshold",
+            "expansion_persistence_ratio_threshold",
+            "directional_expansion_ratio_threshold",
+            "expansion_release_ratio_threshold",
+            "volatility_contraction_ratio_threshold",
+            "volatility_expansion_ratio_threshold",
+            "wick_body_fraction_threshold",
+            "strong_body_fraction_threshold",
+        )
+        for name in threshold_names:
+            object.__setattr__(
+                self,
+                name,
+                validate_positive_float(name, getattr(self, name)),
+            )
 
-@dataclass(slots=True)
-class ExpansionContractionCache:
-    """
-    Frequently reused series in Expansion/Contraction features generator.
-    """
+        compression_thresholds = (
+            self.deep_compression_ratio_threshold,
+            self.squeeze_ratio_threshold,
+            self.compression_ratio_threshold,
+            1.0,
+        )
+        if compression_thresholds != tuple(sorted(set(compression_thresholds))):
+            raise ValueError(
+                "Compression thresholds must satisfy deep < squeeze < "
+                "compression < 1."
+            )
+
+        expansion_thresholds = (
+            1.0,
+            self.expansion_persistence_ratio_threshold,
+            self.directional_expansion_ratio_threshold,
+            self.expansion_release_ratio_threshold,
+        )
+        if expansion_thresholds != tuple(sorted(set(expansion_thresholds))):
+            raise ValueError(
+                "Expansion thresholds must satisfy 1 < persistence < "
+                "directional < release."
+            )
+
+        if not (
+            self.volatility_contraction_ratio_threshold
+            < 1.0
+            < self.volatility_expansion_ratio_threshold
+        ):
+            raise ValueError(
+                "Volatility thresholds must satisfy contraction < 1 < expansion."
+            )
+
+        if not (
+            self.wick_body_fraction_threshold
+            < self.strong_body_fraction_threshold
+            < 1.0
+        ):
+            raise ValueError(
+                "Body-fraction thresholds must satisfy 0 < wick < strong < 1."
+            )
 
 ###############################################################################
 # Feature Generator
@@ -122,7 +207,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
             name="ExpansionContractionFeatures",
             category="expansion-contraction",
             description="Expansion-Contraction feature generator.",
-            feature_prefix="EXP",
+            feature_prefix=self._config.feature_prefix,
         )
 
         super().__init__(
@@ -133,6 +218,24 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
     ####################################################################
     # public API
     ####################################################################
+
+    @staticmethod
+    def _binary_state(
+        condition: pd.Series,
+        *required: pd.Series,
+    ) -> pd.Series:
+        """Return numeric 0/1 without converting unavailable inputs to zero."""
+        valid = pd.Series(True, index=condition.index)
+        for series in required:
+            valid &= series.notna()
+        return condition.astype(np.float64).where(valid)
+
+    @staticmethod
+    def _state_run_length(state: pd.Series) -> pd.Series:
+        """Count consecutive true states while preserving warm-up missingness."""
+        return utils.consecutive_true_count(state.eq(1.0)).astype(np.float64).where(
+            state.notna()
+        )
 
     def transform(
         self,
@@ -156,25 +259,6 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         data = self._expansion_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
-
-    ###########################################################################
-    # Validation
-    ###########################################################################
-
-    @staticmethod
-    def _validate(df: pd.DataFrame) -> None:
-        pass
-
-    ###############################################################################
-    # Cache Builder
-    ###############################################################################
-
-    @staticmethod
-    def _build_cache(
-        df: pd.DataFrame,
-    ) -> ExpansionContractionCache:
-
-        return ExpansionContractionCache()
 
     ####################################################################
     # Utility Functions
@@ -245,19 +329,28 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
             valid_range=(0.0, None),
         )
 
+        range_expanded = self._binary_state(
+            candle_range > prev_range, candle_range, prev_range
+        )
+        range_contracted = self._binary_state(
+            candle_range < prev_range, candle_range, prev_range
+        )
+
         self._add_feature(
             df,
             "RangeExpanded",
-            (candle_range > prev_range).astype(np.int8),
-            dtype="int8",
+            range_expanded,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "RangeContracted",
-            (candle_range < prev_range).astype(np.int8),
-            dtype="int8",
+            range_contracted,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -276,19 +369,26 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
             valid_range=(0.0, None),
         )
 
+        body_expanded = self._binary_state(abs_body > prev_body, abs_body, prev_body)
+        body_contracted = self._binary_state(
+            abs_body < prev_body, abs_body, prev_body
+        )
+
         self._add_feature(
             df,
             "BodyExpanded",
-            (abs_body > prev_body).astype(np.int8),
-            dtype="int8",
+            body_expanded,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "BodyContracted",
-            (abs_body < prev_body).astype(np.int8),
-            dtype="int8",
+            body_contracted,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -327,6 +427,10 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         windows = self._config.expansion_windows
+        short_window = windows[0]
+        long_window = windows[-1]
+        window_pair = f"{short_window}_{long_window}"
+        zscore_windows = windows[1:] if len(windows) > 1 else windows
 
         range_vs_mean: dict[int, pd.Series] = {}
         body_vs_mean: dict[int, pd.Series] = {}
@@ -386,7 +490,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 6. Range z-score
         # ==========================================================
 
-        for window in (10, 20):
+        for window in zscore_windows:
             mean_range = candle_range.rolling(
                 window=window,
                 min_periods=window,
@@ -410,7 +514,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 7. Body z-score
         # ==========================================================
 
-        for window in (10, 20):
+        for window in zscore_windows:
             mean_body = abs_body.rolling(
                 window=window,
                 min_periods=window,
@@ -437,21 +541,21 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # average range.
         # ==========================================================
 
-        mean_range_5 = candle_range.rolling(
-            5,
-            min_periods=5,
+        mean_range_short = candle_range.rolling(
+            short_window,
+            min_periods=short_window,
         ).mean()
 
-        mean_range_20 = candle_range.rolling(
-            20,
-            min_periods=20,
+        mean_range_long = candle_range.rolling(
+            long_window,
+            min_periods=long_window,
         ).mean()
 
-        range_compression = mean_range_5 / mean_range_20.replace(0, np.nan)
+        range_compression = mean_range_short / mean_range_long.replace(0, np.nan)
 
         self._add_feature(
             df,
-            "RangeCompression5_20",
+            f"RangeCompression{short_window}_{long_window}",
             range_compression,
             valid_range=(0.0, None),
         )
@@ -460,21 +564,21 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 9. True-range compression
         # ==========================================================
 
-        mean_tr_5 = true_range.rolling(
-            5,
-            min_periods=5,
+        mean_tr_short = true_range.rolling(
+            short_window,
+            min_periods=short_window,
         ).mean()
 
-        mean_tr_20 = true_range.rolling(
-            20,
-            min_periods=20,
+        mean_tr_long = true_range.rolling(
+            long_window,
+            min_periods=long_window,
         ).mean()
 
-        tr_compression = mean_tr_5 / mean_tr_20.replace(0, np.nan)
+        tr_compression = mean_tr_short / mean_tr_long.replace(0, np.nan)
 
         self._add_feature(
             df,
-            "TrueRangeCompression5_20",
+            f"TrueRangeCompression{short_window}_{long_window}",
             tr_compression,
             valid_range=(0.0, None),
         )
@@ -483,25 +587,23 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 10. Return-volatility compression
         # ==========================================================
 
-        log_close = pd.Series(np.log(c.where(c > 0)))
+        log_return = cache.log_returns
 
-        log_return = log_close.diff()
-
-        vol5 = log_return.rolling(
-            5,
-            min_periods=5,
+        vol_short = log_return.rolling(
+            short_window,
+            min_periods=short_window,
         ).std(ddof=0)
 
-        vol20 = log_return.rolling(
-            20,
-            min_periods=20,
+        vol_long = log_return.rolling(
+            long_window,
+            min_periods=long_window,
         ).std(ddof=0)
 
-        volatility_compression = vol5 / vol20.replace(0, np.nan)
+        volatility_compression = vol_short / vol_long.replace(0, np.nan)
 
         self._add_feature(
             df,
-            "VolatilityCompression5_20",
+            f"VolatilityCompression{short_window}_{long_window}",
             volatility_compression,
             valid_range=(0.0, None),
         )
@@ -509,17 +611,23 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # ==========================================================
         # 11. Squeeze state
         #
-        # < 0.70 means recent range has contracted materially
-        # relative to its 20-bar baseline.
+        # Both compression ratios below the configured squeeze threshold mean
+        # recent volatility has contracted materially relative to its baseline.
         # ==========================================================
 
-        squeeze = (range_compression < 0.70) & (volatility_compression < 0.70)
+        squeeze = self._binary_state(
+            (range_compression < self._config.squeeze_ratio_threshold)
+            & (volatility_compression < self._config.squeeze_ratio_threshold),
+            range_compression,
+            volatility_compression,
+        )
 
         self._add_feature(
             df,
-            "Squeeze",
-            squeeze.astype(np.int8),
-            dtype="int8",
+            f"Squeeze{window_pair}",
+            squeeze,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -535,24 +643,28 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "SqueezeIntensity",
+            f"SqueezeIntensity{window_pair}",
             squeeze_intensity,
-            valid_range=(0.0, None),
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         # ==========================================================
         # 13. Compression duration
         # ==========================================================
 
-        compression_state = range_compression < 0.80
+        compression_state = self._binary_state(
+            range_compression < self._config.compression_ratio_threshold,
+            range_compression,
+        )
 
-        compression_duration = utils.consecutive_true_count(compression_state)
+        compression_duration = self._state_run_length(compression_state)
 
         self._add_feature(
             df,
-            "CompressionDuration",
+            f"CompressionDuration{window_pair}",
             compression_duration,
-            dtype="int16",
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -560,13 +672,17 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 14. Deep compression
         # ==========================================================
 
-        deep_compression = range_compression < 0.60
+        deep_compression = self._binary_state(
+            range_compression < self._config.deep_compression_ratio_threshold,
+            range_compression,
+        )
 
         self._add_feature(
             df,
-            "DeepCompression",
-            deep_compression.astype(np.int8),
-            dtype="int8",
+            f"DeepCompression{window_pair}",
+            deep_compression,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -577,15 +693,21 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # compression.
         # ==========================================================
 
-        expansion_after_compression = (
-            range_vs_mean[20] > 1.5
-        ) & compression_state.shift(1).fillna(False)
+        previous_compression_state = compression_state.shift(1)
+        expansion_after_compression = self._binary_state(
+            (range_vs_mean[long_window]
+             > self._config.expansion_release_ratio_threshold)
+            & (previous_compression_state == 1.0),
+            range_vs_mean[long_window],
+            previous_compression_state,
+        )
 
         self._add_feature(
             df,
-            "ExpansionAfterCompression",
-            expansion_after_compression.astype(np.int8),
-            dtype="int8",
+            f"ExpansionAfterCompression{window_pair}",
+            expansion_after_compression,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -599,13 +721,13 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         prior_compression_strength = (1.0 - range_compression.shift(1)).clip(lower=0)
 
-        current_expansion_strength = (range_vs_mean[20] - 1.0).clip(lower=0)
+        current_expansion_strength = (range_vs_mean[long_window] - 1.0).clip(lower=0)
 
         energy_release = prior_compression_strength * current_expansion_strength
 
         self._add_feature(
             df,
-            "EnergyReleaseScore",
+            f"EnergyReleaseScore{window_pair}",
             energy_release,
             valid_range=(0.0, None),
         )
@@ -619,25 +741,34 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         bullish = c > o
         bearish = c < o
 
-        large_range = range_vs_mean[20] > 1.25
+        large_range = (
+            range_vs_mean[long_window]
+            > self._config.directional_expansion_ratio_threshold
+        )
 
-        bullish_expansion = bullish & large_range
+        bullish_expansion = self._binary_state(
+            bullish & large_range, range_vs_mean[long_window]
+        )
 
-        bearish_expansion = bearish & large_range
+        bearish_expansion = self._binary_state(
+            bearish & large_range, range_vs_mean[long_window]
+        )
 
         self._add_feature(
             df,
-            "BullishRangeExpansion",
-            bullish_expansion.astype(np.int8),
-            dtype="int8",
+            f"BullishRangeExpansion{long_window}",
+            bullish_expansion,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
-            "BearishRangeExpansion",
-            bearish_expansion.astype(np.int8),
-            dtype="int8",
+            f"BearishRangeExpansion{long_window}",
+            bearish_expansion,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -647,11 +778,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         signed_direction = np.sign(body)
 
-        directional_expansion_strength = signed_direction * (range_vs_mean[20] - 1.0)
+        directional_expansion_strength = signed_direction * (range_vs_mean[long_window] - 1.0)
 
         self._add_feature(
             df,
-            "DirectionalExpansionStrength",
+            f"DirectionalExpansionStrength{long_window}",
             directional_expansion_strength,
         )
 
@@ -659,13 +790,21 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 19. Large body + large range confirmation
         # ==========================================================
 
-        body_range_confirmation = (range_vs_mean[20] > 1.25) & (body_vs_mean[20] > 1.25)
+        body_range_confirmation = self._binary_state(
+            (range_vs_mean[long_window]
+             > self._config.directional_expansion_ratio_threshold)
+            & (body_vs_mean[long_window]
+               > self._config.directional_expansion_ratio_threshold),
+            range_vs_mean[long_window],
+            body_vs_mean[long_window],
+        )
 
         self._add_feature(
             df,
-            "BodyRangeExpansionConfirmation",
-            body_range_confirmation.astype(np.int8),
-            dtype="int8",
+            f"BodyRangeExpansionConfirmation{long_window}",
+            body_range_confirmation,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -677,13 +816,20 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         body_fraction = abs_body / safe_range
 
-        strong_body_expansion = (range_vs_mean[20] > 1.25) & (body_fraction > 0.65)
+        strong_body_expansion = self._binary_state(
+            (range_vs_mean[long_window]
+             > self._config.directional_expansion_ratio_threshold)
+            & (body_fraction > self._config.strong_body_fraction_threshold),
+            range_vs_mean[long_window],
+            body_fraction,
+        )
 
         self._add_feature(
             df,
-            "StrongBodyExpansion",
-            strong_body_expansion.astype(np.int8),
-            dtype="int8",
+            f"StrongBodyExpansion{long_window}",
+            strong_body_expansion,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -694,13 +840,20 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # indecision rather than directional continuation.
         # ==========================================================
 
-        wick_driven_expansion = (range_vs_mean[20] > 1.25) & (body_fraction < 0.35)
+        wick_driven_expansion = self._binary_state(
+            (range_vs_mean[long_window]
+             > self._config.directional_expansion_ratio_threshold)
+            & (body_fraction < self._config.wick_body_fraction_threshold),
+            range_vs_mean[long_window],
+            body_fraction,
+        )
 
         self._add_feature(
             df,
-            "WickDrivenExpansion",
-            wick_driven_expansion.astype(np.int8),
-            dtype="int8",
+            f"WickDrivenExpansion{long_window}",
+            wick_driven_expansion,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -708,15 +861,19 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 22. Expansion persistence
         # ==========================================================
 
-        expansion_state = range_vs_mean[20] > 1.10
+        expansion_state = self._binary_state(
+            range_vs_mean[long_window]
+            > self._config.expansion_persistence_ratio_threshold,
+            range_vs_mean[long_window],
+        )
 
-        expansion_duration = utils.consecutive_true_count(expansion_state)
+        expansion_duration = self._state_run_length(expansion_state)
 
         self._add_feature(
             df,
-            "ExpansionDuration",
+            f"ExpansionDuration{long_window}",
             expansion_duration,
-            dtype="int16",
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -725,9 +882,8 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         expansion_fraction5 = (
-            expansion_state.astype(float)
-            .rolling(
-                5,
+            expansion_state.rolling(
+                short_window,
                 min_periods=1,
             )
             .mean()
@@ -735,7 +891,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "ExpansionFraction5",
+            f"ExpansionFraction{short_window}",
             expansion_fraction5,
             normalized=True,
         )
@@ -754,7 +910,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "VolatilityRegimeChange",
+            f"VolatilityRegimeChange{window_pair}",
             volatility_regime_change,
         )
 
@@ -762,13 +918,18 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 25. Volatility expansion flag
         # ==========================================================
 
-        volatility_expansion = volatility_compression > 1.30
+        volatility_expansion = self._binary_state(
+            volatility_compression
+            > self._config.volatility_expansion_ratio_threshold,
+            volatility_compression,
+        )
 
         self._add_feature(
             df,
-            "VolatilityExpansion",
-            volatility_expansion.astype(np.int8),
-            dtype="int8",
+            f"VolatilityExpansion{window_pair}",
+            volatility_expansion,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -776,13 +937,18 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 26. Volatility contraction flag
         # ==========================================================
 
-        volatility_contraction = volatility_compression < 0.70
+        volatility_contraction = self._binary_state(
+            volatility_compression
+            < self._config.volatility_contraction_ratio_threshold,
+            volatility_compression,
+        )
 
         self._add_feature(
             df,
-            "VolatilityContraction",
-            volatility_contraction.astype(np.int8),
-            dtype="int8",
+            f"VolatilityContraction{window_pair}",
+            volatility_contraction,
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -792,11 +958,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # Is range expansion itself increasing?
         # ==========================================================
 
-        expansion_acceleration = range_vs_mean[5] - range_vs_mean[20]
+        expansion_acceleration = range_vs_mean[short_window] - range_vs_mean[long_window]
 
         self._add_feature(
             df,
-            "ExpansionAcceleration",
+            f"ExpansionAcceleration{window_pair}",
             expansion_acceleration,
         )
 
@@ -804,11 +970,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 28. Body expansion acceleration
         # ==========================================================
 
-        body_expansion_acceleration = body_vs_mean[5] - body_vs_mean[20]
+        body_expansion_acceleration = body_vs_mean[short_window] - body_vs_mean[long_window]
 
         self._add_feature(
             df,
-            "BodyExpansionAcceleration",
+            f"BodyExpansionAcceleration{window_pair}",
             body_expansion_acceleration,
         )
 
@@ -816,11 +982,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 29. True-range expansion acceleration
         # ==========================================================
 
-        tr_expansion_acceleration = tr_vs_mean[5] - tr_vs_mean[20]
+        tr_expansion_acceleration = tr_vs_mean[short_window] - tr_vs_mean[long_window]
 
         self._add_feature(
             df,
-            "TrueRangeExpansionAcceleration",
+            f"TrueRangeExpansionAcceleration{window_pair}",
             tr_expansion_acceleration,
         )
 
@@ -847,11 +1013,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # large range AND directional body dominance.
         # ==========================================================
 
-        expansion_efficiency = range_vs_mean[20] * range_efficiency
+        expansion_efficiency = range_vs_mean[long_window] * range_efficiency
 
         self._add_feature(
             df,
-            "ExpansionEfficiency",
+            f"ExpansionEfficiency{long_window}",
             expansion_efficiency,
             valid_range=(0.0, None),
         )
@@ -864,7 +1030,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "SignedExpansionEfficiency",
+            f"SignedExpansionEfficiency{long_window}",
             signed_expansion_efficiency,
         )
 
@@ -877,20 +1043,29 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         compression_breakout_direction = pd.Series(
-            0,
+            np.nan,
             index=df.index,
-            dtype="int8",
+            dtype=np.float64,
         )
 
-        compression_breakout_direction.loc[expansion_after_compression & bullish] = 1
+        compression_breakout_direction.loc[
+            expansion_after_compression.notna()
+        ] = 0.0
 
-        compression_breakout_direction.loc[expansion_after_compression & bearish] = -1
+        compression_breakout_direction.loc[
+            (expansion_after_compression == 1.0) & bullish
+        ] = 1.0
+
+        compression_breakout_direction.loc[
+            (expansion_after_compression == 1.0) & bearish
+        ] = -1.0
 
         self._add_feature(
             df,
-            "CompressionBreakoutDirection",
+            f"CompressionBreakoutDirection{window_pair}",
             compression_breakout_direction,
-            dtype="int8",
+            dtype=self._config.float_dtype,
+            normalized=True,
             valid_range=(-1, 1),
         )
 
@@ -901,23 +1076,23 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         bullish_energy_release = energy_release.where(
             bullish,
             0.0,
-        )
+        ).where(energy_release.notna())
 
         bearish_energy_release = energy_release.where(
             bearish,
             0.0,
-        )
+        ).where(energy_release.notna())
 
         self._add_feature(
             df,
-            "BullishEnergyRelease",
+            f"BullishEnergyRelease{window_pair}",
             bullish_energy_release,
             valid_range=(0.0, None),
         )
 
         self._add_feature(
             df,
-            "BearishEnergyRelease",
+            f"BearishEnergyRelease{window_pair}",
             bearish_energy_release,
             valid_range=(0.0, None),
         )
@@ -928,7 +1103,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # Position of today's range relative to recent ranges.
         # ==========================================================
 
-        for window in (10, 20):
+        for window in zscore_windows:
             range_percentile = candle_range.rolling(
                 window=window,
                 min_periods=window,
@@ -949,7 +1124,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # 36. Body percentile
         # ==========================================================
 
-        for window in (10, 20):
+        for window in zscore_windows:
             body_percentile = abs_body.rolling(
                 window=window,
                 min_periods=window,
@@ -1003,18 +1178,18 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # volatility conditions.
         # ==========================================================
 
-        range_cv20 = candle_range.rolling(
-            20,
-            min_periods=20,
+        range_cv = candle_range.rolling(
+            long_window,
+            min_periods=long_window,
         ).std(ddof=0) / candle_range.rolling(
-            20,
-            min_periods=20,
+            long_window,
+            min_periods=long_window,
         ).mean().replace(0, np.nan)
 
         self._add_feature(
             df,
-            "RangeCoefficientVariation20",
-            range_cv20,
+            f"RangeCoefficientVariation{long_window}",
+            range_cv,
             valid_range=(0.0, None),
         )
 
@@ -1026,11 +1201,11 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
 
         transition_score = (1.0 - range_compression.shift(1)).clip(
             lower=0
-        ) * range_vs_mean[20]
+        ) * range_vs_mean[long_window]
 
         self._add_feature(
             df,
-            "CompressionExpansionTransition",
+            f"CompressionExpansionTransition{window_pair}",
             transition_score,
             valid_range=(0.0, None),
         )

@@ -786,7 +786,10 @@ def linear_regression(
 
         r2_values[end] = r2
 
-        rmse_values[end] = np.sqrt(np.sum((y - fitted) ** 2) / n)
+        # RMSE belongs to the current rolling regression window.  Dividing by
+        # the length of the complete input series makes historical values
+        # change whenever later rows are appended, violating causality.
+        rmse_values[end] = np.sqrt(ss_residual / window)
 
         fitted_values[end] = fitted[-1]
 
@@ -809,4 +812,3 @@ def linear_regression(
         max_residual=pd.Series(max_residuals, index=series.index),
         residual_std=pd.Series(residuals_std, index=series.index),
     )
-

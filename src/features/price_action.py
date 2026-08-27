@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from typing import Optional, Union
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -14,8 +14,11 @@ from .base import (
 )
 
 from .configuration import (
+    SUPPORTED_FLOAT_DTYPES,
     resolve_feature_config,
     validate_common_config,
+    validate_non_blank,
+    validate_positive_integer,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
@@ -25,11 +28,6 @@ from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 ###############################################################################
 
 EPS = 1e-10
-
-NumericLike = Union[
-    pd.Series,
-    np.ndarray,
-]
 
 ###############################################################################
 # Configuration
@@ -45,28 +43,71 @@ class PriceActionConfig:
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "PA"
 
     ###########################################################################
     # Thresholds
     ###########################################################################
 
-    dojiLike_bodyToRange_ratio: float = 0.1
+    doji_like_body_to_range_ratio: float = 0.1
+    compression_window: int = 20
+    compression_min_periods: int = 5
 
     def __post_init__(self) -> None:
         validate_common_config(self)
 
-        if not 0.0 < self.dojiLike_bodyToRange_ratio < 1.0:
-            raise ValueError("dojiLike_bodyToRange_ratio must be between zero and one.")
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
 
-###############################################################################
-# Cache
-###############################################################################
+        try:
+            float_dtype = np.dtype(self.float_dtype)
+        except TypeError as cause:
+            raise TypeError(
+                "float_dtype must identify a NumPy floating dtype."
+            ) from cause
+        if float_dtype.name not in SUPPORTED_FLOAT_DTYPES:
+            choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
+            raise ValueError(f"float_dtype must be one of: {choices}.")
+        object.__setattr__(self, "float_dtype", float_dtype.name)
 
-@dataclass(slots=True)
-class PriceActionCache:
-    """
-    Frequently reused series in PriceActionFeatures.
-    """
+        try:
+            int_dtype = np.dtype(self.int_dtype)
+        except TypeError as cause:
+            raise TypeError(
+                "int_dtype must identify a NumPy integer dtype."
+            ) from cause
+        if int_dtype.kind != "i":
+            raise ValueError("int_dtype must be a signed integer dtype.")
+        object.__setattr__(self, "int_dtype", int_dtype.name)
+
+        object.__setattr__(
+            self,
+            "compression_window",
+            validate_positive_integer("compression_window", self.compression_window),
+        )
+        object.__setattr__(
+            self,
+            "compression_min_periods",
+            validate_positive_integer(
+                "compression_min_periods",
+                self.compression_min_periods,
+            ),
+        )
+        if self.compression_min_periods > self.compression_window:
+            raise ValueError(
+                "compression_min_periods cannot exceed compression_window."
+            )
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
+
+        if not 0.0 < self.doji_like_body_to_range_ratio < 1.0:
+            raise ValueError(
+                "doji_like_body_to_range_ratio must be between zero and one."
+            )
 
 ###############################################################################
 # Feature Generator
@@ -89,9 +130,9 @@ class PriceActionFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name=self.__class__.__name__,
             category="Price Action",
-            version="1.0.0",
+            version="2.0.0",
             description="Price action feature generator.",
-            feature_prefix="PA",
+            feature_prefix=self._config.feature_prefix,
             tags=[
                 "price",
                 "candlestick",
@@ -135,19 +176,8 @@ class PriceActionFeatures(BaseFeatureGenerator):
     # Validation
     ###########################################################################
 
-    ###############################################################################
-    # Cache Builder
-    ###############################################################################
-
-    @staticmethod
-    def _build_cache(
-            df: pd.DataFrame,
-    ) -> PriceActionCache:
-
-        return PriceActionCache()
-
     ####################################################################
-    # Candle Geometry: 26
+    # Candle Geometry: 32
     ####################################################################
 
     def _candle_geometry(
@@ -239,7 +269,10 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="DojiLike",
-            values=(abs_body < candle_range * self._config.dojiLike_bodyToRange_ratio).astype(np.int8),
+            values=(
+                abs_body
+                <= candle_range * self._config.doji_like_body_to_range_ratio
+            ).astype(np.int8),
             dtype="int8",
             valid_range=(0, 1),
         )
@@ -248,12 +281,15 @@ class PriceActionFeatures(BaseFeatureGenerator):
         # Ratios
         ################################################################
 
-        rng = candle_range + EPS
+        # Range-normalized candle geometry is undefined when High == Low.
+        # Preserve that information as missingness rather than manufacturing
+        # directional locations or a perfect marubozu score via epsilon division.
+        safe_range = candle_range.replace(0.0, np.nan)
 
         self._add_feature(
             df=df,
             name="AbsBodyRatio",
-            values=(abs_body / rng),
+            values=(abs_body / safe_range),
             normalized=True,
             valid_range=(0, 1.0),
         )
@@ -261,7 +297,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BodyRatio",
-            values=(body / rng),
+            values=(body / safe_range),
             normalized=True,
             valid_range=(-1.0, 1.0),
         )
@@ -269,7 +305,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="UpperShadowRatio",
-            values=(upper_shadow / rng),
+            values=(upper_shadow / safe_range),
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -277,7 +313,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="LowerShadowRatio",
-            values=(lower_shadow / rng),
+            values=(lower_shadow / safe_range),
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -285,7 +321,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="ShadowRatio",
-            values=total_shadow / rng,
+            values=total_shadow / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -296,7 +332,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df=df,
-            name="MidPoint",
+            name="Midpoint",
             values=midpoint,
         )
 
@@ -323,7 +359,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="CloseLocation",
-            values=(c - l) / rng,
+            values=(c - l) / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -331,7 +367,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="OpenLocation",
-            values=(o - l) / rng,
+            values=(o - l) / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -339,7 +375,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BodyCenterLocation",
-            values=((o + c) / 2.0 - l) / rng,
+            values=((o + c) / 2.0 - l) / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -357,7 +393,6 @@ class PriceActionFeatures(BaseFeatureGenerator):
             df,
             "BodyPctClose",
             body / safe_close,
-            valid_range=(0.0, None),
         )
 
         self._add_feature(
@@ -415,7 +450,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="MarubozuScore",
-            values=1.0 - (total_shadow / rng),
+            values=1.0 - (total_shadow / safe_range),
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -443,7 +478,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="WickBalance",
-            values=(upper_shadow - lower_shadow) / rng,
+            values=(upper_shadow - lower_shadow) / safe_range,
             valid_range=(-1.0, 1.0),
         )
 
@@ -453,13 +488,16 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         rolling_range = (
             candle_range
-            .rolling(window=20, min_periods=5)
+            .rolling(
+                window=self._config.compression_window,
+                min_periods=self._config.compression_min_periods,
+            )
             .mean()
         )
 
         self._add_feature(
             df=df,
-            name="RangeVsMean20",
+            name=f"RangeVsMean{self._config.compression_window}",
             values=candle_range / (rolling_range + EPS ),
             valid_range=(0.0, None),
         )
@@ -470,13 +508,16 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         rolling_body = (
             abs_body
-            .rolling(window=20, min_periods=5)
+            .rolling(
+                window=self._config.compression_window,
+                min_periods=self._config.compression_min_periods,
+            )
             .mean()
         )
 
         self._add_feature(
             df=df,
-            name="BodyVsMean20",
+            name=f"BodyVsMean{self._config.compression_window}",
             values=abs_body / (rolling_body + EPS),
             valid_range=(0, None),
         )
@@ -487,13 +528,16 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         rolling_shadow = (
             total_shadow
-            .rolling(window=20, min_periods=5)
+            .rolling(
+                window=self._config.compression_window,
+                min_periods=self._config.compression_min_periods,
+            )
             .mean()
         )
 
         self._add_feature(
             df=df,
-            name="ShadowVsMean20",
+            name=f"ShadowVsMean{self._config.compression_window}",
             values= total_shadow / (rolling_shadow + EPS),
             valid_range=(0.0, None),
         )

@@ -42,7 +42,7 @@ class ContractFeature(BaseFeatureGenerator):
     ) -> pd.DataFrame:
         self._validate_frame_contract(df)
         result = df.copy()
-        self.add_feature(
+        self._add_feature(
             result,
             "ContractValue",
             pd.Series(float(self.window), index=result.index),
@@ -119,9 +119,9 @@ def test_add_feature_rejects_collisions_and_index_misalignment() -> None:
     generator = ContractFeature()
 
     with pytest.raises(ValueError, match="already exists"):
-        generator.add_feature(frame, "Existing", pd.Series([2.0], index=[5]))
+        generator._add_feature(frame, "Existing", pd.Series([2.0], index=[5]))
     with pytest.raises(ValueError, match="index does not match"):
-        generator.add_feature(frame, "New", pd.Series([2.0], index=[6]))
+        generator._add_feature(frame, "New", pd.Series([2.0], index=[6]))
 
 
 def test_feature_set_enforces_existing_columns_and_single_group_ownership() -> None:

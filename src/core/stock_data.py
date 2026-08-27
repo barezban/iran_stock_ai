@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
-import numpy as np
 import pandas as pd
 
 from config.constants import (
@@ -22,6 +21,7 @@ from config.constants import (
 )
 
 from .exceptions import DataValidationError
+from .ohlc_validation import OHLCValidationConfig, validate_ohlc_frame
 from .provenance import SourceProvenance
 
 
@@ -105,45 +105,24 @@ class StockData:
         if missing:
             raise DataValidationError(f"Missing required stock columns: {missing}.")
 
-        try:
-            dates = pd.to_datetime(frame[DATE_COLUMN], errors="raise")
-        except (TypeError, ValueError) as exc:
-            raise DataValidationError("Gregorian Date values must be valid.") from exc
-        if dates.isna().any():
-            raise DataValidationError("Gregorian Date cannot contain missing values.")
-        if dates.duplicated().any():
-            raise DataValidationError("Gregorian Date values must be unique per symbol.")
-        if require_sorted and not dates.is_monotonic_increasing:
-            raise DataValidationError("Stock data must be sorted by Gregorian Date.")
-
-        for column in cls.NUMERIC_COLUMNS:
+        for column in (VALUE, VOLUME):
             if not pd.api.types.is_numeric_dtype(frame[column]):
                 raise DataValidationError(f"Column {column!r} must be numeric.")
-        prices = frame.loc[:, (OPEN, HIGH, LOW, CLOSE, FINAL)]
-        price_values = prices.to_numpy(dtype=float)
-        finite_rows = np.isfinite(price_values).all(axis=1)
-        missing_rows = np.isnan(price_values).all(axis=1)
-        if allow_missing_prices:
-            if not np.logical_or(finite_rows, missing_rows).all():
-                raise DataValidationError(
-                    "Aligned price rows must be entirely finite or entirely missing."
-                )
-        elif not finite_rows.all():
-            raise DataValidationError("OHLC and Final prices must be finite.")
-        complete_prices = prices.loc[finite_rows]
-        if enforce_positive_prices and (complete_prices <= 0).to_numpy().any():
-            raise DataValidationError("OHLC and Final prices must be positive.")
+
+        validate_ohlc_frame(
+            frame,
+            OHLCValidationConfig(
+                require_sorted=require_sorted,
+                enforce_price_bounds=enforce_price_bounds,
+                enforce_positive_prices=enforce_positive_prices,
+                allow_missing_prices=allow_missing_prices,
+                date_column=DATE_COLUMN,
+                additional_price_columns=(FINAL,),
+            ),
+        )
+
         if (frame[VOLUME].dropna() < 0).any() or (frame[VALUE].dropna() < 0).any():
             raise DataValidationError("Volume and Value cannot be negative.")
-        # ``Final`` is the exchange's official settlement/weighted closing
-        # value, not an intraday trade tick. Historical rounding and corporate
-        # action adjustments can place it just outside the reported high/low.
-        if enforce_price_bounds:
-            trade_prices = complete_prices.loc[:, (OPEN, CLOSE)]
-            if (complete_prices[HIGH] < trade_prices.max(axis=1)).any():
-                raise DataValidationError("High must be at least Open and Close.")
-            if (complete_prices[LOW] > trade_prices.min(axis=1)).any():
-                raise DataValidationError("Low must be at most Open and Close.")
 
     @property
     def start_date(self) -> pd.Timestamp:

@@ -83,6 +83,16 @@ def validate_non_negative_float(name: str, value: Any) -> float:
     return normalized
 
 
+def validate_positive_float(name: str, value: Any) -> float:
+    """Return a finite strictly positive floating-point value."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{name} must be numeric.")
+    normalized = float(value)
+    if not np.isfinite(normalized) or normalized <= 0.0:
+        raise ValueError(f"{name} must be finite and positive.")
+    return normalized
+
+
 def validate_non_blank(name: str, value: Any) -> str:
     """Return a stripped, non-blank string."""
     if not isinstance(value, str):

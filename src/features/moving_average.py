@@ -32,7 +32,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-import pandas_ta as ta
 
 from .base import (
     BaseFeatureGenerator,
@@ -41,23 +40,79 @@ from .base import (
 )
 
 from .configuration import (
+    SUPPORTED_FLOAT_DTYPES,
     resolve_feature_config,
     validate_common_config,
-    validate_positive_integer,
+    validate_non_blank,
     validate_windows,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
-import utils
-
-from utils import RollingRegressionResult
+from . import utils
+from .utils import RollingRegressionResult
 
 ###############################################################################
 # Constants
 ###############################################################################
 
 EPS = 1e-12
+
+
+def _rowwise_finite_mean(values: np.ndarray) -> np.ndarray:
+    """Return row means over finite values without all-missing warnings."""
+    finite = np.isfinite(values)
+    count = finite.sum(axis=1)
+    total = np.where(finite, values, 0.0).sum(axis=1)
+    result = np.full(values.shape[0], np.nan, dtype=np.float64)
+    np.divide(total, count, out=result, where=count > 0)
+    return result
+
+
+def _rowwise_finite_std(values: np.ndarray) -> np.ndarray:
+    """Return population row standard deviations over finite values."""
+    finite = np.isfinite(values)
+    count = finite.sum(axis=1)
+    mean = _rowwise_finite_mean(values)
+    centered = np.where(finite, values - mean[:, None], 0.0)
+    variance = np.full(values.shape[0], np.nan, dtype=np.float64)
+    np.divide(
+        np.square(centered).sum(axis=1),
+        count,
+        out=variance,
+        where=count > 0,
+    )
+    return np.sqrt(variance)
+
+
+def _rowwise_finite_extreme(values: np.ndarray, *, maximum: bool) -> np.ndarray:
+    """Return finite row minima or maxima without all-missing warnings."""
+    finite = np.isfinite(values)
+    fill_value = -np.inf if maximum else np.inf
+    prepared = np.where(finite, values, fill_value)
+    result = prepared.max(axis=1) if maximum else prepared.min(axis=1)
+    result = result.astype(np.float64, copy=False)
+    result[~finite.any(axis=1)] = np.nan
+    return result
+
+
+def _sma_seeded_ema(series: pd.Series, period: int) -> pd.Series:
+    """Return a causal SMA-seeded EMA with an explicit warm-up period.
+
+    The first ``period - 1`` observations are unavailable. The value at
+    ``period - 1`` is the simple mean of the initial window, after which pandas'
+    recursive ``adjust=False`` EMA is used. This matches the EMA convention
+    previously requested from ``pandas_ta`` without importing its Numba-backed
+    package at module load time.
+    """
+    result = pd.Series(np.nan, index=series.index, dtype=np.float64)
+    if len(series) < period:
+        return result
+
+    seeded = series.astype(np.float64, copy=True)
+    seeded.iloc[: period - 1] = np.nan
+    seeded.iloc[period - 1] = series.iloc[:period].mean()
+    return seeded.ewm(span=period, adjust=False).mean()
 
 ###############################################################################
 # Configuration
@@ -75,6 +130,7 @@ class MovingAverageConfig:
     int_dtype: str = "int8"
 
     strict_range_validation: bool = False
+    feature_prefix: str = "MA"
 
     ###########################################################################
     # Moving-average horizons
@@ -110,14 +166,68 @@ class MovingAverageConfig:
 
     def __post_init__(self) -> None:
         validate_common_config(self)
+
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
+
+        try:
+            float_dtype = np.dtype(self.float_dtype)
+        except TypeError as cause:
+            raise TypeError(
+                "float_dtype must identify a NumPy floating dtype."
+            ) from cause
+        if float_dtype.name not in SUPPORTED_FLOAT_DTYPES:
+            choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
+            raise ValueError(f"float_dtype must be one of: {choices}.")
+        object.__setattr__(self, "float_dtype", float_dtype.name)
+
+        try:
+            int_dtype = np.dtype(self.int_dtype)
+        except TypeError as cause:
+            raise TypeError(
+                "int_dtype must identify a NumPy integer dtype."
+            ) from cause
+        if int_dtype.kind != "i":
+            raise ValueError("int_dtype must be a signed integer dtype.")
+        object.__setattr__(self, "int_dtype", int_dtype.name)
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
         
         object.__setattr__(
             self,
             "ema_periods",
             validate_windows("ema_periods", self.ema_periods, minimum_count=2),
         )
-        
-        validate_positive_integer("slope_window", self.slope_window)
+
+        if (
+            not isinstance(self.slope_window, int)
+            or isinstance(self.slope_window, bool)
+            or self.slope_window < 2
+        ):
+            raise ValueError("slope_window must be an integer >= 2.")
+
+        scale_fields = (
+            "position_scale",
+            "slope_scale",
+            "distance_scale",
+            "compression_scale",
+            "crossover_distance_scale",
+            "distance_delta_scale",
+            "distance_acceleration_scale",
+            "geometry_spread_scale",
+        )
+        for name in scale_fields:
+            value = getattr(self, name)
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise TypeError(f"{name} must be numeric.")
+            normalized = float(value)
+            if not np.isfinite(normalized) or normalized <= 0.0:
+                raise ValueError(f"{name} must be finite and strictly positive.")
+            object.__setattr__(self, name, normalized)
 
 
 ###############################################################################
@@ -150,9 +260,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         
         metadata = FeatureMetadata(
             name="MovingAverageFeatures",
+            version="2.0.0",
             category="moving_average",
             description="Moving-average trend feature generator.",
-            feature_prefix="MA",
+            feature_prefix=self._config.feature_prefix,
             tags=("price", "trend", "moving_average"),
         )
 
@@ -209,19 +320,14 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._trend_position(data, external_cache, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._trend_alignment(data, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._trend_slopes(data, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._crossovers(data, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._distance_features(data, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._trend_intelligence(data)
 
@@ -241,10 +347,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         for period in self._config.ema_periods:
 
-            ema = ta.ema(
-                close=cache.close,
-                length=period,
-            )
+            ema = _sma_seeded_ema(cache.close, period)
 
             ema_dict[period] = pd.Series(ema, index=df.index, dtype=self._config.float_dtype)
 
@@ -282,6 +385,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 periods[1:],
             )
         )
+
+    def _slope_postfix(self, period: int) -> str:
+        """Return the self-describing EMA/slope-window feature suffix."""
+        return f"{period}_Window{self._config.slope_window}"
 
     ###############################################################################
     # Iteration 2
@@ -348,14 +455,21 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             # 1. Price Above EMA
             #######################################################################
 
-            above = (close > ema)
+            above = pd.Series(
+                np.where(
+                    close.notna() & ema.notna(),
+                    (close > ema).astype(np.float64),
+                    np.nan,
+                ),
+                index=df.index,
+            )
 
             self._add_feature(
                 df=df,
                 name="PriceAboveEMA",
                 values=above,
                 postfix=str(period),
-                dtype=self._config.int_dtype,
+                dtype=self._config.float_dtype,
                 valid_range=(0.0, 1.0),
             )
 
@@ -377,6 +491,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 df=df,
                 name="PricePositionEMA",
                 values=position,
+                postfix=str(period),
                 valid_range=(-1.0, 1.0),
             )
 
@@ -421,10 +536,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             Output range:
                 [0, 1]
 
-            Near 0
+            Near 1
                 EMA structure is tightly compressed.
 
-            Near 1
+            Near 0
                 EMA structure is widely dispersed.
 
         TrendExpansion
@@ -442,8 +557,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         Notes
         -----
-        All source EMA values are retrieved through the
-        BaseFeatureGenerator feature-retrieval API.
+        Source EMA values are read from the transformation-local
+        ``MovingAverageCache`` built once from the shared OHLC cache.
 
         All generated features are inserted through _add_feature().
         """
@@ -473,6 +588,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         ema_matrix = np.column_stack(
             [ema.to_numpy(dtype=np.float64) for ema in ema_series]
         )
+        complete_ema_hierarchy = np.all(np.isfinite(ema_matrix), axis=1)
 
         ###########################################################################
         # 1. Directional EMA Alignment Score
@@ -505,12 +621,15 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
             slow = internal_cache.ema[slow_period]
 
+            pair_available = fast.notna() & slow.notna()
             component = np.select(
                 [
+                    ~pair_available,
                     fast > slow,
                     fast < slow,
                 ],
                 [
+                    np.nan,
                     1.0,
                     -1.0,
                 ],
@@ -521,10 +640,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         alignment_matrix = np.column_stack(alignment_components)
 
-        alignment_score = np.nanmean(
-            alignment_matrix,
-            axis=1,
-        )
+        alignment_score = _rowwise_finite_mean(alignment_matrix)
+        alignment_score[~complete_ema_hierarchy] = np.nan
 
         self._add_feature(
             df=df,
@@ -548,15 +665,9 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         #
         ###########################################################################
 
-        ema_mean = np.nanmean(
-            ema_matrix,
-            axis=1,
-        )
+        ema_mean = _rowwise_finite_mean(ema_matrix)
 
-        ema_std = np.nanstd(
-            ema_matrix,
-            axis=1,
-        )
+        ema_std = _rowwise_finite_std(ema_matrix)
 
         raw_compression = ema_std / (np.abs(ema_mean) + EPS)
 
@@ -564,7 +675,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Robust bounded transformation
         ###########################################################################
 
-        compression = np.tanh(self._config.compression_scale * raw_compression)
+        compression = 1.0 - np.tanh(
+            self._config.compression_scale * raw_compression
+        )
+        compression[~complete_ema_hierarchy] = np.nan
 
         self._add_feature(
             df=df,
@@ -632,7 +746,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         For every configured EMA period:
 
-            EMA{period}Slope
+            EMASlope{period}_Window{slope_window}
 
         is generated as a normalized rolling linear-regression slope,
         compressed into [-1, 1] using tanh.
@@ -665,7 +779,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         for period in self._config.ema_periods:
             #######################################################################
-            # Retrieve EMA through BaseFeatureGenerator API
+            # Retrieve the transformation-local cached EMA
             #######################################################################
 
             ema = internal_cache.ema[period]
@@ -702,7 +816,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 df=df,
                 name="EMASlope",
                 values=slope_feature,
-                postfix=str(period),
+                postfix=self._slope_postfix(period),
                 valid_range=(-1.0, 1.0),
             )
 
@@ -766,7 +880,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         Notes
         -----
-        Existing EMA features are retrieved through ``_get_ema()``.
+        EMA inputs are read from the transformation-local
+        ``MovingAverageCache``.
 
         All newly generated features are inserted through
         :meth:`BaseFeatureGenerator._add_feature`.
@@ -798,14 +913,27 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             # 1. Bullish crossover event
             #######################################################################
 
-            bullish_cross = (fast > slow) & (fast_prev <= slow_prev)
+            crossover_available = (
+                fast.notna()
+                & slow.notna()
+                & fast_prev.notna()
+                & slow_prev.notna()
+            )
+            bullish_cross = pd.Series(
+                np.where(
+                    crossover_available,
+                    ((fast > slow) & (fast_prev <= slow_prev)).astype(np.float64),
+                    np.nan,
+                ),
+                index=df.index,
+            )
 
             self._add_feature(
                 df=df,
                 name="EMACrossAbove",
                 values=bullish_cross,
                 postfix=postfix,
-                dtype=self._config.int_dtype,
+                dtype=self._config.float_dtype,
                 valid_range=(0.0, 1.0),
             )
 
@@ -813,14 +941,21 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             # 2. Bearish crossover event
             #######################################################################
 
-            bearish_cross = (fast < slow) & (fast_prev >= slow_prev)
+            bearish_cross = pd.Series(
+                np.where(
+                    crossover_available,
+                    ((fast < slow) & (fast_prev >= slow_prev)).astype(np.float64),
+                    np.nan,
+                ),
+                index=df.index,
+            )
 
             self._add_feature(
                 df=df,
                 name="EMACrossBelow",
                 values=bearish_cross,
                 postfix=postfix,
-                dtype=self._config.int_dtype,
+                dtype=self._config.float_dtype,
                 valid_range=(0.0, 1.0),
             )
 
@@ -898,8 +1033,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         Notes
         -----
-        Every required EMA is retrieved directly through
-        BaseFeatureGenerator.get_feature().
+        Every required EMA is read from the transformation-local
+        ``MovingAverageCache``.
 
         All generated features are inserted exclusively through _add_feature().
         """
@@ -1049,15 +1184,9 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         #
         ###########################################################################
 
-        spacing_mean = np.nanmean(
-            abs_distance_matrix,
-            axis=1,
-        )
+        spacing_mean = _rowwise_finite_mean(abs_distance_matrix)
 
-        spacing_std = np.nanstd(
-            abs_distance_matrix,
-            axis=1,
-        )
+        spacing_std = _rowwise_finite_std(abs_distance_matrix)
 
         spacing_cv = spacing_std / (spacing_mean + EPS)
 
@@ -1067,12 +1196,12 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Handle rows before all EMAs become available
         ###########################################################################
 
-        all_missing = np.all(
-            ~np.isfinite(distance_matrix),
+        complete_distance_hierarchy = np.all(
+            np.isfinite(distance_matrix),
             axis=1,
         )
 
-        spacing_uniformity[all_missing] = np.nan
+        spacing_uniformity[~complete_distance_hierarchy] = np.nan
 
         self._add_feature(
             df=df,
@@ -1088,7 +1217,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # 5. EMA Hierarchy Spread
         ###########################################################################
         #
-        # Retrieve every EMA DIRECTLY through get_feature().
+        # Retrieve every EMA from the transformation-local cache.
         #
         # This represents total dispersion of the full EMA hierarchy and is
         # different from any individual adjacent pair.
@@ -1110,20 +1239,11 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             ]
         )
 
-        ema_max = np.nanmax(
-            ema_matrix,
-            axis=1,
-        )
+        ema_max = _rowwise_finite_extreme(ema_matrix, maximum=True)
 
-        ema_min = np.nanmin(
-            ema_matrix,
-            axis=1,
-        )
+        ema_min = _rowwise_finite_extreme(ema_matrix, maximum=False)
 
-        ema_mean = np.nanmean(
-            ema_matrix,
-            axis=1,
-        )
+        ema_mean = _rowwise_finite_mean(ema_matrix)
 
         hierarchy_spread_raw = (ema_max - ema_min) / (np.abs(ema_mean) + EPS)
 
@@ -1131,12 +1251,12 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             self._config.geometry_spread_scale * hierarchy_spread_raw
         )
 
-        all_ema_missing = np.all(
-            ~np.isfinite(ema_matrix),
+        complete_ema_hierarchy = np.all(
+            np.isfinite(ema_matrix),
             axis=1,
         )
 
-        hierarchy_spread[all_ema_missing] = np.nan
+        hierarchy_spread[~complete_ema_hierarchy] = np.nan
 
         self._add_feature(
             df=df,
@@ -1194,7 +1314,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         Notes
         -----
         Previously generated dataframe features are retrieved directly through
-        BaseFeatureGenerator.get_feature().
+        BaseFeatureGenerator._get_feature().
     
         Regression R² values are taken from ``self._regression_cache``,
         populated during Iteration 5.
@@ -1217,27 +1337,27 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # 1. Retrieve directional structural features
         ###########################################################################
     
-        alignment = self.get_feature(
+        alignment = self._get_feature(
             df=df,
             name="EMAAlignmentScore",
         ).astype(np.float64)
     
-        trend_expansion = self.get_feature(
+        trend_expansion = self._get_feature(
             df=df,
             name="TrendExpansion",
         ).astype(np.float64)
     
-        trend_compression = self.get_feature(
+        trend_compression = self._get_feature(
             df=df,
             name="TrendCompression",
         ).astype(np.float64)
     
-        spacing_uniformity = self.get_feature(
+        spacing_uniformity = self._get_feature(
             df=df,
             name="EMASpacingUniformity",
         ).astype(np.float64)
     
-        hierarchy_spread = self.get_feature(
+        hierarchy_spread = self._get_feature(
             df=df,
             name="EMAHierarchySpread",
         ).astype(np.float64)
@@ -1250,7 +1370,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     
         for period in periods:
     
-            position = self.get_feature(
+            position = self._get_feature(
                 df=df,
                 name="PricePositionEMA",
                 postfix=str(period),
@@ -1263,16 +1383,37 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         position_matrix = np.column_stack(
             position_series
         )
-    
-        mean_price_position = np.nanmean(
-            position_matrix,
+        complete_position_hierarchy = np.all(
+            np.isfinite(position_matrix),
             axis=1,
         )
+    
+        mean_price_position = _rowwise_finite_mean(position_matrix)
     
         mean_price_position = np.clip(
             mean_price_position,
             -1.0,
             1.0,
+        )
+        mean_price_position[~complete_position_hierarchy] = np.nan
+
+        valid_positions = np.isfinite(position_matrix)
+        available_position_count = valid_positions.sum(axis=1)
+        above_count = ((position_matrix > 0.0) & valid_positions).sum(axis=1)
+        price_above_stack = np.full(len(df), np.nan, dtype=np.float64)
+        np.divide(
+            above_count,
+            available_position_count,
+            out=price_above_stack,
+            where=complete_position_hierarchy,
+        )
+
+        self._add_feature(
+            df=df,
+            name="PriceAboveMAStack",
+            values=pd.Series(price_above_stack, index=df.index),
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
     
         ###########################################################################
@@ -1288,10 +1429,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             # Model-facing normalized slope
             #######################################################################
     
-            slope = self.get_feature(
+            slope = self._get_feature(
                 df=df,
                 name="EMASlope",
-                postfix=str(period),
+                postfix=self._slope_postfix(period),
             )
     
             slope_series.append(
@@ -1334,6 +1475,10 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             *
             r2_matrix
         )
+        complete_regression_hierarchy = np.all(
+            np.isfinite(slope_matrix) & np.isfinite(r2_matrix),
+            axis=1,
+        )
     
         ###########################################################################
         # Directional slope consensus
@@ -1341,46 +1486,47 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Range approximately [-1, 1].
         ###########################################################################
     
-        directional_slope = np.nanmean(
-            weighted_slope_matrix,
-            axis=1,
-        )
+        directional_slope = _rowwise_finite_mean(weighted_slope_matrix)
     
         directional_slope = np.clip(
             directional_slope,
             -1.0,
             1.0,
         )
+        directional_slope[~complete_regression_hierarchy] = np.nan
+
+        self._add_feature(
+            df=df,
+            name="MASlopeComposite",
+            values=pd.Series(directional_slope, index=df.index),
+            valid_range=(-1.0, 1.0),
+        )
     
         ###########################################################################
         # Absolute slope quality
         ###########################################################################
     
-        slope_strength = np.nanmean(
-            np.abs(weighted_slope_matrix),
-            axis=1,
-        )
+        slope_strength = _rowwise_finite_mean(np.abs(weighted_slope_matrix))
     
         slope_strength = np.clip(
             slope_strength,
             0.0,
             1.0,
         )
+        slope_strength[~complete_regression_hierarchy] = np.nan
     
         ###########################################################################
         # Mean regression quality
         ###########################################################################
     
-        regression_quality = np.nanmean(
-            r2_matrix,
-            axis=1,
-        )
+        regression_quality = _rowwise_finite_mean(r2_matrix)
     
         regression_quality = np.clip(
             regression_quality,
             0.0,
             1.0,
         )
+        regression_quality[~complete_regression_hierarchy] = np.nan
     
         ###########################################################################
         # 4. Crossover-state consensus
@@ -1390,7 +1536,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     
         for fast_period, slow_period in self._adjacent_ema_pairs():
     
-            cross_strength = self.get_feature(
+            cross_strength = self._get_feature(
                 df=df,
                 name="EMACrossStrength",
                 postfix=f"{fast_period}_{slow_period}",
@@ -1406,16 +1552,16 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             cross_strength_series
         )
     
-        crossover_consensus = np.nanmean(
-            cross_strength_matrix,
-            axis=1,
-        )
+        crossover_consensus = _rowwise_finite_mean(cross_strength_matrix)
     
         crossover_consensus = np.clip(
             crossover_consensus,
             -1.0,
             1.0,
         )
+        crossover_consensus[
+            ~np.all(np.isfinite(cross_strength_matrix), axis=1)
+        ] = np.nan
     
         ###########################################################################
         # 5. Distance-dynamics consensus
@@ -1425,7 +1571,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
     
         for fast_period, slow_period in self._adjacent_ema_pairs():
     
-            delta = self.get_feature(
+            delta = self._get_feature(
                 df=df,
                 name="EMADistanceDelta",
                 postfix=f"{fast_period}_{slow_period}",
@@ -1441,16 +1587,16 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             distance_delta_series
         )
     
-        distance_expansion_direction = np.nanmean(
-            distance_delta_matrix,
-            axis=1,
-        )
+        distance_expansion_direction = _rowwise_finite_mean(distance_delta_matrix)
     
         distance_expansion_direction = np.clip(
             distance_expansion_direction,
             -1.0,
             1.0,
         )
+        distance_expansion_direction[
+            ~np.all(np.isfinite(distance_delta_matrix), axis=1)
+        ] = np.nan
     
         ###########################################################################
         # 6. Trend Confidence
@@ -1563,8 +1709,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         # Penalize excessive compression
         #
         # TrendCompression:
-        #     0 -> compressed
-        #     1 -> widely separated
+        #     1 -> compressed
+        #     0 -> widely separated
         #
         # We do NOT eliminate compressed setups because compression can precede
         # breakouts. We apply only a mild quality adjustment.
@@ -1575,8 +1721,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         )
     
         structure_weight = (
-            0.85
-            +
+            1.0
+            -
             0.15 * compression
         )
     

@@ -16,14 +16,17 @@ from .base import (
 from .causality import confirmed_pivot
 
 from .configuration import (
+    SUPPORTED_FLOAT_DTYPES,
     resolve_feature_config,
     validate_common_config,
+    validate_non_negative_float,
+    validate_non_blank,
     validate_windows,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
-import utils
+from . import utils
 
 ###############################################################################
 # Constants
@@ -44,33 +47,62 @@ class SwingStructureConfig:
     enabled: bool = True
     copy: bool = False
     float_dtype: str = "float32"
-    int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "SS"
 
     ###########################################################################
     # Rolling windows
     ###########################################################################
 
     swing_windows: tuple[int, ...] = (3, 5, 10, 20)
+    range_pattern_windows: tuple[int, ...] = (4, 7)
+    double_pattern_tolerance: float = 0.02
 
     def __post_init__(self) -> None:
         validate_common_config(self)
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
+        try:
+            float_dtype = np.dtype(self.float_dtype).name
+        except TypeError as cause:
+            raise TypeError(
+                "float_dtype must identify a NumPy floating dtype."
+            ) from cause
+        if float_dtype not in SUPPORTED_FLOAT_DTYPES:
+            choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
+            raise ValueError(f"float_dtype must be one of: {choices}.")
+        object.__setattr__(self, "float_dtype", float_dtype)
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
 
         object.__setattr__(
             self,
             "swing_windows",
             validate_windows("swing_windows", getattr(self, "swing_windows")),
         )
-
-###############################################################################
-# Cache
-###############################################################################
-
-@dataclass(slots=True)
-class SwingStructureCache:
-    """
-    Frequently reused series in SwingStructureFeatures.
-    """
+        object.__setattr__(
+            self,
+            "range_pattern_windows",
+            validate_windows(
+                "range_pattern_windows",
+                self.range_pattern_windows,
+            ),
+        )
+        double_pattern_tolerance = validate_non_negative_float(
+            "double_pattern_tolerance",
+            self.double_pattern_tolerance,
+        )
+        if double_pattern_tolerance > 1.0:
+            raise ValueError("double_pattern_tolerance must be at most 1.0.")
+        object.__setattr__(
+            self,
+            "double_pattern_tolerance",
+            double_pattern_tolerance,
+        )
 
 ###############################################################################
 # Feature Generator
@@ -85,7 +117,8 @@ class SwingStructureFeatures(BaseFeatureGenerator):
     ----------------
     - inside / outside bars
     - higher-high / lower-low structural states
-    - trailing swing highs / lows
+    - causally confirmed pivot highs / lows
+    - trailing high breakouts / low breakdowns
     - bars since latest swing high / low
     - distance to latest swing high / low
     - higher swing highs / lower swing highs
@@ -106,13 +139,10 @@ class SwingStructureFeatures(BaseFeatureGenerator):
     therefore introduce leakage if assigned to their original pivot
     timestamp.
 
-    Here a swing high at time t means:
-
-        High[t] >= maximum High over the previous N bars
-
-    using only information available at time t.
-
-    Likewise for swing lows.
+    A symmetric pivot candidate is emitted only on the candle where its right
+    neighborhood has become fully observable. Its original price level is
+    retained for downstream structure calculations. Separate trailing breakout
+    features describe current highs/lows crossing prior rolling boundaries.
 
     No future observations are used.
 
@@ -133,7 +163,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             name="SwingStructureFeatures",
             category="swing structure",
             description="Swing Structure feature generator.",
-            feature_prefix="SS",
+            feature_prefix=self._config.feature_prefix,
         )
 
         super().__init__(
@@ -168,27 +198,6 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         return self.finalize_frame(data, source_columns)
 
-    ###########################################################################
-    # Validation
-    ###########################################################################
-
-    @staticmethod
-    def _validate(
-        df: pd.DataFrame,
-    ) -> None:
-        pass
-
-    ###############################################################################
-    # Cache Builder
-    ###############################################################################
-
-    @staticmethod
-    def _build_cache(
-        df: pd.DataFrame,
-    ) -> SwingStructureCache:
-
-        return SwingStructureCache()
-
     ####################################################################
     # Utility Functions
     ####################################################################
@@ -216,6 +225,25 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         """
         return confirmed_pivot(series, window, mode)
 
+    @staticmethod
+    def _available_flag(
+        condition: pd.Series,
+        available: pd.Series,
+    ) -> pd.Series:
+        """Return a numeric event flag while preserving unavailable history."""
+        return condition.astype(np.float64).where(available.astype(bool))
+
+    @staticmethod
+    def _ordered_swing_range(
+        swing_high: pd.Series,
+        swing_low: pd.Series,
+    ) -> pd.Series:
+        """Return a positive active swing range or missing for invalid pairs."""
+        raw_range = swing_high - swing_low
+        return raw_range.where(
+            swing_high.notna() & swing_low.notna() & raw_range.gt(0.0)
+        )
+
     ####################################################################
     # Swing Structure Features
     ####################################################################
@@ -232,7 +260,8 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         ----------------
         - inside / outside bars
         - higher-high / lower-low structural states
-        - trailing swing highs / lows
+        - causally confirmed pivot highs / lows
+        - trailing high breakouts / low breakdowns
         - bars since latest swing high / low
         - distance to latest swing high / low
         - higher swing highs / lower swing highs
@@ -252,13 +281,11 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         therefore introduce leakage if assigned to their original pivot
         timestamp.
 
-        Here a swing high at time t means:
-
-            High[t] >= maximum High over the previous N bars
-
-        using only information available at time t.
-
-        Likewise for swing lows.
+        A symmetric pivot candidate is emitted only on the candle where its
+        right neighborhood has become fully observable. Its original price
+        level is retained for downstream structure calculations. Separate
+        trailing breakout features describe current highs/lows crossing prior
+        rolling boundaries.
 
         No future observations are used.
         """
@@ -284,19 +311,19 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         outside_bar = (h > prev_h) & (l < prev_l)
 
+        previous_bar_available = prev_h.notna() & prev_l.notna()
+
         self._add_feature(
             df,
             "InsideBar",
-            inside_bar.astype(np.int8),
-            dtype="int8",
+            self._available_flag(inside_bar, previous_bar_available),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "OutsideBar",
-            outside_bar.astype(np.int8),
-            dtype="int8",
+            self._available_flag(outside_bar, previous_bar_available),
             valid_range=(0, 1),
         )
 
@@ -311,16 +338,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "BullishOutsideBar",
-            bullish_outside.astype(np.int8),
-            dtype="int8",
+            self._available_flag(bullish_outside, previous_bar_available),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "BearishOutsideBar",
-            bearish_outside.astype(np.int8),
-            dtype="int8",
+            self._available_flag(bearish_outside, previous_bar_available),
             valid_range=(0, 1),
         )
 
@@ -329,12 +354,12 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         inside_streak = utils.consecutive_true_count(inside_bar)
+        inside_streak = inside_streak.astype(np.float64).where(previous_bar_available)
 
         self._add_feature(
             df,
             "InsideBarStreak",
             inside_streak,
-            dtype="int16",
             valid_range=(0, None),
         )
 
@@ -355,24 +380,32 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         lower_low = l < prev_l
 
         structure_state = pd.Series(
-            0,
+            np.nan,
             index=df.index,
-            dtype="int8",
+            dtype=np.float64,
         )
 
-        structure_state.loc[higher_high & higher_low] = 2
+        bullish_structure = higher_high & higher_low
+        bearish_structure = lower_high & lower_low
 
-        structure_state.loc[higher_high & ~higher_low] = 1
+        # A higher high accompanied by a lower low is an outside bar, not an
+        # unambiguously bullish or bearish structure.  Keep such mixed candles
+        # neutral instead of allowing sequential assignments to overwrite one
+        # another.  The one-sided states apply only when the opposite endpoint
+        # is unchanged.
+        higher_high_only = higher_high & ~(higher_low | lower_low)
+        lower_low_only = lower_low & ~(higher_high | lower_high)
 
-        structure_state.loc[lower_low & ~lower_high] = -1
-
-        structure_state.loc[lower_high & lower_low] = -2
+        structure_state.loc[previous_bar_available] = 0.0
+        structure_state.loc[bullish_structure & previous_bar_available] = 2
+        structure_state.loc[higher_high_only & previous_bar_available] = 1
+        structure_state.loc[lower_low_only & previous_bar_available] = -1
+        structure_state.loc[bearish_structure & previous_bar_available] = -2
 
         self._add_feature(
             df,
             "StructureState",
             structure_state,
-            dtype="int8",
             valid_range=(-2, 2),
         )
 
@@ -384,32 +417,41 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         negative_structure = structure_state < 0
 
+        positive_streak = utils.consecutive_true_count(positive_structure)
+        positive_streak = positive_streak.astype(np.float64).where(
+            previous_bar_available
+        )
+        negative_streak = utils.consecutive_true_count(negative_structure)
+        negative_streak = negative_streak.astype(np.float64).where(
+            previous_bar_available
+        )
+
         self._add_feature(
             df,
             "PositiveStructureStreak",
-            utils.consecutive_true_count(positive_structure),
-            dtype="int16",
+            positive_streak,
             valid_range=(0, None),
         )
 
         self._add_feature(
             df,
             "NegativeStructureStreak",
-            utils.consecutive_true_count(negative_structure),
-            dtype="int16",
+            negative_streak,
             valid_range=(0, None),
         )
 
         # ==========================================================
-        # 6. Causal swing highs / lows
+        # 6. Confirmed pivots and trailing boundary breaks
         #
         # Multiple sensitivities are useful.
         # ==========================================================
 
         swing_windows = self._config.swing_windows
 
-        swing_high_flags: dict[int, pd.Series] = {}
-        swing_low_flags: dict[int, pd.Series] = {}
+        pivot_high_flags: dict[int, pd.Series] = {}
+        pivot_low_flags: dict[int, pd.Series] = {}
+        detected_pivot_high_prices: dict[int, pd.Series] = {}
+        detected_pivot_low_prices: dict[int, pd.Series] = {}
 
         for window in swing_windows:
             prior_high = (
@@ -430,29 +472,57 @@ class SwingStructureFeatures(BaseFeatureGenerator):
                 .min()
             )
 
-            swing_high = h > prior_high
+            high_breakout = h > prior_high
+            low_breakdown = l < prior_low
+            trailing_boundary_available = prior_high.notna() & prior_low.notna()
 
-            swing_low = l < prior_low
+            # Symmetric pivots are emitted on their confirmation candle.  The
+            # corresponding level belongs to the candidate ``window`` bars in
+            # the past, so retain that price rather than the confirmation-bar
+            # High/Low for all downstream swing-level calculations.
+            pivot_high = self._pivot(h, window, "high").astype(bool)
+            pivot_low = self._pivot(l, window, "low").astype(bool)
+            detected_pivot_high = h.shift(window).where(pivot_high)
+            detected_pivot_low = l.shift(window).where(pivot_low)
+            pivot_available = pd.Series(
+                np.arange(len(df)) >= 2 * window,
+                index=df.index,
+            )
 
-            swing_high_flags[window] = swing_high
-
-            swing_low_flags[window] = swing_low
+            pivot_high_flags[window] = pivot_high
+            pivot_low_flags[window] = pivot_low
+            detected_pivot_high_prices[window] = detected_pivot_high
+            detected_pivot_low_prices[window] = detected_pivot_low
 
             self._add_feature(
                 df,
-                "SwingHigh",
-                swing_high.astype(np.int8),
+                "PivotHigh",
+                self._available_flag(pivot_high, pivot_available),
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
             self._add_feature(
                 df,
-                "SwingLow",
-                swing_low.astype(np.int8),
+                "PivotLow",
+                self._available_flag(pivot_low, pivot_available),
                 postfix=str(window),
-                dtype="int8",
+                valid_range=(0, 1),
+            )
+
+            self._add_feature(
+                df,
+                "TrailingHighBreakout",
+                self._available_flag(high_breakout, trailing_boundary_available),
+                postfix=str(window),
+                valid_range=(0, 1),
+            )
+
+            self._add_feature(
+                df,
+                "TrailingLowBreakdown",
+                self._available_flag(low_breakdown, trailing_boundary_available),
+                postfix=str(window),
                 valid_range=(0, 1),
             )
 
@@ -460,40 +530,49 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             # Break magnitude
             # ------------------------------------------------------
 
-            swing_high_break = (h - prior_high) / prior_high.replace(0, np.nan)
+            high_breakout_pct = (
+                (h - prior_high) / prior_high.replace(0, np.nan)
+            ).where(high_breakout)
 
-            swing_low_break = (prior_low - l) / prior_low.replace(0, np.nan)
+            low_breakdown_pct = (
+                (prior_low - l) / prior_low.replace(0, np.nan)
+            ).where(low_breakdown)
 
             self._add_feature(
                 df,
-                "SwingHighBreakPct",
-                swing_high_break,
+                "TrailingHighBreakoutPct",
+                high_breakout_pct,
                 postfix=str(window),
+                valid_range=(0.0, None),
             )
 
             self._add_feature(
                 df,
-                "SwingLowBreakPct",
-                swing_low_break,
+                "TrailingLowBreakdownPct",
+                low_breakdown_pct,
                 postfix=str(window),
+                valid_range=(0.0, None),
             )
 
         # ==========================================================
         # 7. Latest significant swing levels
         #
-        # Use the 5-bar definition as the primary local swing.
+        # Use the first configured swing window as the primary local swing.
+        # ``SwingStructureConfig`` validates and normalizes this sequence, so
+        # this block remains compatible with custom configurations such as
+        # ``swing_windows=(2,)`` or ``swing_windows=(2, 4)``.
         # ==========================================================
 
-        primary_window = 5
+        primary_window = swing_windows[0]
 
-        swing_high = swing_high_flags[primary_window]
+        swing_high = pivot_high_flags[primary_window]
 
-        swing_low = swing_low_flags[primary_window]
+        swing_low = pivot_low_flags[primary_window]
 
         # Price at each detected swing.
-        detected_high_price = h.where(swing_high)
+        detected_high_price = detected_pivot_high_prices[primary_window]
 
-        detected_low_price = l.where(swing_low)
+        detected_low_price = detected_pivot_low_prices[primary_window]
 
         # Most recently known swing levels.
         latest_swing_high = detected_high_price.ffill()
@@ -535,7 +614,10 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # 9. Position between most recent swings
         # ==========================================================
 
-        latest_swing_range = previous_swing_high - previous_swing_low
+        latest_swing_range = self._ordered_swing_range(
+            previous_swing_high,
+            previous_swing_low,
+        )
 
         swing_position = (c - previous_swing_low) / latest_swing_range.replace(
             0,
@@ -557,7 +639,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "LastSwingRangePct",
-            latest_swing_range.abs() / safe_close,
+            latest_swing_range / safe_close,
             valid_range=(0.0, None),
         )
 
@@ -573,7 +655,6 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             df,
             "BarsSinceSwingHigh",
             bars_since_high,
-            dtype="float32",
             valid_range=(0.0, None),
         )
 
@@ -581,7 +662,6 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             df,
             "BarsSinceSwingLow",
             bars_since_low,
-            dtype="float32",
             valid_range=(0.0, None),
         )
 
@@ -597,10 +677,13 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         recent_swing_direction = pd.Series(
-            0,
+            np.nan,
             index=df.index,
-            dtype="int8",
+            dtype=np.float64,
         )
+
+        swing_direction_available = bars_since_high.notna() & bars_since_low.notna()
+        recent_swing_direction.loc[swing_direction_available] = 0.0
 
         recent_swing_direction.loc[bars_since_low < bars_since_high] = 1
 
@@ -610,7 +693,6 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             df,
             "RecentSwingDirection",
             recent_swing_direction,
-            dtype="int8",
             valid_range=(-1, 1),
         )
 
@@ -640,43 +722,62 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         prior_detected_swing_low = detected_low_price.ffill().shift(1)
 
-        higher_swing_high = swing_high & (h > prior_detected_swing_high)
+        higher_swing_high = swing_high & (
+            detected_high_price > prior_detected_swing_high
+        )
 
-        lower_swing_high = swing_high & (h < prior_detected_swing_high)
+        lower_swing_high = swing_high & (
+            detected_high_price < prior_detected_swing_high
+        )
 
-        higher_swing_low = swing_low & (l > prior_detected_swing_low)
+        higher_swing_low = swing_low & (
+            detected_low_price > prior_detected_swing_low
+        )
 
-        lower_swing_low = swing_low & (l < prior_detected_swing_low)
+        lower_swing_low = swing_low & (
+            detected_low_price < prior_detected_swing_low
+        )
+
+        swing_high_comparison_available = prior_detected_swing_high.notna()
+        swing_low_comparison_available = prior_detected_swing_low.notna()
 
         self._add_feature(
             df,
             "HigherSwingHigh",
-            higher_swing_high.astype(np.int8),
-            dtype="int8",
+            self._available_flag(
+                higher_swing_high,
+                swing_high_comparison_available,
+            ),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "LowerSwingHigh",
-            lower_swing_high.astype(np.int8),
-            dtype="int8",
+            self._available_flag(
+                lower_swing_high,
+                swing_high_comparison_available,
+            ),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "HigherSwingLow",
-            higher_swing_low.astype(np.int8),
-            dtype="int8",
+            self._available_flag(
+                higher_swing_low,
+                swing_low_comparison_available,
+            ),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "LowerSwingLow",
-            lower_swing_low.astype(np.int8),
-            dtype="int8",
+            self._available_flag(
+                lower_swing_low,
+                swing_low_comparison_available,
+            ),
             valid_range=(0, 1),
         )
 
@@ -693,16 +794,14 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "BullishBreakOfStructure",
-            bullish_bos.astype(np.int8),
-            dtype="int8",
+            self._available_flag(bullish_bos, previous_swing_high.notna()),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "BearishBreakOfStructure",
-            bearish_bos.astype(np.int8),
-            dtype="int8",
+            self._available_flag(bearish_bos, previous_swing_low.notna()),
             valid_range=(0, 1),
         )
 
@@ -753,16 +852,20 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         self._add_feature(
             df,
             "SwingHighRejection",
-            swing_high_rejection.astype(np.int8),
-            dtype="int8",
+            self._available_flag(
+                swing_high_rejection,
+                previous_swing_high.notna(),
+            ),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "SwingLowRejection",
-            swing_low_rejection.astype(np.int8),
-            dtype="int8",
+            self._available_flag(
+                swing_low_rejection,
+                previous_swing_low.notna(),
+            ),
             valid_range=(0, 1),
         )
 
@@ -826,24 +929,26 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             valid_range=(0.0, None),
         )
 
-        # Binary versions at a 2% tolerance.
-        potential_double_top = high_proximity <= 0.02
+        # Binary versions at the configured relative-price tolerance.
+        potential_double_top = (
+            high_proximity <= self._config.double_pattern_tolerance
+        )
 
-        potential_double_bottom = low_proximity <= 0.02
+        potential_double_bottom = (
+            low_proximity <= self._config.double_pattern_tolerance
+        )
 
         self._add_feature(
             df,
             "PotentialDoubleTop",
-            potential_double_top.astype(np.int8),
-            dtype="int8",
+            self._available_flag(potential_double_top, high_proximity.notna()),
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "PotentialDoubleBottom",
-            potential_double_bottom.astype(np.int8),
-            dtype="int8",
+            self._available_flag(potential_double_bottom, low_proximity.notna()),
             valid_range=(0, 1),
         )
 
@@ -854,7 +959,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # today.
         # ==========================================================
 
-        for window in (4, 7):
+        for window in self._config.range_pattern_windows:
             rolling_min_range = candle_range.rolling(
                 window=window,
                 min_periods=window,
@@ -865,9 +970,8 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self._add_feature(
                 df,
                 "NR",
-                narrow_range.astype(np.int8),
+                self._available_flag(narrow_range, rolling_min_range.notna()),
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -877,7 +981,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         # Largest range in trailing window.
         # ==========================================================
 
-        for window in (4, 7):
+        for window in self._config.range_pattern_windows:
             rolling_max_range = candle_range.rolling(
                 window=window,
                 min_periods=window,
@@ -888,9 +992,8 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             self._add_feature(
                 df,
                 "WideRange",
-                wide_range.astype(np.int8),
+                self._available_flag(wide_range, rolling_max_range.notna()),
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -950,6 +1053,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         total_distance = (up_distance + down_distance).replace(0, np.nan)
 
         swing_asymmetry = (down_distance - up_distance) / total_distance
+        swing_asymmetry = swing_asymmetry.where(latest_swing_range.notna())
 
         self._add_feature(
             df,
@@ -968,12 +1072,16 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         recovery_setup = (
             (recent_swing_direction == 1) & (swing_position > 0.5) & (~bearish_bos)
         )
+        recovery_available = (
+            recent_swing_direction.notna()
+            & swing_position.notna()
+            & previous_swing_low.notna()
+        )
 
         self._add_feature(
             df,
             "StructuralRecoverySetup",
-            recovery_setup.astype(np.int8),
-            dtype="int8",
+            self._available_flag(recovery_setup, recovery_available),
             valid_range=(0, 1),
         )
 
@@ -984,12 +1092,16 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         deterioration_setup = (
             (recent_swing_direction == -1) & (swing_position < 0.5) & (~bullish_bos)
         )
+        deterioration_available = (
+            recent_swing_direction.notna()
+            & swing_position.notna()
+            & previous_swing_high.notna()
+        )
 
         self._add_feature(
             df,
             "StructuralDeteriorationSetup",
-            deterioration_setup.astype(np.int8),
-            dtype="int8",
+            self._available_flag(deterioration_setup, deterioration_available),
             valid_range=(0, 1),
         )
 

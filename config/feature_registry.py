@@ -22,6 +22,7 @@ FEATURE_GROUP_NAMES: Final[tuple[str, ...]] = (
     "ichimoku",
     "support_resistance",
     "volatility",
+    "risk",
     "market_context",
     "candlestick",
     "time_features",

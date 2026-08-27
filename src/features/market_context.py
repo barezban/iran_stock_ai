@@ -40,9 +40,11 @@ class MarketContextConfig:
     """Configuration and input schema for market-context generation."""
 
     enabled: bool = True
-    copy: bool = True
-    fillna: bool = False
-    dtype: str = "float32"
+    copy: bool = False
+    float_dtype: str = "float32"
+    int_dtype: str = "int8"
+    strict_range_validation: bool = False
+    feature_prefix: str = "Market"
 
     trend_windows: tuple[int, ...] = (5, 20)
     include_market_trend: bool = True
@@ -63,13 +65,18 @@ class MarketContextConfig:
 
     def __post_init__(self) -> None:
         validate_common_config(self)
-        
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
+
         object.__setattr__(
             self,
             "trend_windows",
             validate_windows("trend_windows", self.trend_windows),
         )
-        
+
         object.__setattr__(
             self,
             "liquidity_windows",
@@ -147,10 +154,8 @@ class MarketContextFeatures(BaseFeatureGenerator):
         metadata = FeatureMetadata(
             name="MarketContextFeatures",
             category="market_context",
-            version="1.0.0",
             description="Point-in-time stock-relative market context features.",
-            feature_prefix="Market",
-            tags=("market", "relative_strength", "breadth"),
+            feature_prefix=self._config.feature_prefix,
         )
 
         super().__init__(
@@ -207,8 +212,9 @@ class MarketContextFeatures(BaseFeatureGenerator):
         context: Optional[FeatureContext] = None,
     ) -> pd.DataFrame:
         """Append configured features using market data bound to ``context``."""
-        if not self.enabled:
-            return self.disabled_frame(stock_df)
+        if not self._config.enabled:
+            return stock_df
+
         market_df = self._market_frame(context)
         self._validate(stock_df, market_df)
         feature_names = self._expected_feature_names()
@@ -221,7 +227,6 @@ class MarketContextFeatures(BaseFeatureGenerator):
         source_columns = tuple(stock_df.columns)
         data = self.prepare_frame(stock_df, context)
         cache = self._build_cache(stock_df, market_df)
-        self._feature_columns = []
         self.generated_features = []
 
         if self._config.include_market_trend:
@@ -245,10 +250,9 @@ class MarketContextFeatures(BaseFeatureGenerator):
         data.loc[:, feature_names] = data.loc[:, feature_names].replace(
             [np.inf, -np.inf], np.nan
         )
-        if self._config.fillna:
-            data.loc[:, feature_names] = data.loc[:, feature_names].fillna(0.0)
-        self._feature_columns = list(feature_names)
+
         self.generated_features = list(feature_names)
+
         return self.finalize_frame(data, source_columns)
 
     @staticmethod
@@ -467,12 +471,12 @@ class MarketContextFeatures(BaseFeatureGenerator):
         market = self._required(cache.market_close, "market_close")
         equal_weight = self._required(cache.equal_weight_close, "equal_weight_close")
         for window in self._config.trend_windows:
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"TEDPIXReturn{window}",
                 values=pd.Series(self._rolling_return(market, window), index=df.index),
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"EqualWeightReturn{window}",
                 values=pd.Series(
@@ -489,7 +493,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
         equal_weight = self._required(cache.equal_weight_close, "equal_weight_close")
         for window in self._config.trend_windows:
             stock_return = self._rolling_return(cache.stock_close, window)
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"RelativeReturn{window}",
                 values=pd.Series(
@@ -499,7 +503,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
                     index=df.index,
                 ),
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"RelativeEqualWeight{window}",
                 values=pd.Series(
@@ -519,7 +523,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
         declines = self._required(cache.decline_count, "decline_count")
         up_volume = self._required(cache.up_volume, "up_volume")
         down_volume = self._required(cache.down_volume, "down_volume")
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="AdvanceRatio",
             values=pd.Series(
@@ -529,12 +533,12 @@ class MarketContextFeatures(BaseFeatureGenerator):
         breadth_balance = pd.Series(
             self._balance_ratio(advances, declines), index=df.index
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="BreadthBalance",
             values=breadth_balance,
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="UpVolumeRatio",
             values=pd.Series(
@@ -544,12 +548,12 @@ class MarketContextFeatures(BaseFeatureGenerator):
         volume_balance = pd.Series(
             self._balance_ratio(up_volume, down_volume), index=df.index
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="VolumeBalance",
             values=volume_balance,
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="BreadthStrength",
             values=pd.Series(
@@ -568,19 +572,19 @@ class MarketContextFeatures(BaseFeatureGenerator):
         stock_volume = self._required(cache.stock_volume, "stock_volume")
         for window in self._config.liquidity_windows:
             turnover_z = self._rolling_zscore(turnover, window)
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"MarketTurnoverZ{window}",
                 values=pd.Series(turnover_z, index=df.index),
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"MoneyFlowZ{window}",
                 values=pd.Series(
                     self._rolling_zscore(money_flow, window), index=df.index
                 ),
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name=f"RelativeLiquidity{window}",
                 values=pd.Series(
@@ -615,27 +619,27 @@ class MarketContextFeatures(BaseFeatureGenerator):
         sideways = np.exp(-3.0 * trend_strength.abs()).astype(np.float32)
         total = bull + bear + sideways
 
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="MarketTrendStrength",
             values=pd.Series(trend_strength, index=df.index),
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="MarketVolatility",
             values=pd.Series(volatility.astype(np.float32), index=df.index),
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="BullMarketProbability",
             values=pd.Series((bull / total).astype(np.float32), index=df.index),
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="BearMarketProbability",
             values=pd.Series((bear / total).astype(np.float32), index=df.index),
         )
-        self.add_feature(
+        self._add_feature(
             df=df,
             name="SidewaysMarketProbability",
             values=pd.Series((sideways / total).astype(np.float32), index=df.index),
@@ -656,7 +660,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
             relative_strength_score = pd.Series(
                 self._clamp(relative_strength), index=df.index
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name="RelativeStrengthScore",
                 values=relative_strength_score,
@@ -667,7 +671,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
             leadership = df[f"RelativeLiquidity{window}"] * (
                 1.0 - df[f"MarketTurnoverZ{window}"].clip(-1.0, 1.0)
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name="LiquidityLeadershipScore",
                 values=pd.Series(self._clamp(leadership), index=df.index),
@@ -675,7 +679,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
 
         if self._config.include_breadth and self._config.include_regime:
             participation = df["BreadthStrength"] * (1.0 - df["BearMarketProbability"])
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name="MarketParticipationScore",
                 values=pd.Series(self._clamp(participation), index=df.index),
@@ -686,12 +690,12 @@ class MarketContextFeatures(BaseFeatureGenerator):
                 raise RuntimeError("Relative-strength score was not generated.")
             opportunity = relative_strength_score * (1.0 - df["BullMarketProbability"])
             defensive = relative_strength_score * df["BearMarketProbability"]
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name="MarketOpportunityScore",
                 values=pd.Series(self._clamp(opportunity), index=df.index),
             )
-            self.add_feature(
+            self._add_feature(
                 df=df,
                 name="DefensiveStrengthScore",
                 values=pd.Series(self._clamp(defensive), index=df.index),

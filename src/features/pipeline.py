@@ -10,14 +10,18 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_float_dtype
 
-from config.constants import CLOSE, HIGH, LOW, OPEN
 from config.feature_registry import FeatureSettings
 from config.paths import Paths
 from config.settings import DEFAULT_SETTINGS, Settings
 from src.core.cache import CacheIdentity, fingerprint
 from src.core.dependency import DependencyManager
-from src.core.exceptions import FeatureGenerationError
+from src.core.exceptions import DataValidationError, FeatureGenerationError
 from src.core.metadata import StageMetadata
+from src.core.ohlc_validation import (
+    VALIDATED_OHLC_FRAME_CACHE_KEY,
+    ValidatedOHLCFrameEntry,
+    validate_ohlc_frame,
+)
 from src.core.pipeline import Pipeline
 from src.core.stage import PipelineStage
 
@@ -197,7 +201,9 @@ class FeaturePipeline(Pipeline):
         fit_stages: bool,
         operation: str,
     ) -> FeatureSet:
-        self._validate(df)
+        self.context.cache.pop(VALIDATED_OHLC_FRAME_CACHE_KEY, None)
+        validated_ohlc = self._validate(df)
+        self.context.cache[VALIDATED_OHLC_FRAME_CACHE_KEY] = validated_ohlc
         source_columns = tuple(str(column) for column in df.columns)
         generators = tuple(self.registry)
         self._validate_setup(generators, df, source_columns, operation)
@@ -209,7 +215,7 @@ class FeaturePipeline(Pipeline):
             working = df
         self._current_output = working
         previous_ownership = self.context._pipeline_owns_dataframe
-        self.context._pipeline_owns_dataframe = self.config.copy_on_write
+        previous_ohlc_validation = self.context._pipeline_validated_ohlc
         self._context_fingerprint = (
             fingerprint(self.context.identity)
             if any(generator.cache_enabled for generator in generators)
@@ -221,6 +227,8 @@ class FeaturePipeline(Pipeline):
         result: object | None = None
         caught: Exception | None = None
         try:
+            self.context._pipeline_owns_dataframe = self.config.copy_on_write
+            self.context._pipeline_validated_ohlc = True
             result = Pipeline._execute(
                 self,
                 working,
@@ -238,6 +246,7 @@ class FeaturePipeline(Pipeline):
             raise
         finally:
             self.context._pipeline_owns_dataframe = previous_ownership
+            self.context._pipeline_validated_ohlc = previous_ohlc_validation
             self.last_report = self._build_report(
                 source_columns=source_columns,
                 operation=operation,
@@ -529,8 +538,11 @@ class FeaturePipeline(Pipeline):
         return len(self.registry)
 
     @staticmethod
-    def _validate(df: pd.DataFrame) -> None:
+    def _validate(df: pd.DataFrame) -> ValidatedOHLCFrameEntry:
         BaseFeatureGenerator._validate_frame_contract(df)
-        missing = [column for column in (OPEN, HIGH, LOW, CLOSE) if column not in df]
-        if missing:
-            raise FeatureGenerationError(f"Missing required columns: {missing}")
+        try:
+            return validate_ohlc_frame(df)
+        except DataValidationError as cause:
+            raise FeatureGenerationError(
+                f"Invalid OHLC feature input: {cause}"
+            ) from cause

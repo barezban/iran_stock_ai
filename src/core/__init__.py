@@ -3,6 +3,15 @@ Core objects used throughout the Iran Stock AI project.
 """
 
 from .stock_data import StockData
+from .ohlc_validation import (
+    OHLC_COLUMNS,
+    OHLCViolation,
+    OHLCValidationConfig,
+    VALIDATED_OHLC_FRAME_CACHE_KEY,
+    ValidatedOHLCFrameEntry,
+    inspect_ohlc_frame,
+    validate_ohlc_frame,
+)
 from .provenance import (
     DATAFRAME_PROVENANCE_ATTR,
     SourceProvenance,

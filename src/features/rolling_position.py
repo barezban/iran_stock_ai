@@ -14,8 +14,11 @@ from .base import (
 )
 
 from .configuration import (
+    SUPPORTED_FLOAT_DTYPES,
     resolve_feature_config,
     validate_common_config,
+    validate_non_blank,
+    validate_windows,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
@@ -41,6 +44,7 @@ class RollingPositionConfig:
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "ROL"
 
     ###########################################################################
     # Rolling windows
@@ -54,16 +58,39 @@ class RollingPositionConfig:
 
     def __post_init__(self) -> None:
         validate_common_config(self)
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
 
-###############################################################################
-# Cache
-###############################################################################
+        try:
+            float_dtype = np.dtype(self.float_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError(
+                "float_dtype must identify a NumPy floating dtype."
+            ) from cause
+        if float_dtype.name not in SUPPORTED_FLOAT_DTYPES:
+            choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
+            raise ValueError(f"float_dtype must be one of: {choices}.")
+        object.__setattr__(self, "float_dtype", float_dtype.name)
 
-@dataclass(slots=True)
-class RollingPositionCache:
-    """
-    Frequently reused series in RollingPositionFeatures.
-    """
+        try:
+            int_dtype = np.dtype(self.int_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError("int_dtype must identify a NumPy integer dtype.") from cause
+        if int_dtype.kind != "i":
+            raise ValueError("int_dtype must be a signed integer dtype.")
+        object.__setattr__(self, "int_dtype", int_dtype.name)
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
+        windows = validate_windows("position_windows", self.position_windows)
+        if any(window < 2 for window in windows):
+            raise ValueError(
+                "position_windows must contain values greater than or equal to 2."
+            )
+        object.__setattr__(self, "position_windows", windows)
 
 ###############################################################################
 # Feature Generator
@@ -129,7 +156,7 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             name="RollingPositionFeatures",
             category="rolling-position ",
             description="Rolling position feature generator.",
-            feature_prefix="ROL",
+            feature_prefix=self._config.feature_prefix,
         )
         
         super().__init__(
@@ -161,36 +188,9 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._rolling_position_features(data, external_cache)
-        self.flush_feature_batch(data, continue_batch=True)
-
         data = self._inclusive_rolling_position_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
-
-    ###########################################################################
-    # Validation
-    ###########################################################################
-
-    @staticmethod
-    def _validate(
-        df: pd.DataFrame,
-    ) -> None:
-        pass
-
-    ###############################################################################
-    # Cache Builder
-    ###############################################################################
-
-    @staticmethod
-    def _build_cache(
-            df: pd.DataFrame,
-    ) -> RollingPositionCache:
-
-        return RollingPositionCache()
-
-    ####################################################################
-    # Utility Functions
-    ####################################################################
 
     ####################################################################
     # Rolling Position Features: 14 * position_windows
@@ -256,16 +256,22 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             # 10. Breakout indicator
             # ======================================================
 
-            breakout = close > rolling_high
+            high_level_available = rolling_high.notna()
+            low_level_available = rolling_low.notna()
 
-            breakdown = close < rolling_low
+            breakout = (close > rolling_high).astype(float).where(
+                high_level_available
+            )
+
+            breakdown = (close < rolling_low).astype(float).where(
+                low_level_available
+            )
 
             self._add_feature(
                 df,
                 "Breakout",
                 breakout,
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -274,7 +280,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
                 "Breakdown",
                 breakdown,
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -284,16 +289,19 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             # These differ from close breakouts.
             # ======================================================
 
-            high_break = high > rolling_high
+            high_break = (high > rolling_high).astype(float).where(
+                high_level_available
+            )
 
-            low_break = low < rolling_low
+            low_break = (low < rolling_low).astype(float).where(
+                low_level_available
+            )
 
             self._add_feature(
                 df,
                 "HighBreak",
                 high_break,
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -302,7 +310,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
                 "LowBreak",
                 low_break,
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -313,16 +320,19 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             # but close returns below it.
             # ======================================================
 
-            failed_breakout = (high > rolling_high) & (close <= rolling_high)
+            failed_breakout = (
+                (high > rolling_high) & (close <= rolling_high)
+            ).astype(float).where(high_level_available)
 
-            failed_breakdown = (low < rolling_low) & (close >= rolling_low)
+            failed_breakdown = (
+                (low < rolling_low) & (close >= rolling_low)
+            ).astype(float).where(low_level_available)
 
             self._add_feature(
                 df,
                 "FailedBreakout",
                 failed_breakout,
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -331,7 +341,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
                 "FailedBreakdown",
                 failed_breakdown,
                 postfix=str(window),
-                dtype="int8",
                 valid_range=(0, 1),
             )
 
@@ -358,14 +367,15 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             )
 
             ############################################################
-            # Position
+            # Position relative to the prior-only rolling range. Values outside
+            # [0, 1] identify breakouts beyond that historical structure.
             ############################################################
 
             position = (close - rolling_low) / (rolling_range + EPS)
 
             self._add_feature(
                 df=df,
-                name= "Position",
+                name="PriorRangePosition",
                 values= position,
                 postfix=str(window)
             )
@@ -412,7 +422,10 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             self._add_feature(
                 df=df,
                 name= "HighRank",
-                values= rolling_high.rank(pct=True),
+                values=rolling_high.rolling(
+                    window=window,
+                    min_periods=window,
+                ).rank(pct=True),
                 postfix=str(window)
             )
 
@@ -423,7 +436,10 @@ class RollingPositionFeatures(BaseFeatureGenerator):
             self._add_feature(
                 df=df,
                 name= "LowRank",
-                values= rolling_low.rank(pct=True),
+                values=rolling_low.rolling(
+                    window=window,
+                    min_periods=window,
+                ).rank(pct=True),
                 postfix=str(window)
             )
 
@@ -455,7 +471,7 @@ class RollingPositionFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df=df,
-                name= "BreakoutStrength",
+                name= "PositionZScoreStrength",
                 values= position * zscore,
                 postfix=str(window)
             )
@@ -641,11 +657,6 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         # Cross-window relationships
         # ==========================================================
 
-        pos5 = range_positions[5]
-        pos10 = range_positions[10]
-        pos20 = range_positions[20]
-        pos50 = range_positions[50]
-
         # ==========================================================
         # 23. Position acceleration
         #
@@ -653,61 +664,23 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         # price relatively stronger in short window than long window.
         # ==========================================================
 
-        self._add_feature(
-            df,
-            "RangePositionDiff_5_20",
-            pos5 - pos20,
-            valid_range=(-1.0, 1.0),
-        )
+        windows = tuple(self._config.position_windows)
+        short_window = windows[0]
+        long_window = windows[-1]
+        window_pairs = [
+            (fast, slow)
+            for fast in windows
+            for slow in windows
+            if fast < slow
+        ]
 
-        self._add_feature(
-            df,
-            "RangePositionDiff_10_50",
-            pos10 - pos50,
-            valid_range=(-1.0, 1.0),
-        )
-
-        # ==========================================================
-        # 23. Position acceleration
-        #
-        # Positive:
-        # price relatively stronger in short window than long window.
-        # ==========================================================
-
-        self._add_feature(
-            df,
-            "RangePositionDiff_5_20",
-            pos5 - pos20,
-            valid_range=(-1.0, 1.0),
-        )
-
-        self._add_feature(
-            df,
-            "RangePositionDiff_10_50",
-            pos10 - pos50,
-            valid_range=(-1.0, 1.0),
-        )
-
-        # ==========================================================
-        # 23. Position acceleration
-        #
-        # Positive:
-        # price relatively stronger in short window than long window.
-        # ==========================================================
-
-        self._add_feature(
-            df,
-            "RangePositionDiff_5_20",
-            pos5 - pos20,
-            valid_range=(-1.0, 1.0),
-        )
-
-        self._add_feature(
-            df,
-            "RangePositionDiff_10_50",
-            pos10 - pos50,
-            valid_range=(-1.0, 1.0),
-        )
+        for fast_window, slow_window in window_pairs:
+            self._add_feature(
+                df,
+                f"RangePositionDiff_{fast_window}_{slow_window}",
+                range_positions[fast_window] - range_positions[slow_window],
+                valid_range=(-1.0, 1.0),
+            )
 
         # ==========================================================
         # 25. Range-position dispersion
@@ -720,19 +693,14 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         position_matrix = pd.concat(
-            [
-                pos5,
-                pos10,
-                pos20,
-                pos50,
-            ],
+            [range_positions[window] for window in windows],
             axis=1,
         )
 
         position_dispersion = position_matrix.std(
             axis=1,
             ddof=0,
-        )
+        ).where(position_matrix.notna().all(axis=1))
 
         self._add_feature(
             df,
@@ -745,37 +713,23 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         # 26. Drawdown structure across horizons
         # ==========================================================
 
-        self._add_feature(
-            df,
-            "DrawdownDiff_5_20",
-            drawdowns[5] - drawdowns[20],
-        )
-
-        self._add_feature(
-            df,
-            "DrawdownDiff_20_50",
-            drawdowns[20] - drawdowns[50],
-        )
+        for fast_window, slow_window in window_pairs:
+            self._add_feature(
+                df,
+                f"DrawdownDiff_{fast_window}_{slow_window}",
+                drawdowns[fast_window] - drawdowns[slow_window],
+            )
 
         # ==========================================================
         # 27. Rally structure across horizons
         # ==========================================================
 
-        self._add_feature(
-            df,
-            "RallyDiff_5_20",
-            rallies[5] - rallies[20],
-        )
-
-        # ==========================================================
-        # 27. Rally structure across horizons
-        # ==========================================================
-
-        self._add_feature(
-            df,
-            "RallyDiff_5_20",
-            rallies[5] - rallies[20],
-        )
+        for fast_window, slow_window in window_pairs:
+            self._add_feature(
+                df,
+                f"RallyDiff_{fast_window}_{slow_window}",
+                rallies[fast_window] - rallies[slow_window],
+            )
 
         # ==========================================================
         # 29. Local exhaustion score
@@ -784,7 +738,7 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         # range can describe deterioration after an extended rise.
         # ==========================================================
 
-        exhaustion_score = (1.0 - pos5) * pos50
+        exhaustion_score = (1.0 - range_positions[short_window]) * range_positions[long_window]
 
         self._add_feature(
             df,
@@ -794,4 +748,3 @@ class RollingPositionFeatures(BaseFeatureGenerator):
         )
         
         return df
-

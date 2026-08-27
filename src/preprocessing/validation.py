@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from config.constants import CLOSE, DATE_COLUMN, FINAL, HIGH, LOW, OPEN, VOLUME
+from config.constants import DATE_COLUMN, FINAL, VOLUME
+from src.core.ohlc_validation import OHLCValidationConfig, inspect_ohlc_frame
 from src.core.stock_data import StockData
 
 from .base import StockDataPreprocessor
@@ -93,35 +94,43 @@ class FinancialDataValidator(StockDataPreprocessor):
         source: Path | None,
     ) -> None:
         masks: list[tuple[str, pd.Series]] = []
-        ohlcv_columns = (OPEN, HIGH, LOW, CLOSE, FINAL, VOLUME)
+        ohlc_violations = inspect_ohlc_frame(
+            frame,
+            OHLCValidationConfig(
+                require_sorted=False,
+                enforce_price_bounds=enforce_price_bounds,
+                enforce_positive_prices=enforce_positive_prices,
+                require_finite_prices=self.config.require_finite_ohlcv,
+                additional_price_columns=(FINAL,),
+            ),
+        )
 
         if self.config.require_finite_ohlcv:
-            numeric = frame.loc[:, ohlcv_columns].to_numpy(dtype=float)
+            price_non_finite = next(
+                (
+                    violation.mask
+                    for violation in ohlc_violations
+                    if violation.rule == "non_finite_prices"
+                ),
+                pd.Series(False, index=frame.index, dtype=bool),
+            )
+            volume_non_finite = pd.Series(
+                ~np.isfinite(frame[VOLUME].to_numpy(dtype=float)),
+                index=frame.index,
+            )
             masks.append(
                 (
                     "non_finite_ohlcv",
-                    pd.Series(~np.isfinite(numeric).all(axis=1), index=frame.index),
+                    price_non_finite | volume_non_finite,
                 )
             )
         if self.config.enforce_nonnegative_volume:
             masks.append(("negative_volume", frame[VOLUME] < 0))
-        if enforce_positive_prices:
-            masks.append(
-                (
-                    "non_positive_prices",
-                    frame.loc[:, (OPEN, HIGH, LOW, CLOSE, FINAL)].le(0).any(axis=1),
-                )
-            )
-        if enforce_price_bounds:
-            masks.extend(
-                (
-                    ("high_below_low", frame[HIGH] < frame[LOW]),
-                    ("high_below_open", frame[HIGH] < frame[OPEN]),
-                    ("high_below_close", frame[HIGH] < frame[CLOSE]),
-                    ("low_above_open", frame[LOW] > frame[OPEN]),
-                    ("low_above_close", frame[LOW] > frame[CLOSE]),
-                )
-            )
+        masks.extend(
+            (violation.rule, violation.mask)
+            for violation in ohlc_violations
+            if violation.rule != "non_finite_prices" and violation.mask is not None
+        )
 
         violations = tuple(
             self._violation(rule, mask, frame)

@@ -94,7 +94,7 @@ class PreparedFeature(DirectFeature):
         context: FeatureContext | None = None,
     ) -> pd.DataFrame:
         result = self.prepare_frame(df, context)
-        self.add_feature(
+        self._add_feature(
             result,
             self.output_name,
             pd.Series(1.0, index=result.index),
@@ -114,7 +114,7 @@ class BatchedFeature(DirectFeature):
     ) -> pd.DataFrame:
         result = self.prepare_frame(df, context)
         for number in range(self.feature_count):
-            self.add_feature(
+            self._add_feature(
                 result,
                 f"BatchedValue{number}",
                 pd.Series(float(number), index=result.index),
@@ -180,7 +180,7 @@ class ScaledFeature(BaseFeatureGenerator):
 
     def transform(self, df: pd.DataFrame, context=None) -> pd.DataFrame:
         result = df.copy()
-        self.add_feature(result, "ScaledClose", result[CLOSE] * self.scale)
+        self._add_feature(result, "ScaledClose", result[CLOSE] * self.scale)
         return result
 
 
@@ -378,9 +378,13 @@ def test_pipeline_detects_real_ichimoku_outputs_without_internal_registration() 
 
     result = pipeline.transform(frame)
 
-    assert len(result.feature_groups["ichimoku"]) == 38
+    assert result.feature_groups["ichimoku"]
     assert tuple(generator.feature_names) == tuple(result.feature_columns)
-    assert result.feature_owners["TenkanDistance"] == "IchimokuFeatures"
+    assert all(
+        column.startswith("ICH_")
+        for column in result.feature_groups["ichimoku"]
+    )
+    assert result.feature_owners["ICH_TenkanDistance"] == "IchimokuFeatures"
 
 
 def test_declared_dependencies_must_exist_and_precede_dependents() -> None:

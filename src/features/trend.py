@@ -16,12 +16,13 @@ from .base import (
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
+    validate_non_blank,
     validate_windows,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
-import utils
+from . import utils
 
 ###############################################################################
 # Constants
@@ -44,6 +45,7 @@ class TrendConfig:
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "TRN"
 
     ###########################################################################
     # Rolling windows
@@ -57,12 +59,22 @@ class TrendConfig:
 
     def __post_init__(self) -> None:
         validate_common_config(self)
-
         object.__setattr__(
             self,
-            "regression_windows",
-            validate_windows("regression_windows", self.regression_windows),
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
         )
+
+        regression_windows = validate_windows(
+            "regression_windows",
+            self.regression_windows,
+        )
+        if any(window < 3 for window in regression_windows):
+            raise ValueError(
+                "regression_windows values must be at least 3 because trend "
+                "generation includes quadratic regression."
+            )
+        object.__setattr__(self, "regression_windows", regression_windows)
 
 ###############################################################################
 # Cache
@@ -141,7 +153,7 @@ class TrendFeatures(BaseFeatureGenerator):
             name="TrendFeatures",
             category="trend",
             description="Trend feature generator.",
-            feature_prefix="TRN",
+            feature_prefix=self._config.feature_prefix,
         )
         
         super().__init__(
@@ -176,21 +188,10 @@ class TrendFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._linear_regression_features(data, external_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._quadratic_regression_features(data, external_cache)
 
         return self.finalize_frame(data, source_columns)
-
-    ###########################################################################
-    # Validation
-    ###########################################################################
-
-    @staticmethod
-    def _validate(
-        df: pd.DataFrame,
-    ) -> None:
-        pass
 
     ###############################################################################
     # Cache Builder
@@ -214,7 +215,7 @@ class TrendFeatures(BaseFeatureGenerator):
 
         quadratic, linear, intercept = np.polyfit(x, y, 2)
 
-        prediction = quadratic * x**2 * linear * x + intercept
+        prediction = quadratic * x**2 + linear * x + intercept
 
         residual = y - prediction
 
@@ -306,6 +307,7 @@ class TrendFeatures(BaseFeatureGenerator):
                 name= "R2",
                 values=r2,
                 postfix=str(window),
+                normalized=True,
             )
 
             self._add_feature(
@@ -313,6 +315,7 @@ class TrendFeatures(BaseFeatureGenerator):
                 name= "RMSE",
                 values=rmse,
                 postfix=str(window),
+                valid_range=(0.0, None),
             )
 
             self._add_feature(
@@ -320,6 +323,7 @@ class TrendFeatures(BaseFeatureGenerator):
                 name= "Angle",
                 values=angle,
                 postfix=str(window),
+                valid_range=(-90.0, 90.0),
             )
 
             self._add_feature(
@@ -334,12 +338,14 @@ class TrendFeatures(BaseFeatureGenerator):
                 name= "ResidualStd",
                 values=residual_std,
                 postfix=str(window),
+                valid_range=(0.0, None),
             )
             self._add_feature(
                 df=df,
                 name= "MaxResidual",
                 values=max_residual,
                 postfix=str(window),
+                valid_range=(0.0, None),
             )
 
             # Approximate percentage return per candle.
@@ -405,51 +411,39 @@ class TrendFeatures(BaseFeatureGenerator):
         # Cross-horizon trend relationships
         # ==========================================================
 
-        slope5 = slopes[5]
-        slope10 = slopes[10]
-        slope20 = slopes[20]
-
-        r2_5 = r2s[5]
-        r2_10 = r2s[10]
-        r2_20 = r2s[20]
+        ordered_windows = tuple(windows)
 
         # ----------------------------------------------------------
         # Short-term acceleration relative to slower trend
         # ----------------------------------------------------------
 
-        self._add_feature(
-            df,
-            "SlopeAcceleration_5_10",
-            slope5 - slope10,
-        )
-
-        self._add_feature(
-            df,
-            "SlopeAcceleration_5_20",
-            slope5 - slope20,
-        )
-
-        self._add_feature(
-            df,
-            "SlopeAcceleration_10_20",
-            slope10 - slope20,
-        )
+        for left_index, fast_window in enumerate(ordered_windows[:-1]):
+            for slow_window in ordered_windows[left_index + 1:]:
+                self._add_feature(
+                    df,
+                    f"SlopeAcceleration_{fast_window}_{slow_window}",
+                    slopes[fast_window] - slopes[slow_window],
+                )
 
         # ==========================================================
         # Relative slope ratios
         # ==========================================================
 
-        self._add_feature(
-            df,
-            "SlopeRatio_5_20",
-            slope5 / slope20.abs().replace(0, np.nan),
-        )
-
-        self._add_feature(
-            df,
-            "SlopeRatio_10_20",
-            slope10 / slope20.abs().replace(0, np.nan),
-        )
+        if len(ordered_windows) >= 2:
+            longest_window = ordered_windows[-1]
+            longest_slope = slopes[longest_window]
+            for fast_window in ordered_windows[:-1]:
+                raw_ratio = (
+                    slopes[fast_window]
+                    / longest_slope.abs().replace(0, np.nan)
+                )
+                normalized_ratio = raw_ratio / (1.0 + raw_ratio.abs())
+                self._add_feature(
+                    df,
+                    f"SlopeRatio_{fast_window}_{longest_window}",
+                    normalized_ratio,
+                    valid_range=(-1.0, 1.0),
+                )
 
         # ==========================================================
         # Multi-window trend agreement
@@ -459,20 +453,24 @@ class TrendFeatures(BaseFeatureGenerator):
         #  0 : mixed
         # ==========================================================
 
-        sign5 = np.sign(slope5)
-        sign10 = np.sign(slope10)
-        sign20 = np.sign(slope20)
-
-        all_up = (sign5 > 0) & (sign10 > 0) & (sign20 > 0)
-
-        all_down = (sign5 < 0) & (sign10 < 0) & (sign20 < 0)
-
-        trend_agreement = pd.Series(
-            0,
-            index=df.index,
-            dtype="int8",
+        sign_frame = pd.concat(
+            {window: np.sign(series) for window, series in slopes.items()},
+            axis=1,
         )
 
+        complete_slope_history = sign_frame.notna().all(axis=1)
+
+        all_up = complete_slope_history & (sign_frame > 0).all(axis=1)
+
+        all_down = complete_slope_history & (sign_frame < 0).all(axis=1)
+
+        trend_agreement = pd.Series(
+            np.nan,
+            index=df.index,
+            dtype=np.float64,
+        )
+
+        trend_agreement.loc[complete_slope_history] = 0.0
         trend_agreement.loc[all_up] = 1
         trend_agreement.loc[all_down] = -1
 
@@ -480,7 +478,6 @@ class TrendFeatures(BaseFeatureGenerator):
             df,
             "TrendAgreement",
             trend_agreement,
-            dtype="int8",
             valid_range=(-1, 1),
         )
 
@@ -489,10 +486,10 @@ class TrendFeatures(BaseFeatureGenerator):
         # ==========================================================
 
         bullish_horizon_fraction = (
-            (sign5 > 0).astype(float)
-            + (sign10 > 0).astype(float)
-            + (sign20 > 0).astype(float)
-        ) / 3.0
+            (sign_frame > 0)
+            .mean(axis=1)
+            .where(complete_slope_history)
+        )
 
         self._add_feature(
             df,
@@ -505,7 +502,9 @@ class TrendFeatures(BaseFeatureGenerator):
         # Average trend quality
         # ==========================================================
 
-        mean_r2 = (r2_5 + r2_10 + r2_20) / 3.0
+        r2_frame = pd.concat(r2s, axis=1)
+        complete_r2_history = r2_frame.notna().all(axis=1)
+        mean_r2 = r2_frame.mean(axis=1).where(complete_r2_history)
 
         self._add_feature(
             df,
@@ -523,7 +522,9 @@ class TrendFeatures(BaseFeatureGenerator):
 
         concat_slopes = pd.concat(slopes, axis=1)
 
-        slope_dispersion = concat_slopes.std(axis=1, ddof=0)
+        slope_dispersion = (
+            concat_slopes.std(axis=1, ddof=0).where(complete_slope_history)
+        )
 
         self._add_feature(
             df,
@@ -536,11 +537,14 @@ class TrendFeatures(BaseFeatureGenerator):
         # Short-vs-long trend quality
         # ==========================================================
 
-        self._add_feature(
-            df,
-            "TrendQualityChange_5_20",
-            r2_5 - r2_20,
-        )
+        if len(ordered_windows) >= 2:
+            shortest_window = ordered_windows[0]
+            longest_window = ordered_windows[-1]
+            self._add_feature(
+                df,
+                f"TrendQualityChange_{shortest_window}_{longest_window}",
+                r2s[shortest_window] - r2s[longest_window],
+            )
 
         # ==========================================================
         # Trend reversal / transition indicators
@@ -553,53 +557,78 @@ class TrendFeatures(BaseFeatureGenerator):
         # which may represent early reversal behavior.
         # ==========================================================
 
-        bullish_reversal_structure = (slope20 < 0) & (slope10 <= 0) & (slope5 > 0)
+        if len(ordered_windows) >= 3:
+            short_window = ordered_windows[0]
+            middle_window = ordered_windows[len(ordered_windows) // 2]
+            long_window = ordered_windows[-1]
+            short_slope = slopes[short_window]
+            middle_slope = slopes[middle_window]
+            long_slope = slopes[long_window]
 
-        bearish_reversal_structure = (slope20 > 0) & (slope10 >= 0) & (slope5 < 0)
+            bullish_reversal_structure = (
+                complete_slope_history
+                & (long_slope < 0)
+                & (middle_slope <= 0)
+                & (short_slope > 0)
+            )
 
-        self._add_feature(
-            df,
-            "PotentialBullishTrendReversal",
-            bullish_reversal_structure.astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
-        )
+            bearish_reversal_structure = (
+                complete_slope_history
+                & (long_slope > 0)
+                & (middle_slope >= 0)
+                & (short_slope < 0)
+            )
 
-        self._add_feature(
-            df,
-            "PotentialBearishTrendReversal",
-            bearish_reversal_structure.astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
-        )
+            bullish_reversal_flag = (
+                bullish_reversal_structure.astype(np.float64)
+                .where(complete_slope_history)
+            )
+            bearish_reversal_flag = (
+                bearish_reversal_structure.astype(np.float64)
+                .where(complete_slope_history)
+            )
 
-        # ==========================================================
-        # Strength of potential reversal
-        # ==========================================================
+            self._add_feature(
+                df,
+                "PotentialBullishTrendReversal",
+                bullish_reversal_flag,
+                valid_range=(0, 1),
+            )
 
-        bullish_reversal_strength = (slope5 - slope20).where(
-            bullish_reversal_structure,
-            0.0,
-        )
+            self._add_feature(
+                df,
+                "PotentialBearishTrendReversal",
+                bearish_reversal_flag,
+                valid_range=(0, 1),
+            )
 
-        bearish_reversal_strength = (slope20 - slope5).where(
-            bearish_reversal_structure,
-            0.0,
-        )
+            # ==========================================================
+            # Strength of potential reversal
+            # ==========================================================
 
-        self._add_feature(
-            df,
-            "BullishTrendReversalStrength",
-            bullish_reversal_strength,
-            valid_range=(0.0, None),
-        )
+            bullish_reversal_strength = (short_slope - long_slope).where(
+                bullish_reversal_structure,
+                0.0,
+            ).where(complete_slope_history)
 
-        self._add_feature(
-            df,
-            "BearishTrendReversalStrength",
-            bearish_reversal_strength,
-            valid_range=(0.0, None),
-        )
+            bearish_reversal_strength = (long_slope - short_slope).where(
+                bearish_reversal_structure,
+                0.0,
+            ).where(complete_slope_history)
+
+            self._add_feature(
+                df,
+                "BullishTrendReversalStrength",
+                bullish_reversal_strength,
+                valid_range=(0.0, None),
+            )
+
+            self._add_feature(
+                df,
+                "BearishTrendReversalStrength",
+                bearish_reversal_strength,
+                valid_range=(0.0, None),
+            )
         
         return df
 
@@ -644,7 +673,7 @@ class TrendFeatures(BaseFeatureGenerator):
 
                 quadratic_results = self._quadratic_regression(prices)
 
-                quad[i] = quadratic_results["residual"]
+                quad[i] = quadratic_results["quadratic"]
                 linear[i] = quadratic_results["linear"]
                 intercept[i] = quadratic_results["intercept"]
                 r2[i] = quadratic_results["r2"]
@@ -683,7 +712,7 @@ class TrendFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df,
-                "QuadraticR2_",
+                "QuadraticR2",
                 r2,
                 postfix=str(window),
                 normalized=True,
@@ -744,4 +773,3 @@ class TrendFeatures(BaseFeatureGenerator):
             )
 
         return df
-            

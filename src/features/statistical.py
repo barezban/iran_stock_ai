@@ -14,8 +14,10 @@ from .base import (
 )
 
 from .configuration import (
+    SUPPORTED_FLOAT_DTYPES,
     resolve_feature_config,
     validate_common_config,
+    validate_non_blank,
     validate_windows,
 )
 
@@ -42,6 +44,7 @@ class StatisticalConfig:
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "STAT"
 
     ###########################################################################
     # Rolling windows
@@ -52,20 +55,44 @@ class StatisticalConfig:
     def __post_init__(self) -> None:
         
         validate_common_config(self)
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
+
+        try:
+            float_dtype = np.dtype(self.float_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError(
+                "float_dtype must identify a NumPy floating dtype."
+            ) from cause
+        if float_dtype.name not in SUPPORTED_FLOAT_DTYPES:
+            choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
+            raise ValueError(f"float_dtype must be one of: {choices}.")
+        object.__setattr__(self, "float_dtype", float_dtype.name)
+
+        try:
+            int_dtype = np.dtype(self.int_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError("int_dtype must identify a NumPy integer dtype.") from cause
+        if int_dtype.kind != "i":
+            raise ValueError("int_dtype must be a signed integer dtype.")
+        object.__setattr__(self, "int_dtype", int_dtype.name)
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
         
-        for name in ("statistical_windows",):
-            object.__setattr__(self, name, validate_windows(name, getattr(self, name)))
-
-###############################################################################
-# Cache
-###############################################################################
-
-
-@dataclass(slots=True)
-class StatisticalCache:
-    """
-    Frequently reused series in StatisticalFeatures.
-    """
+        windows = validate_windows(
+            "statistical_windows",
+            self.statistical_windows,
+            minimum_count=1,
+        )
+        if any(window < 3 for window in windows):
+            raise ValueError(
+                "statistical_windows must contain values greater than or equal to 3."
+            )
+        object.__setattr__(self, "statistical_windows", windows)
 
 ###############################################################################
 # Feature Generator
@@ -116,7 +143,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
             name="StatisticalFeatures",
             category="statistical",
             description="Statistical feature generator.",
-            feature_prefix="STAT",
+            feature_prefix=self._config.feature_prefix,
         )
 
         super().__init__(
@@ -151,21 +178,6 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
         return self.finalize_frame(data, source_columns)
 
-    ###############################################################################
-    # Cache Builder
-    ###############################################################################
-
-    @staticmethod
-    def _build_cache(
-        df: pd.DataFrame,
-    ) -> StatisticalCache:
-
-        return StatisticalCache()
-
-    ####################################################################
-    # Utility Functions
-    ####################################################################
-
     ####################################################################
     # Statistical Feature Generators
     ####################################################################
@@ -180,11 +192,8 @@ class StatisticalFeatures(BaseFeatureGenerator):
         h = cache.high
         l = cache.low  # noqa: E741
 
-        safe_close = cache.safe_close
-
-        log_close = pd.Series(np.log(safe_close))
-        log_return = log_close.diff()
-
+        log_close = np.log(cache.safe_close)
+        log_return = cache.log_returns
         simple_return = cache.returns
 
         abs_log_return = log_return.abs()
@@ -328,7 +337,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # mean-reverting / alternating movement
         # ==========================================================
 
-        for window in (10, 20):
+        for window in windows:
             autocorr = log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -336,7 +345,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df,
-                "ReturnAutocorr1_",
+                "ReturnAutocorr1",
                 autocorr,
                 postfix=str(window),
                 valid_range=(-1.0, 1.0),
@@ -348,7 +357,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # Useful as a volatility clustering proxy.
         # ==========================================================
 
-        for window in (10, 20):
+        for window in windows:
             abs_autocorr = abs_log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -356,7 +365,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df,
-                "AbsReturnAutocorr1_",
+                "AbsReturnAutocorr1",
                 abs_autocorr,
                 postfix=str(window),
                 valid_range=(-1.0, 1.0),
@@ -366,7 +375,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 8. Return skewness
         # ==========================================================
 
-        for window in (10, 20):
+        for window in windows:
             skew = log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -383,7 +392,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 9. Return kurtosis
         # ==========================================================
 
-        for window in (10, 20):
+        for window in windows:
             kurtosis = log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -404,7 +413,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
         negative_return = log_return.where(log_return < 0)
 
-        for window in (10, 20):
+        for window in windows:
             upside_vol = positive_return.rolling(
                 window=window,
                 min_periods=max(3, window // 3),
@@ -448,7 +457,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 11. Positive-return magnitude vs negative-return magnitude
         # ==========================================================
 
-        for window in (5, 10, 20):
+        for window in windows:
             avg_positive = (
                 log_return.clip(lower=0)
                 .rolling(
@@ -480,7 +489,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 12. Positive / negative return ratio
         # ==========================================================
 
-        for window in (5, 10, 20):
+        for window in windows:
             positive_sum = (
                 log_return.clip(lower=0)
                 .rolling(
@@ -512,26 +521,45 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # ==========================================================
         # 13. Sign entropy
         #
-        # Binary entropy of positive vs negative return signs.
+        # Normalized three-state entropy of positive, negative, and unchanged
+        # returns. Treating unchanged observations as their own state avoids a
+        # systematic downward bias, while preserving the unavailable first
+        # return as missing.
         #
         # 0 -> one direction dominates completely
         # 1 -> balanced / uncertain
         # ==========================================================
 
-        return_positive = (log_return > 0).astype(float)
+        valid_return = log_return.notna()
+        return_positive = (log_return > 0).astype(float).where(valid_return)
+        return_negative = (log_return < 0).astype(float).where(valid_return)
+        return_unchanged = (log_return == 0).astype(float).where(valid_return)
 
-        for window in (5, 10, 20):
+        for window in windows:
             p_up = return_positive.rolling(
                 window=window,
                 min_periods=window,
             ).mean()
+            p_down = return_negative.rolling(
+                window=window,
+                min_periods=window,
+            ).mean()
+            p_unchanged = return_unchanged.rolling(
+                window=window,
+                min_periods=window,
+            ).mean()
 
-            p_down = 1.0 - p_up
-
-            entropy = (
-                -(p_up * pd.Series(np.log2(p_up.where(p_up > 0))))
-                - (p_down * pd.Series(np.log2(p_down.where(p_down > 0))))
-            ).fillna(0.0)
+            probabilities = (p_up, p_down, p_unchanged)
+            entropy_terms: list[pd.Series] = []
+            for probability in probabilities:
+                nonzero_probability = probability.where(probability > 0)
+                entropy_terms.append(
+                    (-nonzero_probability * np.log(nonzero_probability)).fillna(0.0)
+                )
+            entropy = sum(entropy_terms) / np.log(3.0)
+            entropy = entropy.where(
+                pd.concat(probabilities, axis=1).notna().all(axis=1)
+            )
 
             self._add_feature(
                 df,
@@ -547,8 +575,12 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # Complement to entropy.
         # ==========================================================
 
-        for window in (5, 10, 20):
-            entropy_col = df["SignEntropy"].astype("float64")
+        for window in windows:
+            entropy_col = self._get_feature(
+                df,
+                "SignEntropy",
+                postfix=str(window),
+            ).astype("float64")
 
             concentration = 1.0 - entropy_col
 
@@ -567,7 +599,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # single move.
         # ==========================================================
 
-        for window in (5, 10, 20):
+        for window in windows:
             rolling_max_abs = abs_log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -612,7 +644,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # Uses absolute returns to avoid instability near zero mean.
         # ==========================================================
 
-        for window in (10, 20):
+        for window in windows:
             abs_mean = abs_log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -637,7 +669,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 18. Rolling max adverse / favorable one-bar move
         # ==========================================================
 
-        for window in (5, 10, 20):
+        for window in windows:
             best_return = simple_return.rolling(
                 window=window,
                 min_periods=window,
@@ -680,7 +712,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # <1 may indicate mean reversion.
         # ==========================================================
 
-        for window in (10, 20):
+        for window in windows:
             one_bar_var = log_return.rolling(
                 window=window,
                 min_periods=window,
@@ -697,7 +729,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df,
-                "VarianceRatio2_",
+                "VarianceRatio2",
                 variance_ratio,
                 postfix=str(window),
                 valid_range=(0.0, None),
@@ -713,8 +745,12 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # shifted so random-walk-like behavior is near 0.5.
         # ==========================================================
 
-        for window in (10, 20):
-            vr = df["VarianceRatio2_"].astype("float64")
+        for window in windows:
+            vr = self._get_feature(
+                df,
+                "VarianceRatio2",
+                postfix=str(window),
+            ).astype("float64")
 
             hurst_proxy = 0.5 + 0.5 * (np.log(vr.where(vr > 0)) / np.log(2.0))
 
@@ -736,13 +772,13 @@ class StatisticalFeatures(BaseFeatureGenerator):
             net_move = (c - c.shift(window)).abs()
 
             rolling_high = h.rolling(
-                window=window,
-                min_periods=window,
+                window=window + 1,
+                min_periods=window + 1,
             ).max()
 
             rolling_low = l.rolling(
-                window=window,
-                min_periods=window,
+                window=window + 1,
+                min_periods=window + 1,
             ).min()
 
             recent_range = rolling_high - rolling_low
@@ -769,9 +805,11 @@ class StatisticalFeatures(BaseFeatureGenerator):
         for window in windows:
             direction = np.sign(log_close - log_close.shift(window))
 
-            directional_concentration = df[
-                "DirectionalConcentration"
-            ].astype("float64")
+            directional_concentration = self._get_feature(
+                df,
+                "DirectionalConcentration",
+                postfix=str(window),
+            ).astype("float64")
 
             score = direction * efficiency_ratios[window] * directional_concentration
 
@@ -787,23 +825,20 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 23. Statistical state across horizons
         # ==========================================================
 
-        er5 = efficiency_ratios[5]
-        er10 = efficiency_ratios[10]
-        er20 = efficiency_ratios[20]
+        short_window = windows[0]
+        long_window = windows[-1]
+        short_efficiency = efficiency_ratios[short_window]
+        long_efficiency = efficiency_ratios[long_window]
 
         self._add_feature(
             df,
-            "EfficiencyDiff_5_20",
-            er5 - er20,
+            f"EfficiencyDiff_{short_window}_{long_window}",
+            short_efficiency - long_efficiency,
             valid_range=(-1.0, 1.0),
         )
 
         efficiency_matrix = pd.concat(
-            [
-                er5,
-                er10,
-                er20,
-            ],
+            [efficiency_ratios[window] for window in windows],
             axis=1,
         )
 
@@ -823,23 +858,33 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # 24. Trend/noise agreement across horizons
         # ==========================================================
 
-        trend_noise_5 = df["TrendToNoise5"].astype("float64")
-
-        trend_noise_10 = df["TrendToNoise10"].astype("float64")
-
-        trend_noise_20 = df["TrendToNoise20"].astype("float64")
-
-        trend_noise_agreement = (
-            (np.sign(trend_noise_5) == np.sign(trend_noise_10))
-            & (np.sign(trend_noise_10) == np.sign(trend_noise_20))
-            & (trend_noise_5 != 0)
+        trend_noise_by_window = {
+            window: self._get_feature(
+                df,
+                "TrendToNoise",
+                postfix=str(window),
+            ).astype("float64")
+            for window in windows
+        }
+        trend_noise_short = trend_noise_by_window[short_window]
+        short_sign = np.sign(trend_noise_short)
+        trend_noise_agreement = short_sign.ne(0)
+        for window in windows[1:]:
+            trend_noise_agreement &= np.sign(
+                trend_noise_by_window[window]
+            ).eq(short_sign)
+        trend_noise_available = pd.concat(
+            list(trend_noise_by_window.values()),
+            axis=1,
+        ).notna().all(axis=1)
+        trend_noise_agreement = trend_noise_agreement.astype(float).where(
+            trend_noise_available
         )
 
         self._add_feature(
             df,
             "TrendNoiseAgreement",
-            trend_noise_agreement.astype(np.int8),
-            dtype="int8",
+            trend_noise_agreement,
             valid_range=(0, 1),
         )
 
@@ -849,31 +894,50 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # Smooth trend + positive persistence + low noise.
         # ==========================================================
 
-        directional_score5 = df["DirectionalPersistenceScore5"].astype("float64")
-
-        noise5 = df["NoiseRatio5"].astype("float64")
+        directional_score_short = self._get_feature(
+            df,
+            "DirectionalPersistenceScore",
+            postfix=str(short_window),
+        ).astype("float64")
+        noise_short = self._get_feature(
+            df,
+            "NoiseRatio",
+            postfix=str(short_window),
+        ).astype("float64")
 
         bullish_stat_state = (
-            (directional_score5 > 0.25) & (noise5 < 0.60) & (trend_noise_5 > 0)
+            (directional_score_short > 0.25)
+            & (noise_short < 0.60)
+            & (trend_noise_short > 0)
         )
 
         bearish_stat_state = (
-            (directional_score5 < -0.25) & (noise5 < 0.60) & (trend_noise_5 < 0)
+            (directional_score_short < -0.25)
+            & (noise_short < 0.60)
+            & (trend_noise_short < 0)
+        )
+        short_state_available = pd.concat(
+            [directional_score_short, noise_short, trend_noise_short],
+            axis=1,
+        ).notna().all(axis=1)
+        bullish_stat_state = bullish_stat_state.astype(float).where(
+            short_state_available
+        )
+        bearish_stat_state = bearish_stat_state.astype(float).where(
+            short_state_available
         )
 
         self._add_feature(
             df,
             "BullishStatisticalState",
-            bullish_stat_state.astype(np.int8),
-            dtype="int8",
+            bullish_stat_state,
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "BearishStatisticalState",
-            bearish_stat_state.astype(np.int8),
-            dtype="int8",
+            bearish_stat_state,
             valid_range=(0, 1),
         )
 
@@ -884,29 +948,50 @@ class StatisticalFeatures(BaseFeatureGenerator):
         # directional and efficient upward.
         # ==========================================================
 
-        directional_score20 = df["DirectionalPersistenceScore20"].astype("float64")
+        directional_score_long = self._get_feature(
+            df,
+            "DirectionalPersistenceScore",
+            postfix=str(long_window),
+        ).astype("float64")
 
         bullish_transition = (
-            (directional_score20 < 0) & (directional_score5 > 0) & (er5 > er20)
+            (directional_score_long < 0)
+            & (directional_score_short > 0)
+            & (short_efficiency > long_efficiency)
         )
 
         bearish_transition = (
-            (directional_score20 > 0) & (directional_score5 < 0) & (er5 > er20)
+            (directional_score_long > 0)
+            & (directional_score_short < 0)
+            & (short_efficiency > long_efficiency)
+        )
+        transition_available = pd.concat(
+            [
+                directional_score_short,
+                directional_score_long,
+                short_efficiency,
+                long_efficiency,
+            ],
+            axis=1,
+        ).notna().all(axis=1)
+        bullish_transition = bullish_transition.astype(float).where(
+            transition_available
+        )
+        bearish_transition = bearish_transition.astype(float).where(
+            transition_available
         )
 
         self._add_feature(
             df,
             "StatisticalBullishTransition",
-            bullish_transition.astype(np.int8),
-            dtype="int8",
+            bullish_transition,
             valid_range=(0, 1),
         )
 
         self._add_feature(
             df,
             "StatisticalBearishTransition",
-            bearish_transition.astype(np.int8),
-            dtype="int8",
+            bearish_transition,
             valid_range=(0, 1),
         )
 

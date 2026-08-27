@@ -34,6 +34,6 @@ def test_moving_average_and_ichimoku_confidence_names_do_not_collide() -> None:
 
     result = pipeline.fit_transform(frame)
 
-    assert "MovingAverageTrendConfidence" in result.feature_groups["moving_average"]
-    assert "TrendConfidence" in result.feature_groups["ichimoku"]
+    assert "MA_TrendConfidence" in result.feature_groups["moving_average"]
+    assert "ICH_TrendConfidence" in result.feature_groups["ichimoku"]
     assert result.dataframe.columns.is_unique

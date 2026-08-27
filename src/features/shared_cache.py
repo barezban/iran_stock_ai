@@ -13,13 +13,19 @@ and is separate from persistent disk caching managed by ``CacheManager``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import blake2b
 
 from typing import Final
 
 import numpy as np
 import pandas as pd
 
-from config.constants import OPEN, HIGH, LOW, CLOSE, FINAL, VOLUME
+from config.constants import OPEN, HIGH, LOW, CLOSE, FINAL, VOLUME, VALUE
+from src.core.ohlc_validation import (
+    VALIDATED_OHLC_FRAME_CACHE_KEY,
+    ValidatedOHLCFrameEntry,
+    validate_ohlc_frame,
+)
 from src.features.base import FeatureContext
 
 EPS = 1e-12
@@ -33,7 +39,9 @@ class SharedFeatureCache:
     high: pd.Series
     low: pd.Series
     close: pd.Series
-    volume: pd.Series
+    final: pd.Series
+    volume: pd.Series | None
+    value: pd.Series
 
     safe_close: pd.Series
 
@@ -42,6 +50,8 @@ class SharedFeatureCache:
     previous_low: pd.Series
     previous_close: pd.Series
 
+    close_returns: pd.Series
+    final_returns: pd.Series
     returns: pd.Series
     log_returns: pd.Series
 
@@ -75,7 +85,10 @@ class SharedFeatureCacheEntry:
             )
         )
 
-def get_shared_feature_cache(df: pd.DataFrame, context) -> SharedFeatureCache:
+def get_shared_feature_cache(
+    df: pd.DataFrame,
+    context: FeatureContext | None = None,
+) -> SharedFeatureCache:
     """
     Return the shared OHLCV cache for ``df``, rebuilding it if needed.
 
@@ -96,6 +109,7 @@ def get_shared_feature_cache(df: pd.DataFrame, context) -> SharedFeatureCache:
         raise TypeError("df must be a pandas DataFrame.")
 
     runtime_context = context if context is not None else FeatureContext()
+    _ensure_validated_ohlc_frame(df, runtime_context)
     source_columns = _available_source_columns(df)
 
     # finding the existing cache entry in context.cache
@@ -135,7 +149,22 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     high = df[HIGH].astype(np.float64, copy=False)
     low = df[LOW].astype(np.float64, copy=False)
     close = df[CLOSE].astype(np.float64, copy=False)
-    volume = df[VOLUME].astype(np.float64, copy=False)
+    final = (
+        df[FINAL].astype(np.float64, copy=False)
+        if FINAL in df.columns
+        else close
+    )
+    volume = (
+        df[VOLUME].astype(np.float64, copy=False)
+        if VOLUME in df.columns
+        else None
+    )
+    if VALUE in df.columns:
+        value = df[VALUE].astype(np.float64, copy=False)
+    elif volume is not None:
+        value = close * volume
+    else:
+        value = pd.Series(np.nan, index=df.index, dtype=np.float64)
 
     safe_close = close.replace(0, np.nan)
 
@@ -144,12 +173,13 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     previous_low = low.shift(1)
     previous_close = close.shift(1)
 
-    returns = close.pct_change()
+    close_returns = close.pct_change()
+    final_returns = final.pct_change()
 
-    log_returns = pd.Series(
-        np.log(close.pct_change()),
-        index=df.index
-    )
+    # ``returns`` remains the compatibility alias used by price-based feature
+    # generators. Its basis is explicitly Close, matching OHLC indicators.
+    returns = close_returns
+    log_returns = pd.Series(np.log1p(close_returns), index=close.index)
 
     true_range = pd.concat(
         [
@@ -167,12 +197,16 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
         high=high,
         low=low,
         close=close,
+        final=final,
         volume=volume,
+        value=value,
         safe_close=safe_close,
         previous_open=previous_open,
         previous_high=previous_high,
         previous_low=previous_low,
         previous_close=previous_close,
+        close_returns=close_returns,
+        final_returns=final_returns,
         returns=returns,
         log_returns=log_returns,
         true_range=true_range,
@@ -181,23 +215,38 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
 
 def _available_source_columns(df: pd.DataFrame) -> tuple[str, ...]:
     """Return raw market columns available in ``df`` in canonical order."""
-    columns = (OPEN, HIGH, LOW, CLOSE, FINAL, VOLUME)
+    columns = (OPEN, HIGH, LOW, CLOSE, FINAL, VOLUME, VALUE)
     return tuple(column for column in columns if column in df.columns)
 
-def _validate_required_columns(df: pd.DataFrame) -> None:
-    """Validate required OHLC source columns."""
-    missing = [column for column in (OPEN, HIGH, LOW, CLOSE) if column not in df.columns]
+def _ensure_validated_ohlc_frame(
+    df: pd.DataFrame,
+    context: FeatureContext,
+) -> ValidatedOHLCFrameEntry:
+    """Reuse pipeline validation or validate a standalone generator input."""
 
-    if missing:
-        raise ValueError(f"Missing required source columns: {missing}.")
+    entry = context.cache.get(VALIDATED_OHLC_FRAME_CACHE_KEY)
+    if context._pipeline_validated_ohlc:
+        if not isinstance(entry, ValidatedOHLCFrameEntry):
+            raise RuntimeError(
+                "FeaturePipeline marked OHLC input as validated without a "
+                "ValidatedOHLCFrameEntry."
+            )
+        return entry
+
+    if isinstance(entry, ValidatedOHLCFrameEntry) and entry.matches(df):
+        return entry
+
+    validated = validate_ohlc_frame(df)
+    context.cache[VALIDATED_OHLC_FRAME_CACHE_KEY] = validated
+    return validated
 
 def _fingerprint_index(index: pd.Index) -> int:
-    """Return a stable fingerprint for a DataFrame index."""
+    """Return a stable, order-sensitive fingerprint for a DataFrame index."""
     hashes = pd.util.hash_pandas_object(
         index,
         index=False,
     )
-    return int(hashes.sum())
+    return _ordered_hash_fingerprint(hashes)
 
 def _fingerprint_source_frame(
     df: pd.DataFrame,
@@ -212,4 +261,11 @@ def _fingerprint_source_frame(
         index=True,
     )
 
-    return int(hashes.sum())
+    return _ordered_hash_fingerprint(hashes)
+
+
+def _ordered_hash_fingerprint(hashes: pd.Series) -> int:
+    """Condense pandas row hashes without discarding their sequence order."""
+    values = hashes.to_numpy(dtype=np.uint64, copy=False).astype("<u8", copy=False)
+    digest = blake2b(values.tobytes(), digest_size=16).digest()
+    return int.from_bytes(digest, byteorder="big", signed=False)

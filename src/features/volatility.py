@@ -41,11 +41,13 @@ from .base import (
 from .configuration import (
     resolve_feature_config,
     validate_common_config,
+    validate_non_blank,
+    validate_positive_integer,
 )
 
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
-import utils
+from . import utils
 
 ###############################################################################
 # Constants
@@ -66,6 +68,7 @@ class VolatilityConfig:
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
+    feature_prefix: str = "VOLA"
 
     atr_length: int = 14
     realized_window: int = 20
@@ -78,6 +81,57 @@ class VolatilityConfig:
 
     def __post_init__(self) -> None:
         validate_common_config(self)
+
+        if not isinstance(self.strict_range_validation, bool):
+            raise TypeError("strict_range_validation must be boolean.")
+        if not isinstance(self.annualize, bool):
+            raise TypeError("annualize must be boolean.")
+
+        object.__setattr__(
+            self,
+            "feature_prefix",
+            validate_non_blank("feature_prefix", self.feature_prefix),
+        )
+
+        for name in (
+            "atr_length",
+            "realized_window",
+            "short_window",
+            "medium_window",
+            "long_window",
+            "periods_per_year",
+        ):
+            object.__setattr__(
+                self,
+                name,
+                validate_positive_integer(name, getattr(self, name)),
+            )
+
+        if self.realized_window < 2:
+            raise ValueError("realized_window must be at least 2.")
+        if self.short_window < 2:
+            raise ValueError("short_window must be at least 2.")
+        if not self.short_window < self.medium_window <= self.long_window:
+            raise ValueError(
+                "Volatility windows must satisfy "
+                "short_window < medium_window <= long_window."
+            )
+
+        try:
+            float_dtype = np.dtype(self.float_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError("float_dtype must identify a NumPy dtype.") from cause
+        if float_dtype.name not in {"float32", "float64"}:
+            raise ValueError("float_dtype must be either 'float32' or 'float64'.")
+        object.__setattr__(self, "float_dtype", float_dtype.name)
+
+        try:
+            int_dtype = np.dtype(self.int_dtype)
+        except (TypeError, ValueError) as cause:
+            raise TypeError("int_dtype must identify a NumPy dtype.") from cause
+        if int_dtype.kind != "i":
+            raise ValueError("int_dtype must be a signed integer dtype.")
+        object.__setattr__(self, "int_dtype", int_dtype.name)
 
 ###############################################################################
 # Cache
@@ -117,7 +171,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             name="VolatilityFeatures",
             category="volatility",
             description="Volatility and volatility-regime feature generator.",
-            feature_prefix="VOLA",
+            feature_prefix=self._config.feature_prefix,
         )
 
         super().__init__(
@@ -139,8 +193,6 @@ class VolatilityFeatures(BaseFeatureGenerator):
         if not self._config.enabled:
             return df
 
-        self._validate(df)
-
         source_columns = tuple(df.columns)
 
         data = self.prepare_frame(df, context)
@@ -154,28 +206,14 @@ class VolatilityFeatures(BaseFeatureGenerator):
         ###################################################################
 
         data = self._core_volatility_estimators(data, external_cache, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._volatility_regime_features(data, external_cache, internal_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._volatility_dynamics(data, external_cache)
-        self.flush_feature_batch(data, continue_batch=True)
 
         data = self._volatility_intelligence(data)
-        self.flush_feature_batch(data, continue_batch=True)
 
         return self.finalize_frame(data, source_columns)
-
-    ###########################################################################
-    # Validation
-    ###########################################################################
-
-    @staticmethod
-    def _validate(
-        df: pd.DataFrame,
-    ) -> None:
-        pass
 
     #####################################################
     # Cache Builder
@@ -281,25 +319,25 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         Generated features
         ------------------
-        VOL_ATR14
+        VOLA_ATR14
             Raw Average True Range.
 
-        VOL_ATRRatio14
+        VOLA_ATRRatio14
             ATR normalized by closing price.
 
-        VOL_TrueRangeRatio
+        VOLA_TrueRangeRatio
             Current True Range normalized by closing price.
 
-        VOL_RealizedVol20
+        VOLA_RealizedVol20
             Rolling close-to-close log-return volatility.
 
-        VOL_Parkinson20
+        VOLA_Parkinson20
             Parkinson high-low volatility estimator.
 
-        VOL_GarmanKlass20
+        VOLA_GarmanKlass20
             Garman-Klass OHLC volatility estimator.
 
-        VOL_RogersSatchell20
+        VOLA_RogersSatchell20
             Rogers-Satchell OHLC volatility estimator.
 
         Notes
@@ -351,8 +389,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             "ATRRatio",
             atr_ratio,
             postfix=str(atr_length),
-            normalized=True,
-            valid_range=(0.0, 1.0),
+            valid_range=(0.0, None),
         )
 
         # -------------------------------------------------------------------------
@@ -367,8 +404,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "TrueRangeRatio",
             true_range_ratio,
-            normalized=True,
-            valid_range=(0.0, 1.0),
+            valid_range=(0.0, None),
         )
 
         # -------------------------------------------------------------------------
@@ -511,27 +547,27 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         Generated features
         ------------------
-        VOL_RelativeATR14
+        VOLA_RelativeATR14_20
             ATR14 divided by its trailing medium-window average.
 
-        VOL_VolatilityZScore20
+        VOLA_VolatilityZScore20_20
             Rolling z-score of realized volatility.
 
-        VOL_VolatilityPercentile60
+        VOLA_VolatilityPercentile20_60
             Percentile rank of current realized volatility within
             its trailing long-window history.
 
-        VOL_VolatilityExpansion
+        VOLA_VolatilityExpansion5_20
             Signed short-versus-medium volatility expansion score.
 
-        VOL_VolatilityCompression
+        VOLA_VolatilityCompression5_20
             Degree of volatility contraction relative to recent history.
 
-        VOL_EstimatorConsensus
+        VOLA_EstimatorConsensus20_20
             Average normalized level across realized, Parkinson,
             Garman-Klass, and Rogers-Satchell volatility.
 
-        VOL_EstimatorDispersion
+        VOLA_EstimatorDispersion20_20
             Cross-estimator disagreement at each timestamp.
 
         Notes
@@ -545,36 +581,40 @@ class VolatilityFeatures(BaseFeatureGenerator):
         short_window = self._config.short_window
         medium_window = self._config.medium_window
         long_window = self._config.long_window
+        relative_atr_postfix = f"{atr_length}_{medium_window}"
+        realized_regime_postfix = f"{realized_window}_{medium_window}"
+        percentile_postfix = f"{realized_window}_{long_window}"
+        expansion_postfix = f"{short_window}_{medium_window}"
 
         # -------------------------------------------------------------------------
         # Retrieve Iteration 2 outputs through BaseFeatureGenerator
         # -------------------------------------------------------------------------
 
-        atr = self.get_feature(
+        atr = self._get_feature(
             df,
             "ATR",
             postfix=str(atr_length),
         )
 
-        realized = self.get_feature(
+        realized = self._get_feature(
             df,
             "RealizedVol",
             postfix=str(realized_window),
         )
 
-        parkinson = self.get_feature(
+        parkinson = self._get_feature(
             df,
             "Parkinson",
             postfix=str(realized_window),
         )
 
-        garman_klass = self.get_feature(
+        garman_klass = self._get_feature(
             df,
             "GarmanKlass",
             postfix=str(realized_window),
         )
 
-        rogers_satchell = self.get_feature(
+        rogers_satchell = self._get_feature(
             df,
             "RogersSatchell",
             postfix=str(realized_window),
@@ -595,7 +635,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "RelativeATR",
             relative_atr,
-            postfix=str(atr_length),
+            postfix=relative_atr_postfix,
             valid_range=(0.0, None),
         )
 
@@ -612,7 +652,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "VolatilityZScore",
             vol_zscore,
-            postfix=str(medium_window),
+            postfix=realized_regime_postfix,
         )
 
         # =========================================================================
@@ -628,7 +668,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "VolatilityPercentile",
             vol_percentile,
-            postfix=str(long_window),
+            postfix=percentile_postfix,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -661,6 +701,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "VolatilityExpansion",
             expansion,
+            postfix=expansion_postfix,
             valid_range=(-1.0, 1.0),
         )
 
@@ -684,6 +725,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "VolatilityCompression",
             compression,
+            postfix=expansion_postfix,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -728,6 +770,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "EstimatorConsensus",
             estimator_consensus,
+            postfix=realized_regime_postfix,
             valid_range=(-1.0, 1.0),
         )
 
@@ -747,6 +790,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "EstimatorDispersion",
             estimator_dispersion,
+            postfix=realized_regime_postfix,
             valid_range=(0.0, None),
         )
 
@@ -767,26 +811,26 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         Generated features
         ------------------
-        VOL_RealizedVolSlope5
+        VOLA_RealizedVolSlope20_5_20
             Normalized linear-regression slope of realized volatility.
 
-        VOL_RealizedVolAcceleration
+        VOLA_RealizedVolAcceleration20_5_20
             Change in normalized realized-volatility slope.
 
-        VOL_VolatilityOfVolatility20
+        VOLA_VolatilityOfVolatility20_20
             Rolling variability of realized volatility itself.
 
-        VOL_VolatilityPersistence20
+        VOLA_VolatilityPersistence20_20
             Fraction of recent bars where realized volatility moved
             in the same direction as on the current bar.
 
-        VOL_DownsideVolatility20
+        VOLA_DownsideVolatility20
             Realized volatility using only negative log returns.
 
-        VOL_UpsideVolatility20
+        VOLA_UpsideVolatility20
             Realized volatility using only positive log returns.
 
-        VOL_DownsideUpsideRatio20
+        VOLA_DownsideUpsideRatio20
             Relative dominance of downside versus upside volatility.
 
         Notes
@@ -800,6 +844,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
         realized_window = self._config.realized_window
         short_window = self._config.short_window
         medium_window = self._config.medium_window
+        slope_postfix = f"{realized_window}_{short_window}_{medium_window}"
+        realized_regime_postfix = f"{realized_window}_{medium_window}"
 
         annualization = self._annualization_factor(self._config)
 
@@ -807,7 +853,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Retrieve Iteration 2 feature
         # =========================================================================
 
-        realized_vol = self.get_feature(
+        realized_vol = self._get_feature(
             df,
             "RealizedVol",
             postfix=str(realized_window),
@@ -843,7 +889,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "RealizedVolSlope",
             normalized_slope,
-            postfix=str(short_window),
+            postfix=slope_postfix,
             valid_range=(-1.0, 1.0),
         )
 
@@ -851,10 +897,10 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Retrieve through BaseFeatureGenerator
         # =========================================================================
 
-        vol_slope = self.get_feature(
+        vol_slope = self._get_feature(
             df,
             "RealizedVolSlope",
-            postfix=str(short_window),
+            postfix=slope_postfix,
         )
 
         # =========================================================================
@@ -878,6 +924,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "RealizedVolAcceleration",
             acceleration,
+            postfix=slope_postfix,
             valid_range=(-1.0, 1.0),
         )
 
@@ -901,7 +948,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "VolatilityOfVolatility",
             vol_of_vol,
-            postfix=str(medium_window),
+            postfix=realized_regime_postfix,
             valid_range=(0.0, None),
         )
 
@@ -933,9 +980,16 @@ class VolatilityFeatures(BaseFeatureGenerator):
         increasing = current_direction > 0
         decreasing = current_direction < 0
 
+        valid_direction = vol_direction.notna()
+        increasing_observations = (vol_direction > 0).astype(np.float64).where(
+            valid_direction
+        )
+        decreasing_observations = (vol_direction < 0).astype(np.float64).where(
+            valid_direction
+        )
+
         increasing_persistence = (
-            (vol_direction > 0)
-            .astype(np.float64)
+            increasing_observations
             .rolling(
                 window=medium_window,
                 min_periods=medium_window,
@@ -944,8 +998,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         )
 
         decreasing_persistence = (
-            (vol_direction < 0)
-            .astype(np.float64)
+            decreasing_observations
             .rolling(
                 window=medium_window,
                 min_periods=medium_window,
@@ -959,7 +1012,8 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         # If volatility is exactly unchanged, persistence is intentionally
         # neutral rather than bullish/bearish.
-        unchanged = current_direction == 0
+        persistence_ready = increasing_persistence.notna()
+        unchanged = (current_direction == 0) & persistence_ready
 
         same_direction.loc[unchanged] = 0.0
 
@@ -967,7 +1021,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             df,
             "VolatilityPersistence",
             same_direction,
-            postfix=str(medium_window),
+            postfix=realized_regime_postfix,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -1031,13 +1085,13 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Retrieve generated semivolatility features
         # =========================================================================
 
-        downside_vol = self.get_feature(
+        downside_vol = self._get_feature(
             df,
             "DownsideVolatility",
             postfix=str(realized_window),
         )
 
-        upside_vol = self.get_feature(
+        upside_vol = self._get_feature(
             df,
             "UpsideVolatility",
             postfix=str(realized_window),
@@ -1091,25 +1145,25 @@ class VolatilityFeatures(BaseFeatureGenerator):
 
         Generated features
         ------------------
-        VOL_VolatilityStrength
+        VOLA_VolatilityStrength
             Normalized estimate of the current absolute/relative
             volatility environment.
 
-        VOL_RegimeConfidence
+        VOLA_RegimeConfidence
             Confidence that the current expansion/contraction regime
             is persistent rather than temporary noise.
 
-        VOL_EstimatorAgreement
+        VOLA_EstimatorAgreement
             Degree of agreement among independent volatility estimators.
 
-        VOL_RiskPressure
+        VOLA_RiskPressure
             Downside-oriented volatility pressure.
 
-        VOL_BreakoutReadiness
+        VOLA_BreakoutReadiness
             Measures whether volatility contraction is creating a
             potential breakout setup.
 
-        VOL_VolatilityCompositeScore
+        VOLA_VolatilityCompositeScore
             Final high-level summary of the current volatility state.
 
         Notes
@@ -1123,62 +1177,70 @@ class VolatilityFeatures(BaseFeatureGenerator):
         realized_window = self._config.realized_window
         medium_window = self._config.medium_window
         long_window = self._config.long_window
+        relative_atr_postfix = f"{atr_length}_{medium_window}"
+        realized_regime_postfix = f"{realized_window}_{medium_window}"
+        percentile_postfix = f"{realized_window}_{long_window}"
+        expansion_postfix = f"{self._config.short_window}_{medium_window}"
 
         # =========================================================================
         # Retrieve previously generated features
         # =========================================================================
 
-        atr_ratio = self.get_feature(
+        atr_ratio = self._get_feature(
             df,
             "ATRRatio",
             postfix=str(atr_length),
         )
 
-        relative_atr = self.get_feature(
+        relative_atr = self._get_feature(
             df,
             "RelativeATR",
-            postfix=str(atr_length),
+            postfix=relative_atr_postfix,
         )
 
-        vol_percentile = self.get_feature(
+        vol_percentile = self._get_feature(
             df,
             "VolatilityPercentile",
-            postfix=str(long_window),
+            postfix=percentile_postfix,
         )
 
-        expansion = self.get_feature(
+        expansion = self._get_feature(
             df,
             "VolatilityExpansion",
+            postfix=expansion_postfix,
         )
 
-        compression = self.get_feature(
+        compression = self._get_feature(
             df,
             "VolatilityCompression",
+            postfix=expansion_postfix,
         )
 
-        estimator_consensus = self.get_feature(
+        estimator_consensus = self._get_feature(
             df,
             "EstimatorConsensus",
+            postfix=realized_regime_postfix,
         )
 
-        estimator_dispersion = self.get_feature(
+        estimator_dispersion = self._get_feature(
             df,
             "EstimatorDispersion",
+            postfix=realized_regime_postfix,
         )
 
-        vol_of_vol = self.get_feature(
+        vol_of_vol = self._get_feature(
             df,
             "VolatilityOfVolatility",
-            postfix=str(medium_window),
+            postfix=realized_regime_postfix,
         )
 
-        persistence = self.get_feature(
+        persistence = self._get_feature(
             df,
             "VolatilityPersistence",
-            postfix=str(medium_window),
+            postfix=realized_regime_postfix,
         )
 
-        downside_upside = self.get_feature(
+        downside_upside = self._get_feature(
             df,
             "DownsideUpsideRatio",
             postfix=str(realized_window),
@@ -1352,7 +1414,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
             1.0
         ) / 2.0
 
-        volatility_strength_feature = self.get_feature(
+        volatility_strength_feature = self._get_feature(
             df,
             "VolatilityStrength",
         )
@@ -1435,7 +1497,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Retrieve intelligence features
         # =========================================================================
 
-        intelligence = self.get_features(
+        intelligence = self._get_features(
             df,
             names=[
                 "VolatilityStrength",
