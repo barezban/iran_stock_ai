@@ -1,0 +1,276 @@
+"""Full-universe preprocessing orchestration with disk-backed publication."""
+
+from __future__ import annotations
+
+import logging
+import os
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from time import perf_counter
+from types import MappingProxyType
+from typing import Literal, TypeAlias
+
+from config.paths import DEFAULT_PATHS, Paths
+from src.core.artifacts import ArtifactReference
+from src.core.provenance import configuration_fingerprint
+from src.core.stock_data import StockData
+
+from .artifact_writer import ProcessedDataWriter
+from .preprocessing_pipeline import (
+    PreprocessingPipeline,
+    PreprocessingPipelineConfig,
+    PreprocessingRunReport,
+)
+
+
+ErrorPolicy = Literal["raise", "skip"]
+PreprocessingInput: TypeAlias = Iterable[StockData] | Mapping[str, StockData]
+PipelineFactory: TypeAlias = Callable[[], PreprocessingPipeline]
+
+
+@dataclass(frozen=True, slots=True)
+class UniversePreprocessingConfig:
+    """Parallelism and failure policy for an all-symbol invocation."""
+
+    max_workers: int = 1
+    error_policy: ErrorPolicy = "raise"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.max_workers, int) or isinstance(self.max_workers, bool):
+            raise TypeError("max_workers must be an integer.")
+        if self.max_workers == 0 or self.max_workers < -1:
+            raise ValueError("max_workers must be -1 or a positive integer.")
+        if self.error_policy not in ("raise", "skip"):
+            raise ValueError("error_policy must be 'raise' or 'skip'.")
+
+    def worker_count(self, symbol_count: int) -> int:
+        configured = (os.cpu_count() or 1) if self.max_workers == -1 else self.max_workers
+        return max(1, min(configured, symbol_count))
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolPreprocessingResult:
+    symbol: str
+    reference: ArtifactReference
+    rows_before: int
+    rows_after: int
+    artifact_reused: bool
+    report: PreprocessingRunReport
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolPreprocessingFailure:
+    symbol: str
+    error_type: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class UniversePreprocessingReport:
+    requested_symbols: tuple[str, ...]
+    completed_symbols: tuple[str, ...]
+    failures: tuple[SymbolPreprocessingFailure, ...]
+    workers: int
+    duration_seconds: float
+    input_rows: int
+    output_rows: int
+    artifacts_reused: int
+
+    @property
+    def success(self) -> bool:
+        return not self.failures
+
+
+@dataclass(frozen=True, slots=True)
+class UniversePreprocessingResult:
+    artifacts: Mapping[str, ArtifactReference]
+    symbols: tuple[SymbolPreprocessingResult, ...]
+    report: UniversePreprocessingReport
+
+    def __post_init__(self) -> None:
+        artifacts = dict(self.artifacts)
+        if tuple(artifacts) != self.report.completed_symbols:
+            raise ValueError("Artifact order must match completed symbols.")
+        object.__setattr__(self, "artifacts", MappingProxyType(artifacts))
+
+
+class UniversePreprocessingError(RuntimeError):
+    def __init__(self, result: UniversePreprocessingResult) -> None:
+        self.result = result
+        super().__init__(
+            f"Preprocessing failed for {len(result.report.failures)} of "
+            f"{len(result.report.requested_symbols)} symbols."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessedStock:
+    source: StockData
+    processed: StockData
+    report: PreprocessingRunReport
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessingOutcome:
+    value: _ProcessedStock | None
+    error: Exception | None
+
+
+class UniversePreprocessingCoordinator:
+    """Read all stocks, process the full universe, then publish every output."""
+
+    def __init__(
+        self,
+        paths: Paths = DEFAULT_PATHS,
+        *,
+        pipeline_config: PreprocessingPipelineConfig | None = None,
+        config: UniversePreprocessingConfig | None = None,
+        writer: ProcessedDataWriter | None = None,
+        pipeline_factory: PipelineFactory | None = None,
+        pipeline_identity: object | None = None,
+        pipeline_code_version: str | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if not isinstance(paths, Paths):
+            raise TypeError("paths must be a Paths instance.")
+        self.paths = paths
+        self.pipeline_config = pipeline_config or PreprocessingPipelineConfig()
+        self.config = config or UniversePreprocessingConfig()
+        if not isinstance(self.pipeline_config, PreprocessingPipelineConfig):
+            raise TypeError("pipeline_config must be PreprocessingPipelineConfig.")
+        if not isinstance(self.config, UniversePreprocessingConfig):
+            raise TypeError("config must be UniversePreprocessingConfig.")
+        self.writer = writer or ProcessedDataWriter(paths)
+        if pipeline_factory is None:
+            self.pipeline_factory: PipelineFactory = lambda: PreprocessingPipeline(
+                paths=self.paths, config=self.pipeline_config
+            )
+            identity = self.pipeline_config
+            code_version = pipeline_code_version or self._implementation_fingerprint()
+        else:
+            if not callable(pipeline_factory):
+                raise TypeError("pipeline_factory must be callable.")
+            if pipeline_identity is None or pipeline_code_version is None:
+                raise ValueError(
+                    "Custom pipeline factories require pipeline_identity and pipeline_code_version."
+                )
+            self.pipeline_factory = pipeline_factory
+            identity = pipeline_identity
+            code_version = pipeline_code_version
+        self.pipeline_code_version = str(code_version).strip()
+        if not self.pipeline_code_version:
+            raise ValueError("pipeline_code_version must be non-blank.")
+        self.configuration_fingerprint = configuration_fingerprint(identity)
+        self.logger = logger or logging.getLogger(__name__)
+        self.last_report: UniversePreprocessingReport | None = None
+
+    def run(self, stocks: PreprocessingInput) -> UniversePreprocessingResult:
+        """Materialize all inputs before processing; write only after processing ends."""
+        started = perf_counter()
+        universe = self._stocks(stocks)
+        requested = tuple(stock.symbol for stock in universe)
+        workers = self.config.worker_count(len(universe))
+        outcomes: dict[str, _ProcessingOutcome] = {}
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="universe-preprocessing") as executor:
+            futures: dict[Future[_ProcessingOutcome], str] = {
+                executor.submit(self._process_symbol, stock): stock.symbol
+                for stock in universe
+            }
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    outcomes[symbol] = future.result()
+                except Exception as error:
+                    outcomes[symbol] = _ProcessingOutcome(None, error)
+
+        failures = tuple(
+            SymbolPreprocessingFailure(symbol, type(outcomes[symbol].error).__name__, str(outcomes[symbol].error))
+            for symbol in requested if outcomes[symbol].error is not None
+        )
+        if failures and self.config.error_policy == "raise":
+            report = UniversePreprocessingReport(
+                requested, (), failures, workers, perf_counter() - started,
+                sum(stock.row_count for stock in universe), 0, 0,
+            )
+            result = UniversePreprocessingResult({}, (), report)
+            self.last_report = report
+            raise UniversePreprocessingError(result)
+
+        symbol_results: list[SymbolPreprocessingResult] = []
+        for symbol in requested:
+            outcome = outcomes[symbol]
+            if outcome.value is None:
+                continue
+            value = outcome.value
+            written = self.writer.write(
+                value.processed,
+                configuration_fingerprint=self.configuration_fingerprint,
+                code_version=self.pipeline_code_version,
+            )
+            symbol_results.append(
+                SymbolPreprocessingResult(
+                    symbol, written.reference, value.source.row_count,
+                    value.processed.row_count, written.reused, value.report,
+                )
+            )
+        artifacts = {value.symbol: value.reference for value in symbol_results}
+        report = UniversePreprocessingReport(
+            requested_symbols=requested,
+            completed_symbols=tuple(artifacts),
+            failures=failures,
+            workers=workers,
+            duration_seconds=perf_counter() - started,
+            input_rows=sum(stock.row_count for stock in universe),
+            output_rows=sum(value.rows_after for value in symbol_results),
+            artifacts_reused=sum(value.artifact_reused for value in symbol_results),
+        )
+        result = UniversePreprocessingResult(artifacts, tuple(symbol_results), report)
+        self.last_report = report
+        del universe, outcomes
+        return result
+
+    def _process_symbol(self, stock: StockData) -> _ProcessingOutcome:
+        pipeline = self.pipeline_factory()
+        try:
+            processed = pipeline.run(stock)
+            report = pipeline.last_report
+            if report is None or not report.success:
+                raise RuntimeError("Preprocessing pipeline produced no success report.")
+            return _ProcessingOutcome(_ProcessedStock(stock, processed, report), None)
+        except Exception as error:
+            return _ProcessingOutcome(None, error)
+
+    @staticmethod
+    def _stocks(stocks: PreprocessingInput) -> tuple[StockData, ...]:
+        if isinstance(stocks, Mapping):
+            values = tuple(stocks.values())
+            for key, stock in stocks.items():
+                if not isinstance(key, str) or not isinstance(stock, StockData) or key != stock.symbol:
+                    raise ValueError("Preprocessing mapping keys must match StockData symbols.")
+        else:
+            values = tuple(stocks)
+        if not values or any(not isinstance(value, StockData) for value in values):
+            raise ValueError("Preprocessing inputs must contain StockData values.")
+        normalized = [unicodedata.normalize("NFC", value.symbol).casefold() for value in values]
+        if len(normalized) != len(set(normalized)):
+            raise ValueError("Preprocessing symbols must be unique.")
+        return values
+
+    @staticmethod
+    def _implementation_fingerprint() -> str:
+        digest = sha256()
+        for path in sorted(Path(__file__).resolve().parent.glob("*.py"), key=str):
+            digest.update(path.name.encode("utf-8"))
+            digest.update(path.read_bytes())
+        return digest.hexdigest()
+
+
+# Transitional import aliases; both names now execute the all-universe policy.
+BoundedPreprocessingConfig = UniversePreprocessingConfig
+BoundedPreprocessingCoordinator = UniversePreprocessingCoordinator
+BoundedPreprocessingReport = UniversePreprocessingReport
+BoundedPreprocessingResult = UniversePreprocessingResult

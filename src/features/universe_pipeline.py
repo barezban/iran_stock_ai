@@ -1,4 +1,4 @@
-"""Bounded parallel feature generation for a complete stock universe."""
+"""Parallel feature generation for a complete in-memory stock universe."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ ContextFactory: TypeAlias = Callable[[str], FeatureContext]
 
 @dataclass(frozen=True, slots=True)
 class UniverseFeatureConfig:
-    """Bounded execution, failure policy, and final feature-set caching."""
+    """Parallel execution, failure policy, and final feature-set caching."""
 
     max_workers: int = -1
     error_policy: ErrorPolicy = "raise"
@@ -59,7 +59,7 @@ class UniverseFeatureConfig:
             raise TypeError("refresh_cache must be bool.")
 
     def worker_count(self, symbol_count: int) -> int:
-        """Resolve a positive worker count bounded by the current universe."""
+        """Resolve a positive worker count for the complete universe."""
         if symbol_count <= 0:
             return 0
         configured = os.cpu_count() or 1 if self.max_workers == -1 else self.max_workers
@@ -128,7 +128,7 @@ class UniverseFeatureGenerationError(FeatureGenerationError):
 
 
 class UniverseFeaturePipeline:
-    """Generate features in parallel with isolated per-symbol pipelines.
+    """Generate features for every supplied symbol with isolated pipelines.
 
     Generator factories must return fresh instances. This prevents mutable
     generator state and :class:`FeatureContext` scratch data from crossing stock

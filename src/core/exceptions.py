@@ -6,6 +6,10 @@ class DataValidationError(IranStockAIException, ValueError):
     """Raised when market data violates its required schema or invariants."""
 
 
+class ArtifactContractError(DataValidationError):
+    """Raised when a canonical artifact or manifest violates its contract."""
+
+
 class DuplicateDateError(DataValidationError):
     """Raised when duplicate trading dates cannot be resolved safely."""
 
@@ -21,6 +25,14 @@ class DuplicateDateError(DataValidationError):
 
 class FeatureGenerationError(IranStockAIException, RuntimeError):
     """Raised at the feature-pipeline boundary when generation fails."""
+
+
+class TargetGenerationError(IranStockAIException, RuntimeError):
+    """Raised at the target-pipeline boundary when generation fails."""
+
+
+class DatasetBuildError(IranStockAIException, RuntimeError):
+    """Raised at the walk-forward dataset-construction boundary."""
 
 
 class ModelTrainingError(IranStockAIException, ValueError):

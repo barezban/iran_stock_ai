@@ -1,0 +1,392 @@
+"""Build every model dataset from complete supervised-selection schemas."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
+from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping, Sequence
+
+import pandas as pd
+
+from config.constants import TARGET_RELEVANCE
+from config.paths import DEFAULT_PATHS, Paths
+from src.core.artifacts import ArtifactReference
+from src.core.cache import fingerprint
+from src.core.exceptions import DatasetBuildError
+from src.features.cross_sectional_artifact import CrossSectionalArtifactReader
+from src.features.base import FeatureSet
+from src.features.selection import (
+    SupervisedSelectionArtifactReader,
+    SupervisedSelectionSchema,
+    UnsupervisedSelectionArtifactReader,
+)
+from src.targets import (
+    PartitionedTargetDatasetReader,
+    TARGET_RELEVANCE_GRADE,
+    TargetDatasetReference,
+    TargetNameSchema,
+    UniverseTargetSet,
+)
+from src.validation import (
+    DatasetBuilderConfig,
+    FeatureTargetJoinReport,
+    FeatureTargetJoiner,
+    WalkForwardPlan,
+)
+
+from .leakage import LeakageAuditReport, LeakageGuard
+from .model_artifact import ModelDatasetArtifactWriter
+from .model_contracts import ModelDatasetKey
+from .model_materializer import (
+    TargetFoldDatasetMaterializer,
+    TargetFoldMaterializationReport,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelDatasetBuildReport:
+    """Linked audit trail for one target/horizon/fold build."""
+
+    key: ModelDatasetKey
+    selection_reference: ArtifactReference
+    dataset_reference: ArtifactReference
+    join: FeatureTargetJoinReport
+    leakage: LeakageAuditReport
+    materialization: TargetFoldMaterializationReport
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, ModelDatasetKey):
+            raise TypeError("key must be ModelDatasetKey.")
+        if self.materialization.key != self.key:
+            raise ValueError("Materialization report key differs from build key.")
+        if (
+            self.leakage.horizon != self.key.horizon
+            or self.leakage.fold_id != self.key.fold_id
+        ):
+            raise ValueError("Leakage report differs from build key.")
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisedDatasetBuildResult:
+    """All persisted datasets for every required model key."""
+
+    artifacts: Mapping[ModelDatasetKey, ArtifactReference]
+    reports: tuple[ModelDatasetBuildReport, ...]
+    feature_reference: ArtifactReference
+    target_reference: TargetDatasetReference
+    result_fingerprint: str
+
+    def __post_init__(self) -> None:
+        artifacts = dict(self.artifacts)
+        reports = tuple(self.reports)
+        if not artifacts or len(artifacts) != len(reports):
+            raise ValueError("Artifacts and reports must be non-empty and aligned.")
+        if tuple(sorted(artifacts)) != tuple(report.key for report in reports):
+            raise ValueError("Artifact keys and ordered reports differ.")
+        if any(artifacts[report.key] != report.dataset_reference for report in reports):
+            raise ValueError("Report dataset references differ from artifacts.")
+        if not isinstance(self.result_fingerprint, str) or len(self.result_fingerprint) != 64:
+            raise ValueError("result_fingerprint must be a SHA-256 fingerprint.")
+        object.__setattr__(self, "artifacts", MappingProxyType(artifacts))
+        object.__setattr__(self, "reports", reports)
+
+
+class SupervisedWalkForwardDatasetBuilder:
+    """Canonical builder for all target/horizon/fold-specific datasets."""
+
+    def __init__(
+        self,
+        paths: Paths = DEFAULT_PATHS,
+        *,
+        config: DatasetBuilderConfig | None = None,
+        selection_reader: SupervisedSelectionArtifactReader | None = None,
+        candidate_reader: UnsupervisedSelectionArtifactReader | None = None,
+        feature_reader: CrossSectionalArtifactReader | None = None,
+        target_reader: PartitionedTargetDatasetReader | None = None,
+        writer: ModelDatasetArtifactWriter | None = None,
+    ) -> None:
+        if not isinstance(paths, Paths):
+            raise TypeError("paths must be Paths.")
+        self.paths = paths
+        self.config = config or DatasetBuilderConfig()
+        self.selection_reader = selection_reader or SupervisedSelectionArtifactReader(paths)
+        self.candidate_reader = candidate_reader or UnsupervisedSelectionArtifactReader(paths)
+        self.feature_reader = feature_reader or CrossSectionalArtifactReader(paths)
+        self.target_reader = target_reader or PartitionedTargetDatasetReader(paths)
+        self.writer = writer or ModelDatasetArtifactWriter(paths)
+        roots = (
+            self.selection_reader.paths.data_dir,
+            self.candidate_reader.paths.data_dir,
+            self.feature_reader.paths.data_dir,
+            self.target_reader.paths.data_dir,
+            self.writer.paths.data_dir,
+        )
+        if any(value != paths.data_dir for value in roots):
+            raise ValueError("Builder dependencies must share the configured data root.")
+
+    def build_all(
+        self,
+        selection_references: Sequence[ArtifactReference] | None = None,
+    ) -> SupervisedDatasetBuildResult:
+        """Build and persist every target, horizon, and fold represented by schemas."""
+        references = (
+            self.selection_reader.latest_all()
+            if selection_references is None
+            else tuple(selection_references)
+        )
+        schemas = self._read_schemas(references)
+        feature_reference, target_reference = self._validate_lineage(schemas)
+        targets = self.target_reader.read_reference(target_reference)
+        self._validate_coverage(schemas, TargetNameSchema(targets.config))
+        feature_set = self.feature_reader.read(feature_reference)
+        available_features = set(feature_set.feature_columns)
+        artifacts: dict[ModelDatasetKey, ArtifactReference] = {}
+        reports: list[ModelDatasetBuildReport] = []
+        configuration_identity = fingerprint(asdict(self.config))
+        code_version = self._implementation_fingerprint()
+
+        for schema in sorted(
+            schemas,
+            key=lambda value: (value.target_name, value.horizon, value.fold_id),
+        ):
+            key = ModelDatasetKey(schema.target_name, schema.horizon, schema.fold_id)
+            missing = set(schema.selected_features).difference(available_features)
+            if missing:
+                raise DatasetBuildError(
+                    f"Selected features are absent from the source artifact: {sorted(missing)}."
+                )
+            self._validate_training_fit(schema, feature_set, targets)
+            local_config = replace(
+                self.config,
+                horizons=(schema.horizon,),
+                feature_columns=schema.selected_features,
+            )
+            joined = FeatureTargetJoiner(local_config).join_with_report(
+                feature_set, targets
+            )
+            if schema.fold.data_fingerprint != schema.training_provenance.metadata.get(
+                "fold_fingerprint"
+            ):
+                raise DatasetBuildError("Selection fold fingerprint is disconnected.")
+            leakage = LeakageGuard(local_config).apply_with_report(
+                joined.observations, schema.fold
+            )
+            materialized = TargetFoldDatasetMaterializer(
+                local_config
+            ).materialize_with_report(
+                leakage.safe_fold,
+                target_name=schema.target_name,
+                selected_features=schema.selected_features,
+                selection_reference=schema.reference,
+            )
+            written = self.writer.write(
+                materialized.dataset,
+                selection_schema=schema,
+                configuration_fingerprint=fingerprint(asdict(local_config)),
+                code_version=code_version,
+                observation_fingerprint=joined.observations.data_fingerprint,
+            )
+            artifacts[key] = written.reference
+            reports.append(
+                ModelDatasetBuildReport(
+                    key=key,
+                    selection_reference=schema.reference,
+                    dataset_reference=written.reference,
+                    join=joined.report,
+                    leakage=leakage.report,
+                    materialization=materialized.report,
+                )
+            )
+            del joined, leakage, materialized
+        ordered_reports = tuple(sorted(reports, key=lambda value: value.key))
+        identity = fingerprint(
+            {
+                "configuration": configuration_identity,
+                "feature_artifact_id": feature_reference.artifact_id,
+                "target_dataset_id": target_reference.dataset_id,
+                "datasets": [
+                    {
+                        "key": asdict(report.key),
+                        "artifact_id": report.dataset_reference.artifact_id,
+                    }
+                    for report in ordered_reports
+                ],
+            }
+        )
+        return SupervisedDatasetBuildResult(
+            artifacts=artifacts,
+            reports=ordered_reports,
+            feature_reference=feature_reference,
+            target_reference=target_reference,
+            result_fingerprint=identity,
+        )
+
+    def build(
+        self,
+        selection_references: Sequence[ArtifactReference] | None = None,
+    ) -> Mapping[ModelDatasetKey, ArtifactReference]:
+        """General API returning all persisted model-dataset references."""
+        return self.build_all(selection_references).artifacts
+
+    def _read_schemas(
+        self, references: Sequence[ArtifactReference]
+    ) -> tuple[SupervisedSelectionSchema, ...]:
+        values = tuple(references)
+        if not values or any(not isinstance(value, ArtifactReference) for value in values):
+            raise ValueError("selection_references must contain artifacts.")
+        schemas = tuple(self.selection_reader.read(value) for value in values)
+        keys = [ModelDatasetKey(value.target_name, value.horizon, value.fold_id) for value in schemas]
+        if len(keys) != len(set(keys)):
+            raise DatasetBuildError("Supervised schemas contain duplicate model keys.")
+        return schemas
+
+    def _validate_training_fit(
+        self,
+        schema: SupervisedSelectionSchema,
+        feature_set: FeatureSet,
+        targets: UniverseTargetSet,
+    ) -> None:
+        """Reconstruct and verify the exact X/y used by supervised selection."""
+        candidate = self.candidate_reader.read(schema.candidate_reference)
+        candidate_config = replace(
+            self.config,
+            horizons=(schema.horizon,),
+            feature_columns=candidate.selected_features,
+        )
+        joined = FeatureTargetJoiner(candidate_config).join(feature_set, targets)
+        leakage = LeakageGuard(candidate_config).apply(joined, schema.fold)
+        training = leakage.train
+        if schema.prediction_task == "ranking":
+            minimum_size = schema.training_provenance.metadata.get(
+                "minimum_ranking_group_size"
+            )
+            if minimum_size != self.config.minimum_ranking_group_size:
+                raise DatasetBuildError(
+                    "Ranking selection and dataset builder use different minimum "
+                    "group sizes."
+                )
+            group_sizes = training.groupby("Date", sort=False)["Symbol"].transform(
+                "size"
+            )
+            training = training.loc[group_sizes >= minimum_size].reset_index(drop=True)
+            if training.empty:
+                raise DatasetBuildError(
+                    "Ranking-group filtering removed every reconstructed training row."
+                )
+            grade = training[TARGET_RELEVANCE_GRADE]
+            qid = pd.Series(
+                pd.factorize(training["Date"], sort=False)[0],
+                index=training.index,
+                dtype="int64",
+                name="qid",
+            )
+            metadata = schema.training_provenance.metadata
+            if (
+                metadata.get("ranking_target_fingerprint") != fingerprint(grade)
+                or metadata.get("ranking_group_fingerprint") != fingerprint(qid)
+            ):
+                raise DatasetBuildError(
+                    "Ranking grade or daily query provenance cannot be reproduced."
+                )
+        X = training.loc[:, candidate.selected_features]
+        y = training[schema.target_name]
+        provenance = schema.training_provenance
+        if (
+            tuple(provenance.columns) != candidate.selected_features
+            or provenance.rows != len(X)
+            or provenance.feature_fingerprint != fingerprint(X)
+            or provenance.target_fingerprint != fingerprint(y)
+            or provenance.index_start != repr(X.index[0])
+            or provenance.index_end != repr(X.index[-1])
+        ):
+            raise DatasetBuildError(
+                "Supervised selection training provenance cannot be reproduced "
+                f"for target={schema.target_name}, horizon={schema.horizon}, "
+                f"fold={schema.fold_id}."
+            )
+
+    @staticmethod
+    def _validate_lineage(
+        schemas: tuple[SupervisedSelectionSchema, ...],
+    ) -> tuple[ArtifactReference, TargetDatasetReference]:
+        feature_references = {value.source_feature_reference for value in schemas}
+        target_references = {value.target_reference for value in schemas}
+        if len(feature_references) != 1 or len(target_references) != 1:
+            raise DatasetBuildError(
+                "All supervised schemas in one build must share feature and target generations."
+            )
+        return next(iter(feature_references)), next(iter(target_references))
+
+    def _validate_coverage(
+        self,
+        schemas: tuple[SupervisedSelectionSchema, ...],
+        target_schema: TargetNameSchema,
+    ) -> None:
+        observed_horizons = tuple(sorted({value.horizon for value in schemas}))
+        if (
+            observed_horizons != self.config.horizons
+            or target_schema.config.horizons != self.config.horizons
+        ):
+            raise DatasetBuildError(
+                "Selection, target, and configured horizons must match exactly."
+            )
+        required_targets = set(target_schema.all_target_columns)
+        for horizon in observed_horizons:
+            horizon_values = [value for value in schemas if value.horizon == horizon]
+            fold_ids = tuple(sorted({value.fold_id for value in horizon_values}))
+            if fold_ids != tuple(range(len(fold_ids))):
+                raise DatasetBuildError(
+                    f"Horizon {horizon} supervised folds must be contiguous from zero."
+                )
+            representative_folds = tuple(
+                next(value.fold for value in horizon_values if value.fold_id == fold_id)
+                for fold_id in fold_ids
+            )
+            WalkForwardPlan(horizon=horizon, folds=representative_folds)
+            for fold_id in fold_ids:
+                fold_values = [
+                    value for value in horizon_values if value.fold_id == fold_id
+                ]
+                observed_targets = {value.target_name for value in fold_values}
+                if observed_targets != required_targets:
+                    missing = sorted(required_targets.difference(observed_targets))
+                    extra = sorted(observed_targets.difference(required_targets))
+                    raise DatasetBuildError(
+                        f"Incomplete supervised coverage for horizon={horizon}, "
+                        f"fold={fold_id}; missing={missing}, extra={extra}."
+                    )
+                fingerprints = {value.fold.data_fingerprint for value in fold_values}
+                if len(fingerprints) != 1:
+                    raise DatasetBuildError(
+                        f"Targets disagree on the fold for horizon={horizon}, fold={fold_id}."
+                    )
+                classification = set(
+                    target_schema.for_horizon(horizon).classification
+                )
+                for value in fold_values:
+                    if value.target_name == TARGET_RELEVANCE:
+                        expected_task = "ranking"
+                    elif value.target_name in classification:
+                        expected_task = "classification"
+                    else:
+                        expected_task = "regression"
+                    if value.prediction_task != expected_task:
+                        raise DatasetBuildError(
+                            f"Selection task is invalid for {value.target_name!r}."
+                        )
+
+    @staticmethod
+    def _implementation_fingerprint() -> str:
+        digest = sha256()
+        root = Path(__file__).resolve().parent
+        for name in (
+            "supervised_dataset.py",
+            "model_contracts.py",
+            "model_materializer.py",
+            "model_artifact.py",
+        ):
+            digest.update(name.encode("utf-8"))
+            digest.update((root / name).read_bytes())
+        return digest.hexdigest()

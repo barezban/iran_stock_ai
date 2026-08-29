@@ -31,6 +31,7 @@ class Paths:
     processed_data_dir: Path | None = None
     feature_data_dir: Path | None = None
     target_data_dir: Path | None = None
+    dataset_data_dir: Path | None = None
     model_data_dir: Path | None = None
     prediction_data_dir: Path | None = None
     cache_data_dir: Path | None = None
@@ -52,6 +53,9 @@ class Paths:
             ),
             "feature_data_dir": _absolute(self.feature_data_dir or data / "features"),
             "target_data_dir": _absolute(self.target_data_dir or data / "targets"),
+            "dataset_data_dir": _absolute(
+                self.dataset_data_dir or data / "datasets"
+            ),
             "model_data_dir": _absolute(self.model_data_dir or data / "models"),
             "prediction_data_dir": _absolute(
                 self.prediction_data_dir or data / "predictions"
@@ -70,6 +74,7 @@ class Paths:
             values["processed_data_dir"],
             values["feature_data_dir"],
             values["target_data_dir"],
+            values["dataset_data_dir"],
             values["model_data_dir"],
             values["prediction_data_dir"],
             values["cache_data_dir"],
@@ -92,6 +97,7 @@ class Paths:
             "processed_data_dir",
             "feature_data_dir",
             "target_data_dir",
+            "dataset_data_dir",
             "model_data_dir",
             "prediction_data_dir",
             "cache_data_dir",

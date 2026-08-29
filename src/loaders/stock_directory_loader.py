@@ -1,4 +1,4 @@
-"""Bounded parallel loading for a directory of stock CSV files."""
+"""Full-directory loading for stock CSV files."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class StockDirectoryLoaderConfig:
         object.__setattr__(self, "file_extension", extension)
 
     def worker_count(self, file_count: int) -> int:
-        """Resolve bounded workers for the current batch size."""
+        """Resolve parallel workers for the complete file universe."""
         if file_count <= 0:
             return 0
         if self.max_workers == -1:
@@ -116,7 +116,7 @@ class DirectoryLoadResult:
 class StockDirectoryLoader(
     BaseLoader[PathLikeValue | None, StockDictionary],
 ):
-    """Load all stock CSV files with deterministic bounded parallelism."""
+    """Load every discovered stock CSV and return the complete universe."""
 
     def __init__(
         self,

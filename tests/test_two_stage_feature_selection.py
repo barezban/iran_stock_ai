@@ -1,0 +1,60 @@
+"""Focused contracts for explicit unsupervised and supervised selection stages."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.features.feature_selector import SelectionFitContext
+from src.features.selection import (
+    SupervisedFeatureSelectorConfig,
+    UnsupervisedFeatureSelectionConfig,
+    UnsupervisedFeatureSelectionPipeline,
+)
+
+
+def test_unsupervised_pipeline_filters_without_a_target() -> None:
+    rows = 80
+    signal = np.arange(rows, dtype=np.float64)
+    frame = pd.DataFrame(
+        {
+            "Signal": signal,
+            "Duplicate": signal,
+            "Constant": np.ones(rows),
+            "LowVariance": 1.0 + np.arange(rows) * 1e-9,
+            "Correlated": signal * 2.0,
+            "Missing": [np.nan] * 60 + list(range(20)),
+            "Noise": np.sin(np.arange(rows)),
+        },
+        index=pd.date_range("2024-01-01", periods=rows),
+    )
+    pipeline = UnsupervisedFeatureSelectionPipeline(
+        UnsupervisedFeatureSelectionConfig(
+            missing_ratio_threshold=0.30,
+            low_variance_threshold=1e-12,
+            verbose=False,
+        )
+    ).fit(
+        frame,
+        fit_context=SelectionFitContext(fold_id="training-window-0"),
+    )
+
+    result = pipeline.get_result()
+    assert "Missing" not in result.selected_features
+    assert "Duplicate" not in result.selected_features
+    assert "Constant" not in result.selected_features
+    assert "LowVariance" not in result.selected_features
+    assert len({"Signal", "Correlated"}.intersection(result.selected_features)) == 1
+    assert "Noise" in result.selected_features
+    assert result.training_provenance is not None
+    assert result.training_provenance.target_fingerprint == ""
+
+
+def test_stage_configs_reject_selectors_owned_by_the_other_stage() -> None:
+    with pytest.raises(ValueError, match="Unsupported unsupervised"):
+        UnsupervisedFeatureSelectionConfig(selector_order=("missing", "xgboost"))
+    with pytest.raises(ValueError, match="Unknown feature selectors|Unsupported supervised"):
+        SupervisedFeatureSelectorConfig(
+            selector_order=("constant", "mutual_information", "xgboost", "shap")
+        )

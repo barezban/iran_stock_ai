@@ -16,8 +16,10 @@ from src.features.feature_selector import (
     FeatureSelectorConfig,
     MissingValueSelector,
     MutualInformationSelector,
+    RankingSelectionTarget,
     SHAPSelector,
     SelectionFitContext,
+    XGBoostImportanceSelector,
 )
 
 
@@ -216,6 +218,81 @@ def test_mutual_information_handles_missing_values_and_rejects_index_drift() -> 
     assert int(selector.get_support().sum()) == 2
     with pytest.raises(ValueError, match="Target index"):
         selector.fit(frame, target.reset_index(drop=True))
+
+
+def _ranking_target(rows_per_group: int = 4) -> tuple[pd.DataFrame, RankingSelectionTarget]:
+    groups = 5
+    rng = np.random.default_rng(8)
+    signal = np.tile(np.arange(rows_per_group, dtype=np.float64), groups)
+    frame = pd.DataFrame(
+        {
+            "signal": signal,
+            "noise": rng.normal(size=groups * rows_per_group),
+        }
+    )
+    grade = pd.Series(signal.astype("int64"), name="Target_RelevanceGrade")
+    continuous = pd.Series(
+        signal + rng.normal(scale=0.01, size=len(signal)),
+        name="Target_Relevance",
+    )
+    qid = pd.Series(
+        np.repeat(np.arange(groups), rows_per_group), dtype="int64", name="qid"
+    )
+    return frame, RankingSelectionTarget(continuous, grade, qid)
+
+
+def test_ranking_target_enforces_query_contract() -> None:
+    frame, target = _ranking_target()
+
+    target.validate_for(frame)
+    assert target.group_sizes == (4, 4, 4, 4, 4)
+    with pytest.raises(ValueError, match="at least two rows"):
+        RankingSelectionTarget(
+            target.continuous.iloc[:1],
+            target.relevance_grade.iloc[:1],
+            pd.Series([0], dtype="int64"),
+        )
+    with pytest.raises(ValueError, match="ordered contiguously"):
+        RankingSelectionTarget(
+            target.continuous,
+            target.relevance_grade,
+            target.qid.sort_values(ascending=False, ignore_index=True),
+        )
+
+
+def test_xgboost_importance_uses_ranker_with_daily_qids() -> None:
+    xgboost = pytest.importorskip("xgboost")
+    frame, target = _ranking_target()
+    selector = XGBoostImportanceSelector(
+        task="ranking",
+        top_k=1,
+        n_estimators=3,
+        max_depth=2,
+        n_jobs=1,
+    ).fit(frame, target)
+
+    assert isinstance(selector.model_, xgboost.XGBRanker)
+    assert selector.statistics["task"] == "ranking"
+    assert selector.statistics["ranking_groups"] == 5
+    assert int(selector.get_support().sum()) == 1
+
+
+def test_shap_importance_uses_the_fitted_ranker() -> None:
+    xgboost = pytest.importorskip("xgboost")
+    pytest.importorskip("shap")
+    frame, target = _ranking_target()
+    selector = SHAPSelector(
+        task="ranking",
+        top_k=1,
+        sample_size=len(frame),
+        n_estimators=3,
+        max_depth=2,
+        n_jobs=1,
+    ).fit(frame, target)
+
+    assert isinstance(selector.model_, xgboost.XGBRanker)
+    assert selector.statistics["task"] == "ranking"
+    assert selector.statistics["ranking_groups"] == 5
 
 
 def test_correlation_selector_deterministically_keeps_higher_quality_feature() -> None:

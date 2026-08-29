@@ -30,7 +30,7 @@ from src.core.cache import fingerprint
 
 
 LOGGER = logging.getLogger(__name__)
-PredictionTask = Literal["regression", "classification"]
+PredictionTask = Literal["regression", "classification", "ranking"]
 Partition = Literal["train", "validation", "test", "inference"]
 KNOWN_SELECTORS = frozenset(
     {
@@ -65,8 +65,8 @@ def _positive_integer_or_none(name: str, value: int | None) -> int | None:
 
 
 def _validate_task(task: str) -> PredictionTask:
-    if task not in ("regression", "classification"):
-        raise ValueError("task must be 'regression' or 'classification'.")
+    if task not in ("regression", "classification", "ranking"):
+        raise ValueError("task must be regression, classification, or ranking.")
     return cast(PredictionTask, task)
 
 
@@ -240,6 +240,64 @@ class SelectionFitContext:
 
 
 @dataclass(frozen=True, slots=True)
+class RankingSelectionTarget:
+    """Continuous MI target plus graded labels and daily ranker qids."""
+
+    continuous: pd.Series
+    relevance_grade: pd.Series
+    qid: pd.Series
+
+    def __post_init__(self) -> None:
+        values: dict[str, pd.Series] = {}
+        for name in ("continuous", "relevance_grade", "qid"):
+            value = getattr(self, name)
+            if not isinstance(value, pd.Series):
+                raise TypeError(f"{name} must be a pandas Series.")
+            if value.empty or value.isna().any() or not value.index.is_unique:
+                raise ValueError(f"{name} must be non-empty, complete, and aligned.")
+            values[name] = value.copy(deep=True)
+        if not (
+            values["continuous"].index.equals(values["relevance_grade"].index)
+            and values["continuous"].index.equals(values["qid"].index)
+        ):
+            raise ValueError("Ranking target indices must match exactly.")
+        continuous = values["continuous"].to_numpy(dtype=np.float64, copy=False)
+        if not np.isfinite(continuous).all():
+            raise ValueError("continuous relevance values must be finite.")
+        for name in ("relevance_grade", "qid"):
+            series = values[name]
+            if not pd.api.types.is_integer_dtype(series.dtype) or (series < 0).any():
+                raise ValueError(f"{name} must contain non-negative integers.")
+        qid = values["qid"].astype("int64", copy=False)
+        if not qid.is_monotonic_increasing:
+            raise ValueError("qid must be ordered contiguously by query.")
+        observed = tuple(int(value) for value in qid.unique())
+        if observed != tuple(range(len(observed))):
+            raise ValueError("qid values must be contiguous and start at zero.")
+        if qid.value_counts(sort=False).min() < 2:
+            raise ValueError("Every ranking query must contain at least two rows.")
+        object.__setattr__(self, "continuous", values["continuous"])
+        object.__setattr__(self, "relevance_grade", values["relevance_grade"])
+        object.__setattr__(self, "qid", qid)
+
+    def validate_for(self, X: pd.DataFrame) -> None:
+        if not self.continuous.index.equals(X.index):
+            raise ValueError("Ranking targets must exactly align with feature rows.")
+
+    @property
+    def grade_fingerprint(self) -> str:
+        return fingerprint(self.relevance_grade)
+
+    @property
+    def qid_fingerprint(self) -> str:
+        return fingerprint(self.qid)
+
+    @property
+    def group_sizes(self) -> tuple[int, ...]:
+        return tuple(int(value) for value in self.qid.value_counts(sort=False))
+
+
+@dataclass(frozen=True, slots=True)
 class TrainingProvenance:
     """Auditable identity of the exact training data used for selection."""
 
@@ -391,6 +449,19 @@ def _numeric_training_data(X: pd.DataFrame, y: Any) -> tuple[pd.DataFrame, pd.Se
     return numeric.fillna(medians), target
 
 
+def _ranking_training_data(
+    X: pd.DataFrame, y: Any
+) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
+    if not isinstance(y, RankingSelectionTarget):
+        raise TypeError("Ranking selectors require RankingSelectionTarget.")
+    y.validate_for(X)
+    numeric = X.select_dtypes(include=np.number).replace([np.inf, -np.inf], np.nan)
+    if numeric.shape[1] == 0:
+        raise ValueError("Ranking selectors require at least one numeric feature.")
+    medians = numeric.median(axis=0).fillna(0.0)
+    return numeric.fillna(medians), y.relevance_grade, y.qid
+
+
 def _score_decision(
     X: pd.DataFrame,
     scores: pd.Series,
@@ -466,7 +537,11 @@ class FeatureSelectionPipeline:
                 block_size=config.correlation_block_size,
             ),
             "mutual_information": lambda: MutualInformationSelector(
-                task=config.prediction_task,
+                task=(
+                    "regression"
+                    if config.prediction_task == "ranking"
+                    else config.prediction_task
+                ),
                 min_score=config.mutual_information_min_score,
                 top_k=config.mutual_information_top_k,
                 random_state=config.xgb_random_state,
@@ -523,7 +598,27 @@ class FeatureSelectionPipeline:
                 "Feature selection may only be fitted on partition='train'."
             )
         data = X.copy(deep=True) if self.config.copy else X
-        target = _target_series(data, y) if y is not None else None
+        ranking_target = y if isinstance(y, RankingSelectionTarget) else None
+        if self.config.prediction_task == "ranking":
+            if ranking_target is None:
+                raise TypeError("Ranking selection requires RankingSelectionTarget.")
+            ranking_target.validate_for(data)
+            target = ranking_target.continuous
+            expected_metadata = {
+                "ranking_target_fingerprint": ranking_target.grade_fingerprint,
+                "ranking_group_fingerprint": ranking_target.qid_fingerprint,
+            }
+            if any(
+                fit_context.metadata.get(name) != value
+                for name, value in expected_metadata.items()
+            ):
+                raise ValueError(
+                    "Ranking fit context must record grade and qid fingerprints."
+                )
+        else:
+            if ranking_target is not None:
+                raise TypeError("RankingSelectionTarget requires task='ranking'.")
+            target = _target_series(data, y) if y is not None else None
         active = pd.Series(True, index=data.columns, dtype=bool)
         result = SelectionResult()
         self.result = result
@@ -545,7 +640,12 @@ class FeatureSelectionPipeline:
             if candidate_columns.empty:
                 raise ValueError("Feature selection removed every input feature.")
             candidate_data = data.loc[:, candidate_columns]
-            selector.fit(candidate_data, target)
+            selector_target: Any = target
+            if ranking_target is not None and isinstance(
+                selector, XGBoostImportanceSelector
+            ):
+                selector_target = ranking_target
+            selector.fit(candidate_data, selector_target)
             candidate_mask = selector.get_support()
             if not candidate_mask.index.equals(candidate_columns):
                 raise ValueError(
@@ -911,6 +1011,11 @@ class MutualInformationSelector(BaseFeatureSelector):
     ) -> None:
         super().__init__()
         self.task = _validate_task(task)
+        if self.task == "ranking":
+            raise ValueError(
+                "MutualInformationSelector does not consume ranking labels; "
+                "use task='regression' with the continuous relevance score."
+            )
         self.min_score = _finite_non_negative("min_score", min_score)
         self.top_k = _positive_integer_or_none("top_k", top_k)
         self.random_state = int(random_state)
@@ -959,7 +1064,13 @@ def _xgboost_estimator(task: PredictionTask, **parameters: Any) -> Any:
         raise ImportError(
             "XGBoostImportanceSelector requires the optional 'xgboost' package."
         ) from cause
-    estimator = module.XGBRegressor if task == "regression" else module.XGBClassifier
+    if task == "regression":
+        estimator = module.XGBRegressor
+    elif task == "classification":
+        estimator = module.XGBClassifier
+    else:
+        estimator = module.XGBRanker
+        parameters.setdefault("objective", "rank:ndcg")
     return estimator(**parameters)
 
 
@@ -1027,9 +1138,16 @@ class XGBoostImportanceSelector(BaseFeatureSelector):
     def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
         self._start_fit(X)
         self.model_ = None
-        numeric, target = _numeric_training_data(X, y)
+        if self.task == "ranking":
+            numeric, target, qid = _ranking_training_data(X, y)
+        else:
+            numeric, target = _numeric_training_data(X, y)
+            qid = None
         model = _xgboost_estimator(self.task, **self._model_parameters())
-        model.fit(numeric, target)
+        if qid is None:
+            model.fit(numeric, target)
+        else:
+            model.fit(numeric, target, qid=qid)
         self.model_ = model
         scores = pd.Series(
             np.asarray(model.feature_importances_, dtype=np.float64),
@@ -1053,6 +1171,9 @@ class XGBoostImportanceSelector(BaseFeatureSelector):
                 "importance_type": self.importance_type,
                 "numeric_features": numeric.shape[1],
                 "training_rows": len(numeric),
+                "ranking_groups": (
+                    int(qid.nunique()) if qid is not None else None
+                ),
                 "selected_features": int(support.sum()),
                 "removed_features": int((~support).sum()),
                 "minimum_score": self.min_score,
@@ -1124,14 +1245,41 @@ class SHAPSelector(XGBoostImportanceSelector):
             raise ImportError(
                 "SHAPSelector requires the optional 'shap' package."
             ) from cause
-        numeric, target = _numeric_training_data(X, y)
-        if len(numeric) > self.sample_size:
-            numeric = numeric.sample(self.sample_size, random_state=self.random_state)
-            target = target.loc[numeric.index]
+        if self.task == "ranking":
+            numeric, target, qid = _ranking_training_data(X, y)
+            if len(numeric) > self.sample_size:
+                group_sizes = qid.value_counts(sort=False)
+                retained: list[int] = []
+                retained_rows = 0
+                for group_id, size in reversed(tuple(group_sizes.items())):
+                    if retained and retained_rows + int(size) > self.sample_size:
+                        break
+                    retained.append(int(group_id))
+                    retained_rows += int(size)
+                mask = qid.isin(retained)
+                numeric = numeric.loc[mask]
+                target = target.loc[mask]
+                qid = pd.Series(
+                    pd.factorize(qid.loc[mask], sort=True)[0],
+                    index=numeric.index,
+                    dtype="int64",
+                    name="qid",
+                )
+        else:
+            numeric, target = _numeric_training_data(X, y)
+            qid = None
+            if len(numeric) > self.sample_size:
+                numeric = numeric.sample(
+                    self.sample_size, random_state=self.random_state
+                )
+                target = target.loc[numeric.index]
         parameters = self._model_parameters()
         parameters.pop("importance_type", None)
         model = _xgboost_estimator(self.task, **parameters)
-        model.fit(numeric, target)
+        if qid is None:
+            model.fit(numeric, target)
+        else:
+            model.fit(numeric, target, qid=qid)
         self.model_ = model
         explainer = shap_module.TreeExplainer(model)
         shap_values = explainer.shap_values(numeric)
@@ -1153,6 +1301,9 @@ class SHAPSelector(XGBoostImportanceSelector):
                 "task": self.task,
                 "sample_size": len(numeric),
                 "numeric_features": numeric.shape[1],
+                "ranking_groups": (
+                    int(qid.nunique()) if qid is not None else None
+                ),
                 "selected_features": int(support.sum()),
                 "removed_features": int((~support).sum()),
                 "minimum_score": self.min_score,
