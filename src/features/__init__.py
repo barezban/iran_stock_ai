@@ -82,15 +82,6 @@ from .disk_cross_sectional import (
     DiskCrossSectionalConfig,
     DiskCrossSectionalReport,
 )
-from .selection_artifact import (
-    SELECTED_FEATURE_SCHEMA_VERSION,
-    SelectedFeatureArtifactReader,
-    SelectedFeatureArtifactWriter,
-    SelectedFeatureSchema,
-    SelectedFeatureWriteResult,
-)
-
-
 def __getattr__(name: str):
     """Lazily expose selection coordinators without import cycles."""
     two_stage_names = {
@@ -117,13 +108,4 @@ def __getattr__(name: str):
         from . import selection
 
         return getattr(selection, name)
-    legacy_supervised_names = {
-        "SupervisedFeatureSelectionConfig",
-        "SupervisedFeatureSelectionReport",
-        "SupervisedFeatureSelectionResult",
-    }
-    if name in legacy_supervised_names:
-        from . import supervised_selection
-
-        return getattr(supervised_selection, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

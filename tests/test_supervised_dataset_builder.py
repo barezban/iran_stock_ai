@@ -29,7 +29,6 @@ from src.dataset_builder import (
     ModelDatasetArtifactReader,
     ModelDatasetKey,
     SupervisedWalkForwardDatasetBuilder,
-    WalkForwardDatasetBuilder,
 )
 from src.features.artifact_io import FeatureDataWriter
 from src.features.base import FeatureSet
@@ -46,6 +45,11 @@ from src.features.selection import (
     UnsupervisedFeatureSelectionConfig,
     UnsupervisedFeatureSelectionCoordinator,
     UnsupervisedSelectionCoordinatorConfig,
+)
+from src.models import (
+    ModelDatasetInputLoader,
+    ModelFamily,
+    ModelTargetRouter,
 )
 from src.preprocessing import ProcessedDataWriter
 from src.targets import (
@@ -297,6 +301,13 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path) 
         assert value.model_target_name == expected_y
     discovered = builder.build_all()
     assert discovered.artifacts == result.artifacts
+    catalog = ModelDatasetInputLoader(paths).inspect_all(result.artifacts)
+    training_plan = ModelTargetRouter().route(catalog)
+    families = [spec.key.family for spec in training_plan.specifications]
+    assert len(training_plan.specifications) == 6
+    assert families.count(ModelFamily.QUANTILE) == 3
+    assert families.count(ModelFamily.CLASSIFICATION) == 2
+    assert families.count(ModelFamily.RANKING) == 1
 
 
 def test_builder_rejects_incomplete_target_coverage(tmp_path) -> None:
@@ -313,21 +324,3 @@ def test_builder_rejects_incomplete_target_coverage(tmp_path) -> None:
 
     with pytest.raises(DatasetBuildError, match="Incomplete supervised coverage"):
         builder.build_all(references[:-1])
-
-
-def test_legacy_bundle_api_rejects_one_supervised_schema(tmp_path) -> None:
-    paths = Paths(project_root=tmp_path)
-    dates = pd.date_range("2024-01-01", periods=50, freq="D")
-    cross, targets, target_reference = _publish_market(paths, dates)
-    _, references = _publish_all_selection_schemas(
-        paths, dates, cross, targets, target_reference
-    )
-
-    with pytest.raises(DatasetBuildError, match="build_from_supervised_artifacts"):
-        WalkForwardDatasetBuilder(
-            DatasetBuilderConfig(horizons=(2,))
-        ).build_from_artifacts(
-            targets,
-            paths=paths,
-            selection_reference=references[0],
-        )

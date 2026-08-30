@@ -8,10 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.core.dataset import Dataset, DatasetMetadata, DatasetSplit
 from src.dataset_builder import (
     FoldRankingGroups,
-    HorizonFoldDataset,
     RankingGroup,
     RankingGroupSet,
     WalkForwardFold,
@@ -62,73 +60,6 @@ def _ranking_groups(dates: pd.DatetimeIndex, horizon: int = 5) -> RankingGroupSe
         groups=groups,
         minimum_group_size=2,
     )
-
-
-def _split(
-    dates: pd.DatetimeIndex,
-    target_name: str,
-    *,
-    ranking_groups: RankingGroupSet | None = None,
-) -> DatasetSplit:
-    expanded_dates = pd.DatetimeIndex(np.repeat(dates.to_numpy(), 2))
-    index = pd.RangeIndex(len(expanded_dates))
-    return DatasetSplit(
-        X=pd.DataFrame({"Feature": np.arange(len(index), dtype=float)}, index=index),
-        y=pd.Series(
-            np.arange(len(index), dtype=float),
-            index=index,
-            name=target_name,
-        ),
-        dates=pd.Series(expanded_dates, index=index, name="Date"),
-        symbols=pd.Series(
-            np.tile(["A", "B"], len(dates)),
-            index=index,
-            name="Symbol",
-        ),
-        ranking_group=(
-            ranking_groups.row_qid.copy(deep=True)
-            if ranking_groups is not None
-            else None
-        ),
-    )
-
-
-def _dataset(
-    fold: WalkForwardFold,
-    target_name: str,
-    *,
-    ranking: bool,
-) -> tuple[Dataset, FoldRankingGroups | None]:
-    train_groups = _ranking_groups(fold.train_dates, fold.horizon)
-    validation_groups = _ranking_groups(fold.validation_dates, fold.horizon)
-    test_groups = _ranking_groups(fold.test_dates, fold.horizon)
-    groups = FoldRankingGroups(train_groups, validation_groups, test_groups)
-    dataset = Dataset(
-        train=_split(
-            fold.train_dates,
-            target_name,
-            ranking_groups=train_groups if ranking else None,
-        ),
-        validation=_split(
-            fold.validation_dates,
-            target_name,
-            ranking_groups=validation_groups if ranking else None,
-        ),
-        test=_split(
-            fold.test_dates,
-            target_name,
-            ranking_groups=test_groups if ranking else None,
-        ),
-        metadata=DatasetMetadata(
-            fold_id=fold.fold_id,
-            forecast_horizon=fold.horizon,
-            training_cutoff=fold.train_dates[-1],
-            task="ranking" if ranking else "forecasting",
-            embargo_candles=fold.embargo_sessions,
-            purge_candles=fold.horizon,
-        ),
-    )
-    return dataset, groups if ranking else None
 
 
 def test_walk_forward_fold_records_normalized_disjoint_boundaries() -> None:
@@ -224,61 +155,4 @@ def test_fold_ranking_groups_require_one_horizon() -> None:
             _ranking_groups(dates, 5),
             _ranking_groups(dates, 10),
             _ranking_groups(dates, 5),
-        )
-
-
-def test_horizon_fold_dataset_validates_stage_contracts_and_alignment() -> None:
-    fold = _fold()
-    forecasting, _ = _dataset(fold, "Target_MaxReturn", ranking=False)
-    ranking, ranking_groups = _dataset(
-        fold,
-        "Target_RelevanceGrade",
-        ranking=True,
-    )
-    assert ranking_groups is not None
-
-    result = HorizonFoldDataset(
-        fold=fold,
-        stage_a={"Target_MaxReturn": forecasting},
-        stage_b=ranking,
-        ranking_groups=ranking_groups,
-    )
-
-    assert tuple(result.stage_a) == ("Target_MaxReturn",)
-    assert result.stage_b.metadata.task == "ranking"
-    assert len(result.data_fingerprint) == 64
-    with pytest.raises(TypeError):
-        result.stage_a["new"] = forecasting  # type: ignore[index]
-
-
-def test_horizon_fold_dataset_rejects_fold_or_target_mismatch() -> None:
-    fold = _fold()
-    forecasting, _ = _dataset(fold, "Target_MaxReturn", ranking=False)
-    ranking, ranking_groups = _dataset(
-        fold,
-        "Target_RelevanceGrade",
-        ranking=True,
-    )
-    assert ranking_groups is not None
-
-    with pytest.raises(ValueError, match="mapping keys"):
-        HorizonFoldDataset(
-            fold,
-            {"WrongTarget": forecasting},
-            ranking,
-            ranking_groups,
-        )
-    with pytest.raises(ValueError, match="horizon"):
-        HorizonFoldDataset(
-            replace(fold, horizon=10),
-            {"Target_MaxReturn": forecasting},
-            ranking,
-            ranking_groups,
-        )
-    with pytest.raises(ValueError, match="belong to the walk-forward window"):
-        HorizonFoldDataset(
-            replace(fold, train_dates=_dates("2020-01-02")),
-            {"Target_MaxReturn": forecasting},
-            ranking,
-            ranking_groups,
         )

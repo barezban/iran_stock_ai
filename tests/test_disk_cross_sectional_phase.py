@@ -19,7 +19,6 @@ from config.constants import (
 )
 from config.paths import Paths
 from src.core import StockData
-from src.core.exceptions import ArtifactContractError
 from src.features import (
     CrossSectionalArtifactReader,
     DiskBackedCrossSectionalCoordinator,
@@ -27,21 +26,10 @@ from src.features import (
     FeatureDataReader,
     FeatureDataWriter,
     FeatureSet,
-    SelectedFeatureArtifactWriter,
 )
 from src.features.cross_sectional import CrossSectionalConfig, CrossSectionalFeatures
 from src.features.cross_sectional_pipeline import CrossSectionalFeaturePipeline
-from src.features.feature_selector import (
-    FeatureSelectionPipeline,
-    FeatureSelectorConfig,
-    SelectionFitContext,
-)
 from src.preprocessing import ProcessedDataWriter
-from src.dataset_builder import (
-    SelectedFeatureInputLoader,
-    SelectedFeatureReadFilter,
-    SelectedFeatureValueReader,
-)
 
 
 def _config() -> CrossSectionalConfig:
@@ -183,59 +171,6 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
         for value in partitions
     )
     assert artifact_reader.latest() == report.output_reference
-
-    training_features = expected_frame.loc[:, ["MOM_Return", "MOM_RSI5"]]
-    selector = FeatureSelectionPipeline(
-        config=FeatureSelectorConfig(verbose=False)
-    ).fit(
-        training_features,
-        fit_context=SelectionFitContext(fold_id="h5-fold0"),
-    )
-    selection = SelectedFeatureArtifactWriter(paths).write_pipeline(
-        selector,
-        source_references=(report.output_reference,),
-        selection_name="stage_a_h5_fold0",
-        code_version="selection-v1",
-    )
-    selected_input = SelectedFeatureInputLoader(paths).load(
-        selection.schema.reference
-    )
-
-    assert "features/selected_features" in selection.schema.reference.manifest_path
-    assert selection.manifest.source_artifacts == (report.output_reference,)
-    assert selected_input.selection.selected_features == tuple(
-        selector.get_result().selected_features
-    )
-    for feature_set in selected_input.features.values():
-        assert tuple(feature_set.feature_columns) == selection.schema.selected_features
-        assert tuple(feature_set.dataframe.columns) == (
-            DATE_COLUMN,
-            "Symbol",
-            *selection.schema.selected_features,
-        )
-
-    filtered_parts = tuple(
-        SelectedFeatureValueReader(paths).iter_partitions(
-            selection.schema.reference,
-            filter=SelectedFeatureReadFilter(
-                symbols=("B",),
-                date_start="2025-01-04",
-                date_end="2025-01-06",
-            ),
-        )
-    )
-    assert filtered_parts
-    for part in filtered_parts:
-        assert part.dataframe["Symbol"].eq("B").all()
-        assert part.dataframe[DATE_COLUMN].between(
-            pd.Timestamp("2025-01-04"), pd.Timestamp("2025-01-06")
-        ).all()
-        assert tuple(part.dataframe.columns) == (
-            DATE_COLUMN,
-            "Symbol",
-            *selection.schema.selected_features,
-        )
-
 
 def test_full_panel_execution_needs_no_partition_overlap_history() -> None:
     generator = CrossSectionalFeatures()

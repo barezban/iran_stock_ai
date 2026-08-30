@@ -3,19 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Mapping
 
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_integer_dtype
 
 from src.core.cache import fingerprint
-from src.core.dataset import Dataset
-from src.validation.walk_forward_contracts import (
-    WalkForwardFold,
-    WalkForwardPlan as WalkForwardPlan,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,94 +174,3 @@ class FoldRankingGroups:
     @property
     def horizon(self) -> int:
         return self.train.horizon
-
-
-@dataclass(frozen=True, slots=True)
-class HorizonFoldDataset:
-    """All Stage-A and Stage-B datasets for one horizon and walk-forward fold."""
-
-    fold: WalkForwardFold
-    stage_a: Mapping[str, Dataset]
-    stage_b: Dataset
-    ranking_groups: FoldRankingGroups
-    data_fingerprint: str = field(init=False)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.fold, WalkForwardFold):
-            raise TypeError("fold must be WalkForwardFold.")
-        if not isinstance(self.stage_b, Dataset):
-            raise TypeError("stage_b must be Dataset.")
-        if not isinstance(self.ranking_groups, FoldRankingGroups):
-            raise TypeError("ranking_groups must be FoldRankingGroups.")
-        stage_a = dict(self.stage_a)
-        if not stage_a:
-            raise ValueError("stage_a cannot be empty.")
-        for target_name, dataset in stage_a.items():
-            if not isinstance(target_name, str) or not target_name.strip():
-                raise ValueError("Stage-A target names must be non-blank strings.")
-            if not isinstance(dataset, Dataset):
-                raise TypeError("Stage-A values must be Dataset instances.")
-            if dataset.metadata.task != "forecasting":
-                raise ValueError("Stage-A datasets must use forecasting task metadata.")
-            if dataset.schema.target_columns != (target_name,):
-                raise ValueError("Stage-A mapping keys must match dataset targets.")
-            self._validate_dataset_identity(dataset, target_name)
-
-        if self.stage_b.metadata.task != "ranking":
-            raise ValueError("Stage-B dataset must use ranking task metadata.")
-        self._validate_dataset_identity(self.stage_b, "Stage-B")
-        if self.ranking_groups.horizon != self.fold.horizon:
-            raise ValueError("Ranking groups must match the fold horizon.")
-        for split_name in ("train", "validation", "test"):
-            split = getattr(self.stage_b, split_name)
-            groups = getattr(self.ranking_groups, split_name)
-            if not split.X.index.equals(groups.row_qid.index):
-                raise ValueError(
-                    f"{split_name} ranking groups must align with Stage-B rows."
-                )
-            if split.ranking_group is None or not np.array_equal(
-                split.ranking_group.to_numpy(),
-                groups.row_qid.to_numpy(),
-            ):
-                raise ValueError(
-                    f"{split_name} Stage-B ranking_group must equal row_qid."
-                )
-
-        feature_schema = self.stage_b.schema.feature_columns
-        if any(
-            dataset.schema.feature_columns != feature_schema
-            for dataset in stage_a.values()
-        ):
-            raise ValueError("Stage-A and Stage-B feature schemas must match.")
-        immutable_stage_a = MappingProxyType(stage_a)
-        identity = fingerprint(
-            {
-                "fold": self.fold.data_fingerprint,
-                "stage_a": {
-                    name: dataset.dataset_fingerprint
-                    for name, dataset in sorted(stage_a.items())
-                },
-                "stage_b": self.stage_b.dataset_fingerprint,
-                "ranking_groups": {
-                    name: getattr(self.ranking_groups, name).data_fingerprint
-                    for name in ("train", "validation", "test")
-                },
-            }
-        )
-        object.__setattr__(self, "stage_a", immutable_stage_a)
-        object.__setattr__(self, "data_fingerprint", identity)
-
-    def _validate_dataset_identity(self, dataset: Dataset, name: str) -> None:
-        if dataset.metadata.fold_id != self.fold.fold_id:
-            raise ValueError(f"{name} fold ID must match the walk-forward fold.")
-        if dataset.metadata.forecast_horizon != self.fold.horizon:
-            raise ValueError(f"{name} horizon must match the walk-forward fold.")
-        for split_name in ("train", "validation", "test"):
-            split = getattr(dataset, split_name)
-            allowed_dates = getattr(self.fold, f"{split_name}_dates")
-            observed_dates = pd.DatetimeIndex(split.dates.unique())
-            if not observed_dates.isin(allowed_dates).all():
-                raise ValueError(
-                    f"{name} {split_name} dates must belong to the walk-forward "
-                    "window."
-                )

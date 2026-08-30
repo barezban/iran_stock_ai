@@ -267,10 +267,3 @@ class UniversePreprocessingCoordinator:
             digest.update(path.name.encode("utf-8"))
             digest.update(path.read_bytes())
         return digest.hexdigest()
-
-
-# Transitional import aliases; both names now execute the all-universe policy.
-BoundedPreprocessingConfig = UniversePreprocessingConfig
-BoundedPreprocessingCoordinator = UniversePreprocessingCoordinator
-BoundedPreprocessingReport = UniversePreprocessingReport
-BoundedPreprocessingResult = UniversePreprocessingResult

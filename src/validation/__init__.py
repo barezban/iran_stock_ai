@@ -20,6 +20,12 @@ from .expanding_window import (
     ExpandingWindowSplitter,
     HorizonSplitSummary,
 )
+from .inner_expanding_window import (
+    InnerExpandingWindowConfig,
+    InnerExpandingWindowSplitter,
+    InnerTemporalFold,
+    InnerTemporalPlan,
+)
 
 __all__ = [
     "DatasetBuilderConfig",
@@ -36,4 +42,8 @@ __all__ = [
     "ExpandingWindowSplitResult",
     "ExpandingWindowSplitter",
     "HorizonSplitSummary",
+    "InnerExpandingWindowConfig",
+    "InnerExpandingWindowSplitter",
+    "InnerTemporalFold",
+    "InnerTemporalPlan",
 ]

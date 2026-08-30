@@ -28,7 +28,7 @@ He should run two classic classification models to predict the following probabi
 	4- Probability of achieving at least a 10% return within 5 candles .
 	5- Probability of drop to at most 5% Drawdown within the future 5 candles.
 The probabilities of two classification models should be calibrated using Isotonic Regression.
-Number of models in the stage A: 3 * 3 + 2 = 11 models
+Number of models in the stage A: 3 quantile models + 2 classifiers = 5 models per (horizon * fold)
 
 A score is computed based on the above computed targets to rank stocks. for each stock on each day, predict:
 	Q10: pessimistic outcome.
@@ -50,7 +50,7 @@ Evaluation: Evaluate using ranking metrics instead of regression metrics:
 
 Stage B: Rank Model
 The trader should run an XGBoost rank (rank:ndcg) model to rank stocks based on the relevance score and determine the top 10 stocks.
-Number of models in stage B: 1
+Number of models in stage B: 1 rank model per (horizon * fold)
 In ranking model instead of using one ranking label, compute:
 	Relevance_Score = f( MaxReturn, Drawdown, TimeToPeak)
 For example: 
