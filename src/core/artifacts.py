@@ -38,6 +38,8 @@ class ArtifactStage(StrEnum):
     DATASETS = "datasets"
     MODELS = "models"
     PREDICTIONS = "predictions"
+    EVALUATION = "evaluation"
+    BACKTEST = "backtest"
 
 
 def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
@@ -80,7 +82,11 @@ def _validate_relative_path(value: str, field_name: str) -> str:
     if "\\" in normalized:
         raise ArtifactContractError(f"{field_name} must use POSIX path separators.")
     candidate = PurePosixPath(normalized)
-    if candidate.is_absolute() or candidate == PurePosixPath(".") or ".." in candidate.parts:
+    if (
+        candidate.is_absolute()
+        or candidate == PurePosixPath(".")
+        or ".." in candidate.parts
+    ):
         raise ArtifactContractError(
             f"{field_name} must be a safe path relative to its artifact root."
         )
@@ -136,7 +142,9 @@ class ArtifactColumn:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _validate_non_blank(self.name, "column name"))
-        object.__setattr__(self, "dtype", _validate_non_blank(self.dtype, "column dtype"))
+        object.__setattr__(
+            self, "dtype", _validate_non_blank(self.dtype, "column dtype")
+        )
         if not isinstance(self.nullable, bool):
             raise TypeError("column nullable must be boolean.")
         if self.role is not None:
@@ -172,7 +180,9 @@ class ArtifactPartition:
             "relative_path",
             _validate_relative_path(self.relative_path, "partition relative_path"),
         )
-        object.__setattr__(self, "sha256", _validate_sha256(self.sha256, "partition sha256"))
+        object.__setattr__(
+            self, "sha256", _validate_sha256(self.sha256, "partition sha256")
+        )
         for name in ("size_bytes", "rows"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool):
@@ -212,13 +222,19 @@ class ArtifactReference:
     schema_version: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "artifact_id", _validate_sha256(self.artifact_id, "artifact_id"))
+        object.__setattr__(
+            self, "artifact_id", _validate_sha256(self.artifact_id, "artifact_id")
+        )
         try:
             stage = ArtifactStage(self.stage)
         except (TypeError, ValueError) as error:
-            raise ArtifactContractError("stage is not a supported artifact stage.") from error
+            raise ArtifactContractError(
+                "stage is not a supported artifact stage."
+            ) from error
         object.__setattr__(self, "stage", stage)
-        object.__setattr__(self, "name", _validate_non_blank(self.name, "artifact name"))
+        object.__setattr__(
+            self, "name", _validate_non_blank(self.name, "artifact name")
+        )
         object.__setattr__(
             self,
             "manifest_path",
@@ -243,9 +259,13 @@ class ArtifactReference:
         """Load the manifest and validate reference identity and file integrity."""
         manifest_path = self.resolve(root)
         if not manifest_path.is_file():
-            raise ArtifactContractError(f"Artifact manifest does not exist: {manifest_path}.")
+            raise ArtifactContractError(
+                f"Artifact manifest does not exist: {manifest_path}."
+            )
         if sha256_file(manifest_path) != self.manifest_sha256:
-            raise ArtifactContractError("Artifact manifest checksum does not match its reference.")
+            raise ArtifactContractError(
+                "Artifact manifest checksum does not match its reference."
+            )
         manifest = ArtifactManifest.from_json(manifest_path.read_text(encoding="utf-8"))
         if (
             manifest.artifact_id != self.artifact_id
@@ -253,7 +273,9 @@ class ArtifactReference:
             or manifest.name != self.name
             or manifest.schema_version != self.schema_version
         ):
-            raise ArtifactContractError("Artifact reference identity does not match its manifest.")
+            raise ArtifactContractError(
+                "Artifact reference identity does not match its manifest."
+            )
         if verify_partitions:
             manifest.verify_partitions(manifest_path.parent)
         return manifest
@@ -291,7 +313,9 @@ class ArtifactReference:
         except ArtifactContractError:
             raise
         except (TypeError, ValueError, json.JSONDecodeError) as error:
-            raise ArtifactContractError("Artifact reference JSON is invalid.") from error
+            raise ArtifactContractError(
+                "Artifact reference JSON is invalid."
+            ) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,11 +342,15 @@ class ArtifactManifest:
     contract_version: int = ARTIFACT_CONTRACT_VERSION
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "artifact_id", _validate_sha256(self.artifact_id, "artifact_id"))
+        object.__setattr__(
+            self, "artifact_id", _validate_sha256(self.artifact_id, "artifact_id")
+        )
         try:
             stage = ArtifactStage(self.stage)
         except (TypeError, ValueError) as error:
-            raise ArtifactContractError("stage is not a supported artifact stage.") from error
+            raise ArtifactContractError(
+                "stage is not a supported artifact stage."
+            ) from error
         object.__setattr__(self, "stage", stage)
         for name in (
             "name",
@@ -332,11 +360,15 @@ class ArtifactManifest:
             "producer",
             "code_version",
         ):
-            object.__setattr__(self, name, _validate_non_blank(getattr(self, name), name))
+            object.__setattr__(
+                self, name, _validate_non_blank(getattr(self, name), name)
+            )
         object.__setattr__(
             self,
             "configuration_fingerprint",
-            _validate_sha256(self.configuration_fingerprint, "configuration_fingerprint"),
+            _validate_sha256(
+                self.configuration_fingerprint, "configuration_fingerprint"
+            ),
         )
         object.__setattr__(
             self,
@@ -345,7 +377,10 @@ class ArtifactManifest:
         )
         if not isinstance(self.created_at_utc, datetime):
             raise TypeError("created_at_utc must be a datetime.")
-        if self.created_at_utc.tzinfo is None or self.created_at_utc.utcoffset() != UTC.utcoffset(self.created_at_utc):
+        if (
+            self.created_at_utc.tzinfo is None
+            or self.created_at_utc.utcoffset() != UTC.utcoffset(self.created_at_utc)
+        ):
             raise ArtifactContractError("created_at_utc must be timezone-aware UTC.")
         object.__setattr__(self, "created_at_utc", self.created_at_utc.astimezone(UTC))
         if self.contract_version != ARTIFACT_CONTRACT_VERSION:
@@ -371,11 +406,17 @@ class ArtifactManifest:
         if any(not isinstance(value, ArtifactPartition) for value in partitions):
             raise TypeError("partitions must contain ArtifactPartition values.")
         if not partitions:
-            raise ArtifactContractError("An artifact manifest requires at least one partition.")
-        self._require_unique((value.artifact_id for value in sources), "source artifact IDs")
+            raise ArtifactContractError(
+                "An artifact manifest requires at least one partition."
+            )
+        self._require_unique(
+            (value.artifact_id for value in sources), "source artifact IDs"
+        )
         self._require_unique((value.name for value in columns), "column names")
         self._require_unique(iter(partition_by), "partition_by values")
-        self._require_unique((value.relative_path for value in partitions), "partition paths")
+        self._require_unique(
+            (value.relative_path for value in partitions), "partition paths"
+        )
         expected_keys = set(partition_by)
         for partition in partitions:
             if set(partition.partition_values) != expected_keys:
@@ -383,7 +424,9 @@ class ArtifactManifest:
                     "Every partition must define exactly the configured partition_by values."
                 )
         if sum(value.rows for value in partitions) != self.rows:
-            raise ArtifactContractError("Manifest rows must equal the sum of partition rows.")
+            raise ArtifactContractError(
+                "Manifest rows must equal the sum of partition rows."
+            )
         object.__setattr__(self, "source_artifacts", sources)
         object.__setattr__(self, "columns", columns)
         object.__setattr__(self, "partition_by", partition_by)
@@ -441,9 +484,7 @@ class ArtifactManifest:
         normalized_columns = tuple(columns)
         normalized_partition_by = tuple(partition_by)
         normalized_partitions = tuple(partitions)
-        normalized_attributes = dict(
-            _immutable_scalars(attributes or {}, "attributes")
-        )
+        normalized_attributes = dict(_immutable_scalars(attributes or {}, "attributes"))
         identity = {
             "contract_version": ARTIFACT_CONTRACT_VERSION,
             "stage": normalized_stage.value,
@@ -495,7 +536,9 @@ class ArtifactManifest:
     def _require_unique(values: Iterable[str], description: str) -> None:
         items = tuple(values)
         if len(items) != len(set(items)):
-            raise ArtifactContractError(f"Artifact manifest contains duplicate {description}.")
+            raise ArtifactContractError(
+                f"Artifact manifest contains duplicate {description}."
+            )
 
     def _semantic_artifact_id(self) -> str:
         identity = {
@@ -509,9 +552,7 @@ class ArtifactManifest:
             "configuration_fingerprint": self.configuration_fingerprint,
             "data_fingerprint": self.data_fingerprint,
             "code_version": self.code_version,
-            "source_artifacts": [
-                value.to_dict() for value in self.source_artifacts
-            ],
+            "source_artifacts": [value.to_dict() for value in self.source_artifacts],
             "columns": [value.to_dict() for value in self.columns],
             "partition_by": list(self.partition_by),
             "partitions": [value.to_dict() for value in self.partitions],
@@ -605,7 +646,9 @@ class ArtifactManifest:
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ArtifactContractError("Artifact manifest JSON is invalid.") from error
 
-    def reference(self, *, manifest_path: str, manifest_sha256: str) -> ArtifactReference:
+    def reference(
+        self, *, manifest_path: str, manifest_sha256: str
+    ) -> ArtifactReference:
         """Create a lightweight reference after a writer publishes the manifest."""
         return ArtifactReference(
             artifact_id=self.artifact_id,

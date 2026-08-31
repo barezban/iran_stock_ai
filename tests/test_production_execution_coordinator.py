@@ -11,6 +11,12 @@ from config.paths import Paths
 from config.settings import Settings
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.dataset_builder import ModelDatasetKey
+from src.evaluation import (
+    AcceptanceStatus,
+    EvaluationConfig,
+    EvaluationInputBundle,
+    EvaluationRunReference,
+)
 from src.execution import (
     PRODUCTION_STAGE_ORDER,
     ProductionExecutionCoordinator,
@@ -52,6 +58,7 @@ def _coordinator(
     *,
     ingestion_failure: bool = False,
     model_failure: bool = False,
+    evaluation_failure: bool = False,
 ):
     paths = Paths(project_root=tmp_path)
     settings = Settings(
@@ -254,6 +261,16 @@ def _coordinator(
         model_configuration_fingerprint="e" * 64,
         target_configuration_fingerprint="f" * 64,
     )
+    evaluation_artifact = _reference(
+        ArtifactStage.EVALUATION,
+        "model_evaluation",
+        "0",
+    )
+    evaluation_reference = EvaluationRunReference(
+        reference=evaluation_artifact,
+        evaluation_fingerprint="1" * 64,
+        acceptance_status=AcceptanceStatus.PASS,
+    )
 
     model_input = _Dependency(paths, calls)
     catalog = object()
@@ -289,6 +306,32 @@ def _coordinator(
 
     model_training.run = train_models
 
+    evaluation_config = EvaluationConfig.from_settings(
+        settings,
+        model_config=model_config,
+    )
+    model_evaluation = _Dependency(paths, calls)
+    model_evaluation.config = evaluation_config
+
+    def evaluate_models(
+        inputs,
+        *,
+        diagnostic_context_reference,
+        code_version,
+    ):
+        calls.append("model_evaluation")
+        assert isinstance(inputs, EvaluationInputBundle)
+        assert inputs.training_run == training_run
+        assert inputs.target_reference == target
+        assert inputs.partitions == evaluation_config.partitions
+        assert diagnostic_context_reference == cross
+        assert isinstance(code_version, str) and len(code_version) == 64
+        if evaluation_failure:
+            raise RuntimeError("evaluation failed")
+        return evaluation_reference
+
+    model_evaluation.run = evaluate_models
+
     coordinator = ProductionExecutionCoordinator(
         paths=paths,
         settings=settings,
@@ -308,6 +351,8 @@ def _coordinator(
         model_input=model_input,
         model_router=model_router,
         model_training=model_training,
+        evaluation_config=evaluation_config,
+        model_evaluation=model_evaluation,
     )
     return (
         coordinator,
@@ -316,15 +361,22 @@ def _coordinator(
         model_key,
         model_reference,
         prediction_reference,
+        evaluation_reference,
     )
 
 
 def test_production_coordinator_executes_canonical_stages_and_returns_references(
     tmp_path,
 ) -> None:
-    coordinator, calls, dataset, model_key, model_reference, prediction_reference = (
-        _coordinator(tmp_path)
-    )
+    (
+        coordinator,
+        calls,
+        dataset,
+        model_key,
+        model_reference,
+        prediction_reference,
+        evaluation_reference,
+    ) = _coordinator(tmp_path)
 
     result = coordinator.run()
 
@@ -345,6 +397,7 @@ def test_production_coordinator_executes_canonical_stages_and_returns_references
         "model_dataset_input",
         "model_routing",
         "model_training",
+        "model_evaluation",
     ]
     key = ModelDatasetKey("Target_MaxReturn", 5, 0)
     assert result.dataset_artifacts[key] == dataset
@@ -352,6 +405,8 @@ def test_production_coordinator_executes_canonical_stages_and_returns_references
     assert result.model_references == {model_key: model_reference}
     assert result.prediction_references == {model_key: prediction_reference}
     assert result.report.model_training is result.model_training
+    assert result.evaluation_reference == evaluation_reference
+    assert result.report.model_evaluation == result.evaluation_reference
     assert coordinator.last_result is result
 
 
@@ -380,6 +435,23 @@ def test_production_coordinator_reports_model_training_failure(tmp_path) -> None
         coordinator.run()
 
     assert captured.value.stage == "model_training"
+    assert (
+        tuple(value.name for value in captured.value.completed_stages)
+        == (PRODUCTION_STAGE_ORDER[:-2])
+    )
+    assert coordinator.last_result is None
+
+
+def test_production_coordinator_reports_model_evaluation_failure(tmp_path) -> None:
+    coordinator, _calls, *_references = _coordinator(
+        tmp_path,
+        evaluation_failure=True,
+    )
+
+    with pytest.raises(ProductionExecutionError) as captured:
+        coordinator.run()
+
+    assert captured.value.stage == "model_evaluation"
     assert (
         tuple(value.name for value in captured.value.completed_stages)
         == (PRODUCTION_STAGE_ORDER[:-1])

@@ -1,4 +1,4 @@
-"""Canonical end-to-end production execution and model-training orchestration.
+"""Canonical end-to-end production training and evaluation orchestration.
 
 This module composes the project's disk-backed stage coordinators.  It does
 not reimplement loading, preprocessing, feature engineering, target
@@ -24,6 +24,7 @@ from config.paths import DEFAULT_PATHS, Paths
 from config.settings import DEFAULT_SETTINGS, Settings
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
+from src.core.provenance import configuration_fingerprint
 from src.core.types import PathLikeValue
 from src.dataset_builder import (
     ModelDatasetBuildReport,
@@ -43,6 +44,13 @@ from src.features.disk_coordinator import GeneratorFactory
 from src.features.selection import (
     SupervisedSelectionReport,
     TwoStageFeatureSelectionCoordinator,
+)
+from src.evaluation import (
+    EvaluationConfig,
+    EvaluationInputBundle,
+    EvaluationRunReference,
+    ModelEvaluationCoordinator,
+    evaluation_implementation_fingerprint,
 )
 from src.loaders import (
     DirectoryLoadReport,
@@ -92,6 +100,7 @@ ProductionStageName = Literal[
     "feature_selection",
     "dataset_building",
     "model_training",
+    "model_evaluation",
 ]
 
 PRODUCTION_STAGE_ORDER: tuple[ProductionStageName, ...] = (
@@ -104,6 +113,7 @@ PRODUCTION_STAGE_ORDER: tuple[ProductionStageName, ...] = (
     "feature_selection",
     "dataset_building",
     "model_training",
+    "model_evaluation",
 )
 
 
@@ -138,6 +148,7 @@ class ProductionExecutionReport:
     supervised_selection: tuple[SupervisedSelectionReport, ...]
     datasets: tuple[ModelDatasetBuildReport, ...]
     model_training: UnifiedModelTrainingRun
+    model_evaluation: EvaluationRunReference
 
     def __post_init__(self) -> None:
         stages = tuple(self.stages)
@@ -152,6 +163,8 @@ class ProductionExecutionReport:
         object.__setattr__(self, "datasets", tuple(self.datasets))
         if not isinstance(self.model_training, UnifiedModelTrainingRun):
             raise TypeError("model_training must be UnifiedModelTrainingRun.")
+        if not isinstance(self.model_evaluation, EvaluationRunReference):
+            raise TypeError("model_evaluation must be EvaluationRunReference.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +179,7 @@ class ProductionExecutionResult:
     selection_artifacts: Mapping[ModelDatasetKey, ArtifactReference]
     dataset_artifacts: Mapping[ModelDatasetKey, ArtifactReference]
     model_training: UnifiedModelTrainingRun
+    evaluation_reference: EvaluationRunReference
     report: ProductionExecutionReport
     model_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
     prediction_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
@@ -179,11 +193,17 @@ class ProductionExecutionResult:
         datasets = dict(self.dataset_artifacts)
         if not isinstance(self.model_training, UnifiedModelTrainingRun):
             raise TypeError("model_training must be UnifiedModelTrainingRun.")
+        if not isinstance(self.evaluation_reference, EvaluationRunReference):
+            raise TypeError("evaluation_reference must be EvaluationRunReference.")
         if not isinstance(self.report, ProductionExecutionReport):
             raise TypeError("report must be ProductionExecutionReport.")
         if self.report.model_training != self.model_training:
             raise ValueError(
                 "Production result and report must reference the same training run."
+            )
+        if self.report.model_evaluation != self.evaluation_reference:
+            raise ValueError(
+                "Production result and report must reference the same evaluation run."
             )
         if not processed or tuple(processed) != tuple(features):
             raise ValueError(
@@ -246,7 +266,7 @@ _T = TypeVar("_T")
 
 
 class ProductionExecutionCoordinator:
-    """Execute the canonical raw-to-trained-model workflow exactly once.
+    """Execute the canonical raw-to-evaluated-model workflow exactly once.
 
     Generator factories are required only when a preconfigured
     :class:`DiskBackedFeatureCoordinator` is not injected.  This keeps feature
@@ -278,6 +298,9 @@ class ProductionExecutionCoordinator:
         model_router: ModelTargetRouter | None = None,
         model_training: UnifiedModelTrainingCoordinator | None = None,
         model_code_version: str | None = None,
+        evaluation_config: EvaluationConfig | None = None,
+        model_evaluation: ModelEvaluationCoordinator | None = None,
+        evaluation_code_version: str | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
@@ -370,6 +393,33 @@ class ProductionExecutionCoordinator:
             if model_code_version is not None
             else self._model_implementation_fingerprint()
         )
+        inferred_evaluation_config = getattr(model_evaluation, "config", None)
+        self.evaluation_config = evaluation_config or (
+            inferred_evaluation_config
+            if isinstance(inferred_evaluation_config, EvaluationConfig)
+            else EvaluationConfig.from_settings(
+                settings,
+                model_config=self.model_config,
+            )
+        )
+        if not isinstance(self.evaluation_config, EvaluationConfig):
+            raise TypeError("evaluation_config must be EvaluationConfig.")
+        self.model_evaluation = model_evaluation or ModelEvaluationCoordinator(
+            self.evaluation_config,
+            paths,
+        )
+        if evaluation_code_version is not None and (
+            not isinstance(evaluation_code_version, str)
+            or not evaluation_code_version.strip()
+        ):
+            raise ValueError(
+                "evaluation_code_version must be a non-blank string or None."
+            )
+        self.evaluation_code_version = (
+            evaluation_code_version.strip()
+            if evaluation_code_version is not None
+            else evaluation_implementation_fingerprint()
+        )
         self.logger = logger or logging.getLogger(__name__)
         self._validate_dependencies()
         self._run_lock = Lock()
@@ -455,6 +505,16 @@ class ProductionExecutionCoordinator:
                 partial(self._train_models, datasets.artifacts),
                 stage_reports,
             )
+            evaluation_reference = self._stage(
+                "model_evaluation",
+                partial(
+                    self._evaluate_models,
+                    trained_models,
+                    target_reference,
+                    cross_report.output_reference,
+                ),
+                stage_reports,
+            )
 
             result = ProductionExecutionResult(
                 run_id=fingerprint(
@@ -478,6 +538,9 @@ class ProductionExecutionCoordinator:
                             for key in sorted(datasets.artifacts)
                         ),
                         "model_training": trained_models.data_fingerprint,
+                        "model_evaluation": (
+                            evaluation_reference.evaluation_fingerprint
+                        ),
                     }
                 ),
                 processed_artifacts=preprocessed.artifacts,
@@ -487,6 +550,7 @@ class ProductionExecutionCoordinator:
                 selection_artifacts=selection_artifacts,
                 dataset_artifacts=datasets.artifacts,
                 model_training=trained_models,
+                evaluation_reference=evaluation_reference,
                 report=ProductionExecutionReport(
                     stages=tuple(stage_reports),
                     duration_seconds=perf_counter() - started,
@@ -504,14 +568,16 @@ class ProductionExecutionCoordinator:
                     ),
                     datasets=datasets.reports,
                     model_training=trained_models,
+                    model_evaluation=evaluation_reference,
                 ),
             )
             self.last_result = result
             self.logger.info(
-                "Production execution %s published %d models and prediction "
-                "artifacts in %.3fs.",
+                "Production execution %s published %d models, predictions, and "
+                "evaluation %s in %.3fs.",
                 result.run_id[:12],
                 len(result.model_references),
+                result.evaluation_reference.evaluation_fingerprint[:12],
                 result.report.duration_seconds,
             )
             del planning, plans, selected, datasets, trained_models
@@ -561,6 +627,28 @@ class ProductionExecutionCoordinator:
             )
         del catalog, plan
         return result
+
+    def _evaluate_models(
+        self,
+        training_run: UnifiedModelTrainingRun,
+        target_reference: TargetDatasetReference,
+        diagnostic_context_reference: ArtifactReference,
+    ) -> EvaluationRunReference:
+        """Evaluate the complete training run against explicit production lineage."""
+        inputs = EvaluationInputBundle(
+            training_run=training_run,
+            target_reference=target_reference,
+            configuration_fingerprint=configuration_fingerprint(self.evaluation_config),
+            partitions=self.evaluation_config.partitions,
+        )
+        reference = self.model_evaluation.run(
+            inputs,
+            diagnostic_context_reference=diagnostic_context_reference,
+            code_version=self.evaluation_code_version,
+        )
+        if not isinstance(reference, EvaluationRunReference):
+            raise TypeError("Model evaluation must return EvaluationRunReference.")
+        return reference
 
     def _load_universe(
         self,
@@ -675,6 +763,7 @@ class ProductionExecutionCoordinator:
             self.dataset_builder,
             self.model_input,
             self.model_training,
+            self.model_evaluation,
         )
         for dependency in dependencies:
             dependency_paths = getattr(dependency, "paths", None)
@@ -717,10 +806,15 @@ class ProductionExecutionCoordinator:
                 "Model training and target generation must use the same target "
                 "configuration."
             )
+        if self.model_evaluation.config != self.evaluation_config:
+            raise ValueError(
+                "The model evaluator must use the production evaluation configuration."
+            )
         for dependency, method in (
             (self.model_input, "inspect_all"),
             (self.model_router, "route"),
             (self.model_training, "run"),
+            (self.model_evaluation, "run"),
         ):
             if not callable(getattr(dependency, method, None)):
                 raise TypeError(f"Model dependency must provide {method}().")

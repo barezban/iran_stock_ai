@@ -34,6 +34,8 @@ class Paths:
     dataset_data_dir: Path | None = None
     model_data_dir: Path | None = None
     prediction_data_dir: Path | None = None
+    evaluation_data_dir: Path | None = None
+    backtest_data_dir: Path | None = None
     cache_data_dir: Path | None = None
     log_dir: Path | None = None
     notebook_dir: Path | None = None
@@ -53,12 +55,16 @@ class Paths:
             ),
             "feature_data_dir": _absolute(self.feature_data_dir or data / "features"),
             "target_data_dir": _absolute(self.target_data_dir or data / "targets"),
-            "dataset_data_dir": _absolute(
-                self.dataset_data_dir or data / "datasets"
-            ),
+            "dataset_data_dir": _absolute(self.dataset_data_dir or data / "datasets"),
             "model_data_dir": _absolute(self.model_data_dir or data / "models"),
             "prediction_data_dir": _absolute(
                 self.prediction_data_dir or data / "predictions"
+            ),
+            "evaluation_data_dir": _absolute(
+                self.evaluation_data_dir or data / "evaluation"
+            ),
+            "backtest_data_dir": _absolute(
+                self.backtest_data_dir or data / "backtests"
             ),
             "cache_data_dir": _absolute(self.cache_data_dir or data / "cache"),
             "log_dir": _absolute(self.log_dir or root / "logs"),
@@ -77,6 +83,8 @@ class Paths:
             values["dataset_data_dir"],
             values["model_data_dir"],
             values["prediction_data_dir"],
+            values["evaluation_data_dir"],
+            values["backtest_data_dir"],
             values["cache_data_dir"],
             values["log_dir"],
         )
@@ -100,6 +108,8 @@ class Paths:
             "dataset_data_dir",
             "model_data_dir",
             "prediction_data_dir",
+            "evaluation_data_dir",
+            "backtest_data_dir",
             "cache_data_dir",
             "log_dir",
             "notebook_dir",
