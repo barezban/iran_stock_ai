@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Any, cast
 
 import pandas as pd
 
@@ -131,6 +132,32 @@ class BacktestKey:
         """Return the canonical artifact-manifest name."""
         return f"portfolio_backtest:{self.name}"
 
+    def to_dict(self) -> dict[str, object]:
+        """Return a portable, fingerprinted representation of the key."""
+        return {
+            "strategy_name": self.strategy_name,
+            "horizon": self.horizon,
+            "partition": self.partition.value,
+            "fold_ids": list(self.fold_ids),
+            "data_fingerprint": self.data_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> BacktestKey:
+        """Decode and validate a portable key representation."""
+        try:
+            result = cls(
+                strategy_name=str(value["strategy_name"]),
+                horizon=int(cast(int, value["horizon"])),
+                partition=PredictionPartition(str(value["partition"])),
+                fold_ids=tuple(cast(list[int], value["fold_ids"])),
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError("Backtest key payload is invalid.") from error
+        if value.get("data_fingerprint") != result.data_fingerprint:
+            raise ArtifactContractError("Backtest key fingerprint is inconsistent.")
+        return result
+
 
 @dataclass(frozen=True, slots=True)
 class BacktestInputBundle:
@@ -241,6 +268,87 @@ class BacktestInputBundle:
         if self.benchmark_reference is not None:
             values.append(self.benchmark_reference)
         return tuple(values)
+
+    def to_dict(self) -> dict[str, object]:
+        """Return portable explicit lineage for a standalone backtest request."""
+        return {
+            "key": self.key.to_dict(),
+            "evaluation_reference": {
+                "reference": self.evaluation_reference.reference.to_dict(),
+                "evaluation_fingerprint": (
+                    self.evaluation_reference.evaluation_fingerprint
+                ),
+                "acceptance_status": self.evaluation_reference.acceptance_status.value,
+            },
+            "processed_market_references": {
+                symbol: reference.to_dict()
+                for symbol, reference in self.processed_market_references.items()
+            },
+            "diagnostic_context_reference": (
+                self.diagnostic_context_reference.to_dict()
+            ),
+            "benchmark_reference": (
+                None
+                if self.benchmark_reference is None
+                else self.benchmark_reference.to_dict()
+            ),
+            "configuration_fingerprint": self.configuration_fingerprint,
+            "data_fingerprint": self.data_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> BacktestInputBundle:
+        """Decode and validate standalone backtest lineage."""
+        try:
+            raw_evaluation = cast(
+                Mapping[str, object],
+                value["evaluation_reference"],
+            )
+            raw_markets = cast(
+                Mapping[str, object],
+                value["processed_market_references"],
+            )
+            raw_benchmark = value.get("benchmark_reference")
+            result = cls(
+                key=BacktestKey.from_dict(
+                    cast(Mapping[str, object], value["key"])
+                ),
+                evaluation_reference=EvaluationRunReference(
+                    reference=ArtifactReference(
+                        **cast(dict[str, Any], raw_evaluation["reference"])
+                    ),
+                    evaluation_fingerprint=str(
+                        raw_evaluation["evaluation_fingerprint"]
+                    ),
+                    acceptance_status=AcceptanceStatus(
+                        str(raw_evaluation["acceptance_status"])
+                    ),
+                ),
+                processed_market_references={
+                    symbol: ArtifactReference(**cast(dict[str, Any], reference))
+                    for symbol, reference in raw_markets.items()
+                },
+                diagnostic_context_reference=ArtifactReference(
+                    **cast(dict[str, Any], value["diagnostic_context_reference"])
+                ),
+                benchmark_reference=(
+                    None
+                    if raw_benchmark is None
+                    else ArtifactReference(**cast(dict[str, Any], raw_benchmark))
+                ),
+                configuration_fingerprint=str(value["configuration_fingerprint"]),
+            )
+        except ArtifactContractError:
+            raise
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "Backtest input payload is invalid."
+            ) from error
+        if value.get("data_fingerprint") != result.data_fingerprint:
+            raise ArtifactContractError(
+                "Backtest input fingerprint is inconsistent."
+            )
+        return result
 
 
 @dataclass(frozen=True, slots=True)

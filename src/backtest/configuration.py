@@ -21,6 +21,7 @@ CohortAllocationPolicy = Literal["equal_horizon_sleeves"]
 LockedLimitFillPolicy = Literal["no_fill"]
 CorporateActionPolicy = Literal["reject_unadjusted"]
 BenchmarkKind = Literal["equal_weight_universe", "explicit_artifact"]
+BenchmarkMissingPricePolicy = Literal["carry_last_price"]
 AnnualizationPolicy = Literal["observed_calendar"]
 BacktestErrorPolicy = Literal["raise", "collect"]
 
@@ -441,11 +442,15 @@ class TransactionCostSchedule:
     name: str = "generic_assumption_v1"
     effective_from: pd.Timestamp | str = "1900-01-01"
     effective_to: pd.Timestamp | str | None = None
-    buy_commission_bps: float = 10.0
-    sell_commission_bps: float = 10.0
+    buy_brokerage_bps: float = 10.0
+    sell_brokerage_bps: float = 10.0
+    buy_exchange_fee_bps: float = 0.0
+    sell_exchange_fee_bps: float = 0.0
+    buy_tax_bps: float = 0.0
     sell_tax_bps: float = 50.0
-    slippage_bps: float = 10.0
-    minimum_commission: float = 0.0
+    buy_slippage_bps: float = 10.0
+    sell_slippage_bps: float = 10.0
+    minimum_brokerage: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _nonblank("name", self.name))
@@ -460,10 +465,14 @@ class TransactionCostSchedule:
         object.__setattr__(self, "effective_from", start)
         object.__setattr__(self, "effective_to", end)
         for name in (
-            "buy_commission_bps",
-            "sell_commission_bps",
+            "buy_brokerage_bps",
+            "sell_brokerage_bps",
+            "buy_exchange_fee_bps",
+            "sell_exchange_fee_bps",
+            "buy_tax_bps",
             "sell_tax_bps",
-            "slippage_bps",
+            "buy_slippage_bps",
+            "sell_slippage_bps",
         ):
             object.__setattr__(
                 self,
@@ -475,12 +484,34 @@ class TransactionCostSchedule:
                     maximum=10_000.0,
                 ),
             )
+        if self.buy_slippage_bps >= 10_000.0:
+            raise ValueError("buy_slippage_bps must be below 10,000.")
+        if self.sell_slippage_bps >= 10_000.0:
+            raise ValueError("sell_slippage_bps must be below 10,000.")
+        buy_explicit_bps = (
+            self.buy_brokerage_bps
+            + self.buy_exchange_fee_bps
+            + self.buy_tax_bps
+        )
+        sell_explicit_bps = (
+            self.sell_brokerage_bps
+            + self.sell_exchange_fee_bps
+            + self.sell_tax_bps
+        )
+        if buy_explicit_bps >= 10_000.0:
+            raise ValueError(
+                "Aggregate buy brokerage, fees and taxes must be below 10,000 bps."
+            )
+        if sell_explicit_bps >= 10_000.0:
+            raise ValueError(
+                "Aggregate sell brokerage, fees and taxes must be below 10,000 bps."
+            )
         object.__setattr__(
             self,
-            "minimum_commission",
+            "minimum_brokerage",
             _finite(
-                "minimum_commission",
-                self.minimum_commission,
+                "minimum_brokerage",
+                self.minimum_brokerage,
                 minimum=0.0,
             ),
         )
@@ -507,6 +538,9 @@ class TransactionCostConfig:
             raise ValueError(
                 "Cost schedules must have unique increasing effective_from dates."
             )
+        names = tuple(value.name for value in schedules)
+        if len(names) != len(set(names)):
+            raise ValueError("Cost schedule names must be unique.")
         for previous, current in zip(schedules, schedules[1:], strict=False):
             if previous.effective_to is None:
                 raise ValueError("Only the final cost schedule may be open-ended.")
@@ -564,12 +598,18 @@ class TradingConstraintConfig:
 
 @dataclass(frozen=True, slots=True)
 class ExitPolicyConfig:
-    """Initially supported horizon-matched exit behavior."""
+    """Fixed-horizon baseline with independently optional exit overlays."""
 
     policy: ExitPolicy = "fixed_horizon"
     exit_timing: ExitTiming = "holding_period_close"
     count_tradable_sessions_only: bool = True
-    allow_early_exit: bool = False
+    trigger_price_column: str = FINAL
+    profit_target_return: float | None = None
+    stop_loss_return: float | None = None
+    trailing_stop_drawdown: float | None = None
+    maximum_holding_sessions: int | None = None
+    rank_replacement_max_rank: int | None = None
+    rank_replacement_requires_candidate: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -590,12 +630,73 @@ class ExitPolicyConfig:
             raise TypeError("count_tradable_sessions_only must be boolean.")
         if not self.count_tradable_sessions_only:
             raise ValueError("Fixed-horizon exits must count tradable sessions only.")
-        if not isinstance(self.allow_early_exit, bool):
-            raise TypeError("allow_early_exit must be boolean.")
-        if self.allow_early_exit:
-            raise ValueError(
-                "Early exits are not supported by the fixed-horizon baseline."
+        trigger_column = _nonblank(
+            "trigger_price_column",
+            self.trigger_price_column,
+        )
+        if trigger_column not in (CLOSE, FINAL):
+            raise ValueError("trigger_price_column must be Close or Final.")
+        object.__setattr__(self, "trigger_price_column", trigger_column)
+        for name in (
+            "profit_target_return",
+            "stop_loss_return",
+            "trailing_stop_drawdown",
+        ):
+            raw = getattr(self, name)
+            if raw is None:
+                continue
+            maximum = None if name == "profit_target_return" else 1.0
+            value = _finite(
+                name,
+                raw,
+                minimum=0.0,
+                maximum=maximum,
+                minimum_inclusive=False,
             )
+            object.__setattr__(self, name, value)
+        for name in ("maximum_holding_sessions", "rank_replacement_max_rank"):
+            raw = getattr(self, name)
+            if raw is not None:
+                object.__setattr__(self, name, _integer(name, raw))
+        if not isinstance(self.rank_replacement_requires_candidate, bool):
+            raise TypeError("rank_replacement_requires_candidate must be boolean.")
+        if (
+            self.rank_replacement_max_rank is None
+            and not self.rank_replacement_requires_candidate
+        ):
+            raise ValueError(
+                "rank_replacement_requires_candidate is only meaningful when rank "
+                "replacement is enabled."
+            )
+
+    @property
+    def allow_early_exit(self) -> bool:
+        """Return whether any optional overlay can exit before the horizon."""
+        return any(
+            value is not None
+            for value in (
+                self.profit_target_return,
+                self.stop_loss_return,
+                self.trailing_stop_drawdown,
+                self.maximum_holding_sessions,
+                self.rank_replacement_max_rank,
+            )
+        )
+
+    @property
+    def enabled_policies(self) -> tuple[str, ...]:
+        """Return deterministic policy names represented by this configuration."""
+        names = ["fixed_horizon"]
+        for name, value in (
+            ("profit_target", self.profit_target_return),
+            ("stop_loss", self.stop_loss_return),
+            ("trailing_stop", self.trailing_stop_drawdown),
+            ("maximum_holding", self.maximum_holding_sessions),
+            ("rank_replacement", self.rank_replacement_max_rank),
+        ):
+            if value is not None:
+                names.append(name)
+        return tuple(names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,6 +707,10 @@ class BenchmarkConfig:
     price_column: str = FINAL
     rebalance_daily: bool = True
     include_transaction_costs: bool = False
+    base_value: float = 1.0
+    membership_lag_sessions: int = 1
+    minimum_constituents: int = 1
+    missing_price_policy: BenchmarkMissingPricePolicy = "carry_last_price"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -626,6 +731,38 @@ class BenchmarkConfig:
                 raise TypeError(f"{name} must be boolean.")
         if self.kind == "equal_weight_universe" and not self.rebalance_daily:
             raise ValueError("The initial equal-weight benchmark must rebalance daily.")
+        if self.include_transaction_costs:
+            raise ValueError("Benchmark transaction costs are not implemented yet.")
+        object.__setattr__(
+            self,
+            "base_value",
+            _finite(
+                "base_value",
+                self.base_value,
+                minimum=0.0,
+                minimum_inclusive=False,
+            ),
+        )
+        lag = _integer("membership_lag_sessions", self.membership_lag_sessions)
+        if lag != 1:
+            raise ValueError(
+                "Point-in-time benchmark membership requires a one-session lag."
+            )
+        object.__setattr__(self, "membership_lag_sessions", lag)
+        object.__setattr__(
+            self,
+            "minimum_constituents",
+            _integer("minimum_constituents", self.minimum_constituents),
+        )
+        object.__setattr__(
+            self,
+            "missing_price_policy",
+            _choice(
+                "missing_price_policy",
+                self.missing_price_policy,
+                ("carry_last_price",),
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,6 +927,7 @@ __all__ = [
     "BacktestMetricsConfig",
     "BenchmarkConfig",
     "BenchmarkKind",
+    "BenchmarkMissingPricePolicy",
     "CohortAllocationPolicy",
     "CorporateActionPolicy",
     "EntryPolicy",

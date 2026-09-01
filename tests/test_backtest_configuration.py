@@ -110,6 +110,11 @@ def test_configuration_is_immutable_and_deterministic() -> None:
         lambda: ExitPolicyConfig(policy="rank_replacement"),  # type: ignore[arg-type]
         lambda: ExitPolicyConfig(allow_early_exit=True),
         lambda: BenchmarkConfig(price_column="Open"),
+        lambda: BenchmarkConfig(include_transaction_costs=True),
+        lambda: BenchmarkConfig(base_value=0.0),
+        lambda: BenchmarkConfig(membership_lag_sessions=2),
+        lambda: BenchmarkConfig(minimum_constituents=0),
+        lambda: BenchmarkConfig(missing_price_policy="drop"),
         lambda: BacktestMetricsConfig(annualization_policy="fixed_252"),
     ),
 )
@@ -136,6 +141,46 @@ def test_transaction_cost_schedules_are_temporal_and_non_overlapping() -> None:
     assert config.schedules[0].effective_from.isoformat() == "2020-01-01T00:00:00"
     assert config.schedules[-1].effective_to is None
     assert config.schedules[-1].sell_tax_bps == 50.0
+    assert config.schedules[-1].buy_tax_bps == 0.0
+    assert config.schedules[-1].buy_slippage_bps == 10.0
+    assert config.schedules[-1].sell_slippage_bps == 10.0
+
+
+def test_exit_overlays_are_independent_and_configuration_driven() -> None:
+    config = ExitPolicyConfig(
+        profit_target_return=0.10,
+        stop_loss_return=0.05,
+        trailing_stop_drawdown=0.08,
+        maximum_holding_sessions=20,
+        rank_replacement_max_rank=10,
+    )
+
+    assert config.allow_early_exit is True
+    assert config.enabled_policies == (
+        "fixed_horizon",
+        "profit_target",
+        "stop_loss",
+        "trailing_stop",
+        "maximum_holding",
+        "rank_replacement",
+    )
+
+
+@pytest.mark.parametrize(
+    "factory",
+    (
+        lambda: ExitPolicyConfig(profit_target_return=0.0),
+        lambda: ExitPolicyConfig(stop_loss_return=1.1),
+        lambda: ExitPolicyConfig(trailing_stop_drawdown=-0.1),
+        lambda: ExitPolicyConfig(maximum_holding_sessions=0),
+        lambda: ExitPolicyConfig(rank_replacement_max_rank=0),
+        lambda: ExitPolicyConfig(trigger_price_column="Open"),
+        lambda: ExitPolicyConfig(rank_replacement_requires_candidate=False),
+    ),
+)
+def test_exit_overlay_configuration_rejects_invalid_values(factory) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        factory()
 
 
 @pytest.mark.parametrize(
@@ -166,6 +211,26 @@ def test_transaction_cost_configuration_rejects_invalid_intervals(
 ) -> None:
     with pytest.raises(ValueError):
         TransactionCostConfig(schedules=schedules)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    (
+        lambda: TransactionCostSchedule(buy_slippage_bps=10_000.0),
+        lambda: TransactionCostSchedule(sell_slippage_bps=10_000.0),
+        lambda: TransactionCostSchedule(
+            buy_brokerage_bps=5_000.0,
+            buy_exchange_fee_bps=5_000.0,
+        ),
+        lambda: TransactionCostSchedule(
+            sell_brokerage_bps=5_000.0,
+            sell_tax_bps=5_000.0,
+        ),
+    ),
+)
+def test_transaction_cost_schedule_rejects_impossible_rates(factory) -> None:
+    with pytest.raises(ValueError):
+        factory()
 
 
 def test_top_level_configuration_enforces_nested_consistency() -> None:

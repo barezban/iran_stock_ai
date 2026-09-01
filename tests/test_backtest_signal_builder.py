@@ -12,6 +12,8 @@ from config.constants import TARGET_RELEVANCE
 from src.backtest import (
     CREATED_AFTER_CLOSE,
     EARLIEST_EXECUTION_DATE,
+    ExecutionModel,
+    EventDrivenPortfolioSimulator,
     FORECAST_SCORE,
     FORECAST_UNCERTAINTY,
     HAS_CORPORATE_ACTION,
@@ -22,6 +24,7 @@ from src.backtest import (
     IS_SUSPENDED,
     IS_TRADABLE,
     LOWER_PRICE_LIMIT,
+    LiquidityConfig,
     MARKET_PANEL_COLUMNS,
     ORDER_INTENT_COLUMNS,
     PASS_DRAWDOWN_SAFETY,
@@ -34,9 +37,16 @@ from src.backtest import (
     SELECTION_RANK,
     UPPER_PRICE_LIMIT,
     BacktestConfig,
+    BacktestAnalyticsEngine,
+    BacktestArtifactPayloads,
+    BacktestCoordinator,
+    BacktestInputBundle,
     BacktestKey,
+    BacktestMetricsConfig,
     BacktestMarketPanel,
     BacktestSignalPanel,
+    BacktestRunReference,
+    BenchmarkEngine,
     DailySignalSummary,
     MarketDataReport,
     SignalBuilder,
@@ -52,7 +62,9 @@ from src.backtest import (
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError, DataValidationError
+from src.core.provenance import configuration_fingerprint
 from src.evaluation import AcceptanceStatus, EvaluationRunReference
+from src.evaluation import DiagnosticContextFrame
 from src.models import ModelFamily, ModelKey, ModelStage
 from src.models.predictions import PredictionPartition
 from src.targets import TargetConfig, TargetNameSchema
@@ -244,6 +256,61 @@ def _signal_panel(
     )
 
 
+def _two_date_signal_panel() -> BacktestSignalPanel:
+    base = _signal_panel()
+    second = base.values.copy(deep=True)
+    second["Date"] = pd.Timestamp("2025-01-03")
+    values = pd.concat((base.values, second), ignore_index=True).sort_values(
+        ["Date", "Symbol"],
+        ignore_index=True,
+    )
+    coverage = tuple(
+        replace(
+            value,
+            rows=len(values),
+            dates=2,
+            end_date=pd.Timestamp("2025-01-03"),
+            prediction_fingerprint=_digest(
+                f"two-date-{value.key.data_fingerprint}"
+            ),
+        )
+        for value in base.report.model_coverage
+    )
+    report = replace(
+        base.report,
+        model_coverage=coverage,
+        rows=len(values),
+        dates=2,
+        end_date=pd.Timestamp("2025-01-03"),
+        output_fingerprint=fingerprint(values),
+    )
+    return replace(base, values=values, report=report)
+
+
+def _mutate_market_after(
+    market: BacktestMarketPanel,
+    cutoff: pd.Timestamp,
+) -> BacktestMarketPanel:
+    values = market.values.copy(deep=True)
+    mask = values["Date"].gt(cutoff)
+    for name in (
+        "Open",
+        "High",
+        "Low",
+        "Close",
+        "Final",
+        LOWER_PRICE_LIMIT,
+        UPPER_PRICE_LIMIT,
+    ):
+        values.loc[mask, name] *= 2.0
+    values.loc[mask, "Value"] *= 2.0
+    report = replace(
+        market.report,
+        output_fingerprint=fingerprint(values),
+    )
+    return replace(market, values=values, report=report)
+
+
 def _market_panel(
     key: BacktestKey,
     *,
@@ -344,6 +411,319 @@ def test_builder_selects_top_10_filters_stage_a_and_emits_top_3() -> None:
     assert result.candidates.loc[0, FORECAST_SCORE] == pytest.approx(
         0.06 / (0.08 + 1e-8)
     )
+
+
+def test_selected_signal_orders_integrate_with_sized_entry_execution() -> None:
+    config = replace(
+        _config(),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+    )
+    signals = _signal_panel()
+    market = _market_panel(signals.key)
+    built = SignalBuilder(config).build(signals, market)
+    quantities = {
+        str(order_id): 10.0 for order_id in built.orders["OrderId"]
+    }
+
+    result = ExecutionModel(config).execute_signal_entries(
+        built,
+        market,
+        quantities,
+    )
+
+    assert result.report.order_count == 3
+    assert result.report.filled_orders == 3
+    assert tuple(fill.order.symbol for fill in result.fills) == ("A", "G", "H")
+
+
+def test_event_simulator_supports_overlapping_cohorts_and_is_future_causal() -> None:
+    config = replace(
+        _config(),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+    )
+    signal_panel = _two_date_signal_panel()
+    market = _market_panel(
+        signal_panel.key,
+        sessions=tuple(
+            pd.date_range("2025-01-02", periods=9, freq="D").strftime("%Y-%m-%d")
+        ),
+    )
+    built = SignalBuilder(config).build(signal_panel, market)
+
+    baseline = EventDrivenPortfolioSimulator(config).simulate(built, market)
+
+    assert tuple(value.snapshot_date for value in baseline.snapshots) == tuple(
+        market.calendar.sessions
+    )
+    overlap = next(
+        value
+        for value in baseline.snapshots
+        if value.snapshot_date == pd.Timestamp("2025-01-04")
+    )
+    assert len(overlap.positions) == 6
+    assert len({value.cohort_id for value in overlap.positions}) == 2
+    assert tuple(value.event_date for value in baseline.ledger_events) == tuple(
+        sorted(value.event_date for value in baseline.ledger_events)
+    )
+    assert all(
+        attempt.execution_date >= order.earliest_execution_date
+        for order in baseline.orders
+        for attempt in baseline.attempts
+        if attempt.order_id == order.order_id
+    )
+
+    cutoff = pd.Timestamp("2025-01-06")
+    mutated = EventDrivenPortfolioSimulator(config).simulate(
+        built,
+        _mutate_market_after(market, cutoff),
+    )
+    assert tuple(
+        value.data_fingerprint
+        for value in baseline.orders
+        if value.created_date <= cutoff
+    ) == tuple(
+        value.data_fingerprint
+        for value in mutated.orders
+        if value.created_date <= cutoff
+    )
+    assert tuple(
+        value.data_fingerprint
+        for value in baseline.snapshots
+        if value.snapshot_date <= cutoff
+    ) == tuple(
+        value.data_fingerprint
+        for value in mutated.snapshots
+        if value.snapshot_date <= cutoff
+    )
+
+
+def test_backtest_analytics_cover_portfolio_trade_execution_capacity_and_slices() -> None:
+    config = replace(
+        _config(),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+        metrics=BacktestMetricsConfig(minimum_sessions=2),
+    )
+    signal_panel = _two_date_signal_panel()
+    market = _market_panel(
+        signal_panel.key,
+        sessions=tuple(
+            pd.date_range("2025-01-02", periods=9, freq="D").strftime("%Y-%m-%d")
+        ),
+    )
+    signals = SignalBuilder(config).build(signal_panel, market)
+    simulation = EventDrivenPortfolioSimulator(config).simulate(signals, market)
+    benchmark = BenchmarkEngine(config).build(market)
+    context_values = market.values.loc[:, ("Date", "Symbol", SECTOR)].copy()
+    context_values["MarketRegime"] = context_values["Date"].map(
+        lambda value: "Bull" if value <= pd.Timestamp("2025-01-06") else "Bear"
+    )
+    context_values = context_values.loc[
+        :, ("Date", "Symbol", "MarketRegime", SECTOR)
+    ]
+    context = DiagnosticContextFrame(
+        values=context_values,
+        regime_column="MarketRegime",
+        sector_column=SECTOR,
+        source_reference=_reference(
+            ArtifactStage.FEATURES,
+            "market_context",
+            "analytics-context",
+        ),
+    )
+
+    result = BacktestAnalyticsEngine(config).evaluate(
+        simulation,
+        benchmark,
+        market,
+        context,
+    )
+
+    assert result.metrics.portfolio.sessions == 9
+    assert result.metrics.trades.closed_trades == 6
+    assert result.metrics.execution.orders == len(simulation.orders)
+    assert result.metrics.execution.quantity_fill_rate is not None
+    assert result.metrics.capacity.maximum_volume_participation is not None
+    assert len(result.metrics.daily) == 9
+    assert len(result.metrics.trade_records) == 6
+    assert set(result.diagnostics.regime["Regime"]) == {"Bear", "Bull"}
+    assert result.diagnostics.sector[SECTOR].tolist() == ["Sector"]
+    assert result.diagnostics.sector["ClosedTrades"].iloc[0] == 6
+
+    payloads = BacktestArtifactPayloads.from_results(simulation, result)
+    assert len(payloads.daily_portfolio) == 9
+    assert len(payloads.orders) == len(simulation.orders)
+    assert len(payloads.fills) == len(simulation.fills)
+    assert len(payloads.trades) == 6
+    assert len(payloads.payload_fingerprints) == 8
+
+
+def test_backtest_coordinator_runs_complete_workflow_and_releases_memory() -> None:
+    config = replace(
+        _config(),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+        metrics=BacktestMetricsConfig(minimum_sessions=2),
+    )
+    signal_panel = _two_date_signal_panel()
+    market = _market_panel(
+        signal_panel.key,
+        sessions=tuple(
+            pd.date_range("2025-01-02", periods=9, freq="D").strftime("%Y-%m-%d")
+        ),
+    )
+    context_reference = _reference(
+        ArtifactStage.FEATURES,
+        "market_context",
+        "coordinator-context",
+    )
+    context_values = market.values.loc[:, ("Date", "Symbol")].copy()
+    context_values["MarketRegime"] = "Bull"
+    context = DiagnosticContextFrame(
+        values=context_values,
+        regime_column="MarketRegime",
+        source_reference=context_reference,
+    )
+    inputs = BacktestInputBundle(
+        key=signal_panel.key,
+        evaluation_reference=signal_panel.evaluation_reference,
+        processed_market_references=market.source_references,
+        diagnostic_context_reference=context_reference,
+        configuration_fingerprint=configuration_fingerprint(config),
+    )
+    events: list[str] = []
+    releases: list[str] = []
+    coordinator_config = config
+
+    class SignalReader:
+        config = coordinator_config
+
+        def read(self, received):
+            assert received == inputs
+            events.append("signal_input")
+            return signal_panel
+
+    class MarketReader:
+        config = coordinator_config
+        calendar = market.calendar
+
+        def read(self, received):
+            assert received == inputs
+            events.append("market_input")
+            return market
+
+    class Builder:
+        config = coordinator_config
+        engine = SignalBuilder(config)
+
+        def build(self, signals, market_panel):
+            events.append("signal_build")
+            return self.engine.build(signals, market_panel)
+
+    class Benchmark:
+        config = coordinator_config
+        engine = BenchmarkEngine(config)
+
+        def build_from_inputs(self, market_panel, received):
+            events.append("benchmark")
+            return self.engine.build_from_inputs(market_panel, received)
+
+    class ContextLoader:
+        def load(self, reference, *, regime_column, sector_column=None):
+            assert reference == context_reference
+            assert regime_column == "MarketRegime"
+            assert sector_column is None
+            events.append("context")
+            return context
+
+    class Simulator:
+        config = coordinator_config
+        engine = EventDrivenPortfolioSimulator(config)
+
+        def simulate(self, signals, market_panel, **kwargs):
+            events.append("simulation")
+            return self.engine.simulate(signals, market_panel, **kwargs)
+
+    class Analytics:
+        config = coordinator_config
+        engine = BacktestAnalyticsEngine(config)
+
+        def evaluate(self, simulation, benchmark, market_panel, diagnostic_context):
+            events.append("analytics")
+            return self.engine.evaluate(
+                simulation,
+                benchmark,
+                market_panel,
+                diagnostic_context,
+            )
+
+    class Writer:
+        def publish(self, received, simulation, analytics, *, code_version):
+            assert received == inputs
+            assert code_version == "coordinator-v1"
+            assert analytics.metrics.simulation_fingerprint == simulation.data_fingerprint
+            events.append("persistence")
+            return BacktestRunReference(
+                received.key,
+                _reference(
+                    ArtifactStage.BACKTEST,
+                    received.key.artifact_name,
+                    "coordinator-backtest",
+                ),
+                _digest("coordinator-run"),
+            )
+
+    coordinator = BacktestCoordinator(
+        market.calendar,
+        config,
+        signal_reader=SignalReader(),
+        market_reader=MarketReader(),
+        signal_builder=Builder(),
+        benchmark_engine=Benchmark(),
+        context_loader=ContextLoader(),
+        simulator=Simulator(),
+        analytics_engine=Analytics(),
+        artifact_writer=Writer(),
+        memory_releaser=lambda: releases.append("released"),
+    )
+
+    reference = coordinator.run(inputs, code_version="coordinator-v1")
+
+    assert reference.key == inputs.key
+    assert events == [
+        "signal_input",
+        "market_input",
+        "signal_build",
+        "benchmark",
+        "context",
+        "simulation",
+        "analytics",
+        "persistence",
+    ]
+    assert releases == ["released"]
+    assert coordinator.last_summary is not None
+    assert coordinator.last_summary.reference == reference
+    assert coordinator.last_summary.sessions == 9
+    assert coordinator.last_summary.selected_entry_orders == 6
+    assert coordinator.last_summary.closed_trades == 6
 
 
 def test_builder_records_each_individual_risk_filter_decision() -> None:

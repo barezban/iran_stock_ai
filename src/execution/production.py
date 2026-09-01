@@ -22,6 +22,15 @@ from typing import Literal, TypeVar
 
 from config.paths import DEFAULT_PATHS, Paths
 from config.settings import DEFAULT_SETTINGS, Settings
+from src.backtest import (
+    BacktestConfig,
+    BacktestCoordinator,
+    BacktestInputBundle,
+    BacktestKey,
+    BacktestRunReference,
+    TradingSessionCalendar,
+    backtest_implementation_fingerprint,
+)
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
 from src.core.provenance import configuration_fingerprint
@@ -101,6 +110,7 @@ ProductionStageName = Literal[
     "dataset_building",
     "model_training",
     "model_evaluation",
+    "portfolio_backtesting",
 ]
 
 PRODUCTION_STAGE_ORDER: tuple[ProductionStageName, ...] = (
@@ -115,6 +125,10 @@ PRODUCTION_STAGE_ORDER: tuple[ProductionStageName, ...] = (
     "model_training",
     "model_evaluation",
 )
+PRODUCTION_OPTIONAL_STAGE_ORDER: tuple[ProductionStageName, ...] = (
+    "portfolio_backtesting",
+)
+_ALL_PRODUCTION_STAGES = (*PRODUCTION_STAGE_ORDER, *PRODUCTION_OPTIONAL_STAGE_ORDER)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +139,7 @@ class ProductionStageReport:
     duration_seconds: float
 
     def __post_init__(self) -> None:
-        if self.name not in PRODUCTION_STAGE_ORDER:
+        if self.name not in _ALL_PRODUCTION_STAGES:
             raise ValueError(f"Unsupported production stage: {self.name!r}.")
         if self.duration_seconds < 0.0:
             raise ValueError("duration_seconds cannot be negative.")
@@ -149,10 +163,15 @@ class ProductionExecutionReport:
     datasets: tuple[ModelDatasetBuildReport, ...]
     model_training: UnifiedModelTrainingRun
     model_evaluation: EvaluationRunReference
+    portfolio_backtests: tuple[BacktestRunReference, ...] = ()
 
     def __post_init__(self) -> None:
         stages = tuple(self.stages)
-        if tuple(value.name for value in stages) != PRODUCTION_STAGE_ORDER:
+        backtests = tuple(self.portfolio_backtests)
+        expected_stages = PRODUCTION_STAGE_ORDER + (
+            PRODUCTION_OPTIONAL_STAGE_ORDER if backtests else ()
+        )
+        if tuple(value.name for value in stages) != expected_stages:
             raise ValueError("Production stages must be complete and ordered.")
         if self.duration_seconds < sum(value.duration_seconds for value in stages):
             raise ValueError("Total duration cannot be shorter than its stages.")
@@ -161,10 +180,20 @@ class ProductionExecutionReport:
             self, "supervised_selection", tuple(self.supervised_selection)
         )
         object.__setattr__(self, "datasets", tuple(self.datasets))
+        object.__setattr__(self, "portfolio_backtests", backtests)
         if not isinstance(self.model_training, UnifiedModelTrainingRun):
             raise TypeError("model_training must be UnifiedModelTrainingRun.")
         if not isinstance(self.model_evaluation, EvaluationRunReference):
             raise TypeError("model_evaluation must be EvaluationRunReference.")
+        if any(not isinstance(value, BacktestRunReference) for value in backtests):
+            raise TypeError(
+                "portfolio_backtests must contain BacktestRunReference values."
+            )
+        horizons = tuple(value.key.horizon for value in backtests)
+        if len(horizons) != len(set(horizons)) or tuple(sorted(horizons)) != horizons:
+            raise ValueError(
+                "portfolio_backtests must have unique increasing horizons."
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +210,9 @@ class ProductionExecutionResult:
     model_training: UnifiedModelTrainingRun
     evaluation_reference: EvaluationRunReference
     report: ProductionExecutionReport
+    backtest_references: Mapping[int, BacktestRunReference] = field(
+        default_factory=dict
+    )
     model_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
     prediction_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
 
@@ -191,6 +223,7 @@ class ProductionExecutionResult:
         features = dict(self.per_symbol_feature_artifacts)
         selections = dict(self.selection_artifacts)
         datasets = dict(self.dataset_artifacts)
+        backtests = dict(self.backtest_references)
         if not isinstance(self.model_training, UnifiedModelTrainingRun):
             raise TypeError("model_training must be UnifiedModelTrainingRun.")
         if not isinstance(self.evaluation_reference, EvaluationRunReference):
@@ -205,6 +238,19 @@ class ProductionExecutionResult:
             raise ValueError(
                 "Production result and report must reference the same evaluation run."
             )
+        if tuple(backtests.values()) != self.report.portfolio_backtests:
+            raise ValueError(
+                "Production result and report must reference the same backtests."
+            )
+        if tuple(backtests) != tuple(sorted(backtests)) or any(
+            not isinstance(horizon, int)
+            or isinstance(horizon, bool)
+            or horizon <= 0
+            or not isinstance(reference, BacktestRunReference)
+            or reference.key.horizon != horizon
+            for horizon, reference in backtests.items()
+        ):
+            raise ValueError("backtest_references contain invalid horizon lineage.")
         if not processed or tuple(processed) != tuple(features):
             raise ValueError(
                 "Processed and per-symbol feature universes must be non-empty and aligned."
@@ -219,6 +265,7 @@ class ProductionExecutionResult:
         )
         object.__setattr__(self, "selection_artifacts", MappingProxyType(selections))
         object.__setattr__(self, "dataset_artifacts", MappingProxyType(datasets))
+        object.__setattr__(self, "backtest_references", MappingProxyType(backtests))
         trained = self.model_training.references
         trained_dataset_keys = {value.key.dataset_key for value in trained}
         if trained_dataset_keys != set(datasets):
@@ -301,6 +348,11 @@ class ProductionExecutionCoordinator:
         evaluation_config: EvaluationConfig | None = None,
         model_evaluation: ModelEvaluationCoordinator | None = None,
         evaluation_code_version: str | None = None,
+        backtest_calendar: TradingSessionCalendar | None = None,
+        backtest_config: BacktestConfig | None = None,
+        portfolio_backtesting: BacktestCoordinator | None = None,
+        backtest_benchmark_reference: ArtifactReference | None = None,
+        backtest_code_version: str | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
@@ -420,6 +472,71 @@ class ProductionExecutionCoordinator:
             if evaluation_code_version is not None
             else evaluation_implementation_fingerprint()
         )
+        if backtest_calendar is not None and not isinstance(
+            backtest_calendar,
+            TradingSessionCalendar,
+        ):
+            raise TypeError(
+                "backtest_calendar must be TradingSessionCalendar or None."
+            )
+        inferred_backtest_config = getattr(portfolio_backtesting, "config", None)
+        self.backtest_config = backtest_config or (
+            inferred_backtest_config
+            if isinstance(inferred_backtest_config, BacktestConfig)
+            else BacktestConfig.from_settings(settings)
+        )
+        if not isinstance(self.backtest_config, BacktestConfig):
+            raise TypeError("backtest_config must be BacktestConfig.")
+        if portfolio_backtesting is None:
+            self.portfolio_backtesting = (
+                None
+                if backtest_calendar is None
+                else BacktestCoordinator(
+                    backtest_calendar,
+                    self.backtest_config,
+                    paths,
+                )
+            )
+        else:
+            self.portfolio_backtesting = portfolio_backtesting
+            coordinator_calendar = getattr(portfolio_backtesting, "calendar", None)
+            if (
+                backtest_calendar is not None
+                and coordinator_calendar != backtest_calendar
+            ):
+                raise ValueError(
+                    "Injected backtest coordinator and calendar differ."
+                )
+        if backtest_config is not None and self.portfolio_backtesting is None:
+            raise ValueError(
+                "backtest_config requires a calendar or backtest coordinator."
+            )
+        if backtest_benchmark_reference is not None and not isinstance(
+            backtest_benchmark_reference,
+            ArtifactReference,
+        ):
+            raise TypeError(
+                "backtest_benchmark_reference must be ArtifactReference or None."
+            )
+        self.backtest_benchmark_reference = backtest_benchmark_reference
+        explicit_benchmark = self.backtest_config.benchmark.kind == "explicit_artifact"
+        if explicit_benchmark != (backtest_benchmark_reference is not None):
+            raise ValueError(
+                "Explicit backtest benchmark configuration and artifact reference "
+                "must be supplied together."
+            )
+        if backtest_code_version is not None and (
+            not isinstance(backtest_code_version, str)
+            or not backtest_code_version.strip()
+        ):
+            raise ValueError(
+                "backtest_code_version must be a non-blank string or None."
+            )
+        self.backtest_code_version = (
+            backtest_code_version.strip()
+            if backtest_code_version is not None
+            else backtest_implementation_fingerprint()
+        )
         self.logger = logger or logging.getLogger(__name__)
         self._validate_dependencies()
         self._run_lock = Lock()
@@ -515,6 +632,19 @@ class ProductionExecutionCoordinator:
                 ),
                 stage_reports,
             )
+            backtest_references: Mapping[int, BacktestRunReference] = {}
+            if self.portfolio_backtesting is not None:
+                backtest_references = self._stage(
+                    "portfolio_backtesting",
+                    partial(
+                        self._backtest_models,
+                        evaluation_reference,
+                        preprocessed.artifacts,
+                        cross_report.output_reference,
+                        trained_models,
+                    ),
+                    stage_reports,
+                )
 
             result = ProductionExecutionResult(
                 run_id=fingerprint(
@@ -541,6 +671,10 @@ class ProductionExecutionCoordinator:
                         "model_evaluation": (
                             evaluation_reference.evaluation_fingerprint
                         ),
+                        "portfolio_backtests": tuple(
+                            backtest_references[horizon].backtest_fingerprint
+                            for horizon in sorted(backtest_references)
+                        ),
                     }
                 ),
                 processed_artifacts=preprocessed.artifacts,
@@ -551,6 +685,7 @@ class ProductionExecutionCoordinator:
                 dataset_artifacts=datasets.artifacts,
                 model_training=trained_models,
                 evaluation_reference=evaluation_reference,
+                backtest_references=backtest_references,
                 report=ProductionExecutionReport(
                     stages=tuple(stage_reports),
                     duration_seconds=perf_counter() - started,
@@ -569,21 +704,82 @@ class ProductionExecutionCoordinator:
                     datasets=datasets.reports,
                     model_training=trained_models,
                     model_evaluation=evaluation_reference,
+                    portfolio_backtests=tuple(
+                        backtest_references[horizon]
+                        for horizon in sorted(backtest_references)
+                    ),
                 ),
             )
             self.last_result = result
             self.logger.info(
                 "Production execution %s published %d models, predictions, and "
-                "evaluation %s in %.3fs.",
+                "evaluation %s and %d backtests in %.3fs.",
                 result.run_id[:12],
                 len(result.model_references),
                 result.evaluation_reference.evaluation_fingerprint[:12],
+                len(result.backtest_references),
                 result.report.duration_seconds,
             )
             del planning, plans, selected, datasets, trained_models
             return result
         finally:
             self._run_lock.release()
+
+    def _backtest_models(
+        self,
+        evaluation_reference: EvaluationRunReference,
+        processed_references: Mapping[str, ArtifactReference],
+        diagnostic_context_reference: ArtifactReference,
+        training_run: UnifiedModelTrainingRun,
+    ) -> Mapping[int, BacktestRunReference]:
+        """Backtest every configured horizon using only explicit run lineage."""
+        coordinator = self.portfolio_backtesting
+        if coordinator is None:
+            raise RuntimeError("Portfolio backtesting is not enabled.")
+        references: dict[int, BacktestRunReference] = {}
+        for horizon in self.backtest_config.horizons:
+            folds = tuple(
+                sorted(
+                    {
+                        value.key.fold_id
+                        for value in training_run.references
+                        if value.key.horizon == horizon
+                    }
+                )
+            )
+            if not folds:
+                raise RuntimeError(
+                    f"No trained model folds cover backtest horizon {horizon}."
+                )
+            key = BacktestKey(
+                strategy_name=self.backtest_config.strategy_name,
+                horizon=horizon,
+                partition=self.backtest_config.partition,
+                fold_ids=folds,
+            )
+            inputs = BacktestInputBundle(
+                key=key,
+                evaluation_reference=evaluation_reference,
+                processed_market_references=processed_references,
+                diagnostic_context_reference=diagnostic_context_reference,
+                benchmark_reference=self.backtest_benchmark_reference,
+                configuration_fingerprint=configuration_fingerprint(
+                    self.backtest_config
+                ),
+            )
+            reference = coordinator.run(
+                inputs,
+                code_version=self.backtest_code_version,
+            )
+            if (
+                not isinstance(reference, BacktestRunReference)
+                or reference.key != key
+            ):
+                raise RuntimeError(
+                    "Backtest coordinator returned disconnected horizon lineage."
+                )
+            references[horizon] = reference
+        return MappingProxyType(references)
 
     def _build_walk_forward_plans(
         self,
@@ -764,6 +960,11 @@ class ProductionExecutionCoordinator:
             self.model_input,
             self.model_training,
             self.model_evaluation,
+            *(
+                ()
+                if self.portfolio_backtesting is None
+                else (self.portfolio_backtesting,)
+            ),
         )
         for dependency in dependencies:
             dependency_paths = getattr(dependency, "paths", None)
@@ -810,6 +1011,18 @@ class ProductionExecutionCoordinator:
             raise ValueError(
                 "The model evaluator must use the production evaluation configuration."
             )
+        if self.portfolio_backtesting is not None:
+            if getattr(self.portfolio_backtesting, "config", None) != self.backtest_config:
+                raise ValueError(
+                    "The backtest coordinator must use the production backtest "
+                    "configuration."
+                )
+            if self.backtest_config.horizons != self.settings.forecast_horizons:
+                raise ValueError(
+                    "Backtest and production forecast horizons must match exactly."
+                )
+            if not callable(getattr(self.portfolio_backtesting, "run", None)):
+                raise TypeError("Backtest coordinator must provide run().")
         for dependency, method in (
             (self.model_input, "inspect_all"),
             (self.model_router, "route"),

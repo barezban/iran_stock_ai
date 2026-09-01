@@ -401,6 +401,10 @@ class BacktestMarketDataReader:
             raise DataValidationError(
                 f"Processed OHLCV/Value fields for {symbol!r} must be finite."
             )
+        if (frame.loc[:, MARKET_ACTIVITY_COLUMNS] < 0.0).any().any():
+            raise DataValidationError(
+                f"Processed Volume/Value fields for {symbol!r} cannot be negative."
+            )
         for name in MARKET_STATUS_COLUMNS:
             if (
                 not pd.api.types.is_bool_dtype(frame[name].dtype)

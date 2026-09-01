@@ -9,6 +9,7 @@ import pytest
 
 from config.paths import Paths
 from config.settings import Settings
+from src.backtest import BacktestConfig, BacktestRunReference
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.dataset_builder import ModelDatasetKey
 from src.evaluation import (
@@ -18,6 +19,7 @@ from src.evaluation import (
     EvaluationRunReference,
 )
 from src.execution import (
+    PRODUCTION_OPTIONAL_STAGE_ORDER,
     PRODUCTION_STAGE_ORDER,
     ProductionExecutionCoordinator,
     ProductionExecutionError,
@@ -59,6 +61,7 @@ def _coordinator(
     ingestion_failure: bool = False,
     model_failure: bool = False,
     evaluation_failure: bool = False,
+    backtesting: bool = False,
 ):
     paths = Paths(project_root=tmp_path)
     settings = Settings(
@@ -332,6 +335,33 @@ def _coordinator(
 
     model_evaluation.run = evaluate_models
 
+    portfolio_backtesting = None
+    backtest_config = None
+    if backtesting:
+        backtest_config = BacktestConfig.from_settings(settings)
+        portfolio_backtesting = _Dependency(paths, calls)
+        portfolio_backtesting.config = backtest_config
+
+        def run_backtest(inputs, *, code_version):
+            calls.append("portfolio_backtesting")
+            assert inputs.evaluation_reference == evaluation_reference
+            assert inputs.processed_market_references == {"A": processed}
+            assert inputs.diagnostic_context_reference == cross
+            assert inputs.key.horizon == 5
+            assert inputs.key.fold_ids == (0,)
+            assert isinstance(code_version, str) and code_version
+            return BacktestRunReference(
+                inputs.key,
+                _reference(
+                    ArtifactStage.BACKTEST,
+                    inputs.key.artifact_name,
+                    "2",
+                ),
+                "3" * 64,
+            )
+
+        portfolio_backtesting.run = run_backtest
+
     coordinator = ProductionExecutionCoordinator(
         paths=paths,
         settings=settings,
@@ -353,6 +383,8 @@ def _coordinator(
         model_training=model_training,
         evaluation_config=evaluation_config,
         model_evaluation=model_evaluation,
+        backtest_config=backtest_config,
+        portfolio_backtesting=portfolio_backtesting,
     )
     return (
         coordinator,
@@ -423,6 +455,24 @@ def test_production_coordinator_stops_at_first_failed_stage(tmp_path) -> None:
     assert captured.value.completed_stages == ()
     assert calls == ["ingestion"]
     assert coordinator.last_result is None
+
+
+def test_production_coordinator_optionally_appends_portfolio_backtesting(
+    tmp_path,
+) -> None:
+    coordinator, calls, *_references = _coordinator(tmp_path, backtesting=True)
+
+    result = coordinator.run()
+
+    assert tuple(value.name for value in result.report.stages) == (
+        *PRODUCTION_STAGE_ORDER,
+        *PRODUCTION_OPTIONAL_STAGE_ORDER,
+    )
+    assert calls[-2:] == ["model_evaluation", "portfolio_backtesting"]
+    assert tuple(result.backtest_references) == (5,)
+    assert result.report.portfolio_backtests == tuple(
+        result.backtest_references.values()
+    )
 
 
 def test_production_coordinator_reports_model_training_failure(tmp_path) -> None:

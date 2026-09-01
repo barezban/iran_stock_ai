@@ -1,6 +1,7 @@
 """Production execution APIs."""
 
 from .production import (
+    PRODUCTION_OPTIONAL_STAGE_ORDER,
     PRODUCTION_STAGE_ORDER,
     ProductionExecutionCoordinator,
     ProductionExecutionError,
@@ -11,6 +12,7 @@ from .production import (
 )
 
 __all__ = [
+    "PRODUCTION_OPTIONAL_STAGE_ORDER",
     "PRODUCTION_STAGE_ORDER",
     "ProductionExecutionCoordinator",
     "ProductionExecutionError",
