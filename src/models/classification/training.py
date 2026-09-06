@@ -16,6 +16,7 @@ from src.dataset_builder import ModelDatasetArtifactReader, TargetFoldDataset
 
 if TYPE_CHECKING:
     from ..predictions import PredictionArtifactEngine
+    from ..search import TemporalSearchResult
 
 from ..configuration import ClassifierModelConfig, ModelTrainingConfig
 from ..contracts import ModelFamily, ModelStage, ModelTrainingPlan, ModelTrainingSpec
@@ -70,6 +71,7 @@ class BinaryClassifierTrainer:
         code_version: str,
         dataset: TargetFoldDataset | None = None,
         estimator_parameters: Mapping[str, object] | None = None,
+        search_result: TemporalSearchResult | None = None,
     ) -> ClassifierModelTrainingResult:
         """Use validation for early stopping/calibration and test only for metrics."""
         self._validate_specification(specification)
@@ -157,6 +159,7 @@ class BinaryClassifierTrainer:
                     "application/json",
                 ),
             ),
+            search_result=search_result,
         )
         report = ClassifierTrainingReport(
             key=specification.key,

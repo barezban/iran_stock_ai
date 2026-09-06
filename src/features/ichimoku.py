@@ -32,7 +32,7 @@ Iterations
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -76,6 +76,7 @@ class IchimokuConfig:
     dtype: str | None = None
     float_dtype: str = "float32"
     int_dtype: str = "int8"
+    _legacy_unprefixed_output: bool = field(init=False, repr=False)
 
     strict_range_validation: bool = False
     feature_prefix: str = "ICH"
@@ -114,6 +115,7 @@ class IchimokuConfig:
 
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "_legacy_unprefixed_output", self.dtype is not None)
         dtype = self.float_dtype if self.dtype is None else self.dtype
         object.__setattr__(self, "dtype", dtype)
         object.__setattr__(self, "float_dtype", dtype)
@@ -369,7 +371,14 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         data = self._intelligence_features(data)
 
-        return self.finalize_frame(data, source_columns)
+        data = self.finalize_frame(data, source_columns)
+        # ``dtype`` is the legacy direct-call contract, whose public column
+        # names predate family prefixes. Keep that narrow compatibility alias
+        # without changing the established default ICH_* feature set.
+        prefixed_tenkan = self._feature_column_name("TenkanDistance")
+        if self._config._legacy_unprefixed_output and prefixed_tenkan in data:
+            data["TenkanDistance"] = data[prefixed_tenkan]
+        return data
 
     ###############################################################################
     # Validation

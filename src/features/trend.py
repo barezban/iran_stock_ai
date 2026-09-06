@@ -737,7 +737,8 @@ class TrendFeatures(BaseFeatureGenerator):
             # ------------------------------------------------------
 
             endpoint_slope = pd.Series(
-                2.0 * quad * (window - 1) + linear
+                2.0 * quad * (window - 1) + linear,
+                index=df.index,
             )
 
             self._add_feature(
@@ -763,7 +764,7 @@ class TrendFeatures(BaseFeatureGenerator):
             # d²y/dx² = 2a
             # ------------------------------------------------------
 
-            acceleration = pd.Series(2.0 * quad)
+            acceleration = pd.Series(2.0 * quad, index=df.index)
 
             self._add_feature(
                 df,

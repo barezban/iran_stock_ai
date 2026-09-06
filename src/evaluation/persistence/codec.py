@@ -250,6 +250,7 @@ def _trained_to_dict(value: TrainedModelReference) -> JsonObject:
         "report_fingerprint": value.report_fingerprint,
         "estimator_parameters_fingerprint": value.estimator_parameters_fingerprint,
         "search_result_fingerprint": value.search_result_fingerprint,
+        "training_evidence_fingerprint": value.training_evidence_fingerprint,
         "data_fingerprint": value.data_fingerprint,
     }
 
@@ -266,6 +267,11 @@ def _trained_from_dict(value: Mapping[str, object]) -> TrainedModelReference:
             None
             if value.get("search_result_fingerprint") is None
             else str(value["search_result_fingerprint"])
+        ),
+        training_evidence_fingerprint=(
+            None
+            if value.get("training_evidence_fingerprint") is None
+            else str(value["training_evidence_fingerprint"])
         ),
     )
     if value.get("data_fingerprint") != result.data_fingerprint:

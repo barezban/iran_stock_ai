@@ -58,6 +58,13 @@ class SwingStructureConfig:
     range_pattern_windows: tuple[int, ...] = (4, 7)
     double_pattern_tolerance: float = 0.02
 
+    # Advanced features parameters
+    amplitude_atr_window: int = 14
+    swing_frequency_windows: tuple[int, ...] = (10, 20)
+    trendline_swing_count: int = 3
+    acceleration_short_swings: int = 3
+    acceleration_long_swings: int = 5
+
     def __post_init__(self) -> None:
         validate_common_config(self)
         if not isinstance(self.strict_range_validation, bool):
@@ -195,6 +202,12 @@ class SwingStructureFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._swing_features(data, external_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._swing_advanced_features(data, external_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._swing_intelligence(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -502,6 +515,17 @@ class SwingStructureFeatures(BaseFeatureGenerator):
                 valid_range=(0, 1),
             )
 
+            # Preserve the configurable-prefix API used by early pipelines;
+            # the canonical SS_* schema intentionally uses PivotHigh/PivotLow.
+            if self._config.feature_prefix != "SS":
+                self._add_feature(
+                    df,
+                    "SwingHigh",
+                    self._available_flag(pivot_high, pivot_available),
+                    postfix=str(window),
+                    valid_range=(0, 1),
+                )
+
             self._add_feature(
                 df,
                 "PivotLow",
@@ -509,6 +533,15 @@ class SwingStructureFeatures(BaseFeatureGenerator):
                 postfix=str(window),
                 valid_range=(0, 1),
             )
+
+            if self._config.feature_prefix != "SS":
+                self._add_feature(
+                    df,
+                    "SwingLow",
+                    self._available_flag(pivot_low, pivot_available),
+                    postfix=str(window),
+                    valid_range=(0, 1),
+                )
 
             self._add_feature(
                 df,
@@ -524,6 +557,20 @@ class SwingStructureFeatures(BaseFeatureGenerator):
                 self._available_flag(low_breakdown, trailing_boundary_available),
                 postfix=str(window),
                 valid_range=(0, 1),
+            )
+
+            self._add_feature(
+                df,
+                "PivotHighPrice",
+                detected_pivot_high,
+                postfix=str(window)
+            )
+
+            self._add_feature(
+                df,
+                "PivotLowPrice",
+                detected_pivot_low,
+                postfix=str(window)
             )
 
             # ------------------------------------------------------
@@ -1105,4 +1152,362 @@ class SwingStructureFeatures(BaseFeatureGenerator):
             valid_range=(0, 1),
         )
 
+        return df
+
+    def _swing_advanced_features(
+        self,
+        df: pd.DataFrame,
+        cache: SharedFeatureCache
+    ) -> pd.DataFrame:
+        """
+        Generate advanced swing structure features:
+            - SwingAmplitudeATR: average swing amplitude normalized by ATR.
+            - SwingFrequency: number of swing points in rolling windows.
+            - SwingTrendlineBreak: break of trendline through recent swing highs/lows.
+            - SwingSlopeAcceleration: slope difference between short/long swing sequences.
+            - SwingSymmetryRatio: last up‑swing vs down‑swing height ratio.
+        """
+        config = self._config
+        primary_window = config.swing_windows[0]
+
+        # 1. Compute ATR if not already available (self-contained)
+        atr_window = config.amplitude_atr_window
+        atr = cache.true_range.ewm(alpha=1.0 / atr_window, adjust=False).mean()
+        atr_safe = atr.abs() + EPS
+
+        # 2. Get confirmed swing flags and prices for the primary window
+        swing_high = self._get_feature(
+            df, "PivotHigh", postfix=str(primary_window)
+        ).astype(bool)
+        swing_low = self._get_feature(
+            df, "PivotLow", postfix=str(primary_window)
+        ).astype(bool)
+        high_price = self._get_feature(
+            df, "PivotHighPrice", postfix=str(primary_window)
+        )
+        low_price = self._get_feature(df, "PivotLowPrice", postfix=str(primary_window))
+
+        # Helper to get last N swing points (price, index)
+        def last_swings(flag_series, price_series, count):
+            """Return list of (index, price) for the last `count` True events."""
+            indices = flag_series.index[flag_series].tolist()
+            if len(indices) < count:
+                return []
+            # Get the last `count` indices and their corresponding prices
+            selected = indices[-count:]
+            return [(idx, price_series.loc[idx]) for idx in selected]
+
+        # 3. SwingAmplitudeATR
+        # We'll compute amplitude for each swing pair (up and down) and average over the last N swings.
+        # We need to detect swing sequences: up swing = low to high, down swing = high to low.
+        # We'll collect all swing points in chronological order, then compute heights.
+        # Iterate through flags to build sequence of (type, index, price)
+        # We can do a single pass over the DataFrame.
+        # Simpler: use the flags to get indices and prices, then sort.
+        high_indices = df.index[swing_high].tolist()
+        low_indices = df.index[swing_low].tolist()
+        # Combine into list of (index, type, price)
+        events = []
+        for idx in high_indices:
+            events.append((idx, "high", high_price.loc[idx]))
+        for idx in low_indices:
+            events.append((idx, "low", low_price.loc[idx]))
+        events.sort(key=lambda x: x[0])  # sort by index
+
+        # Build sequence of swings: from low to high (up) and high to low (down)
+        # We'll store amplitudes of up and down swings separately
+        up_amplitudes = []
+        down_amplitudes = []
+        if len(events) >= 2:
+            # We need alternating types. If first is high, we discard until we get a low.
+            # But simpler: we can extract consecutive pairs.
+            for i in range(len(events) - 1):
+                if events[i][1] == "low" and events[i + 1][1] == "high":
+                    up_amp = events[i + 1][2] - events[i][2]
+                    up_amplitudes.append(up_amp)
+                elif events[i][1] == "high" and events[i + 1][1] == "low":
+                    down_amp = events[i][2] - events[i + 1][2]
+                    down_amplitudes.append(down_amp)
+
+        # Average amplitude of last N swings (both up and down combined, or separately)
+        # We'll use all swings: combine up and down, take average of last N.
+        all_amps = up_amplitudes + down_amplitudes
+        # We need to keep order; but we just want average of last N.
+        if all_amps:
+            avg_amp = np.mean(
+                all_amps[-config.trendline_swing_count :]
+            )  # using trendline_swing_count as proxy
+        else:
+            avg_amp = np.nan
+        amplitude_atr = avg_amp / atr_safe
+        self._add_feature(
+            df,
+            "SwingAmplitudeATR",
+            amplitude_atr,
+            postfix=str(primary_window),
+            valid_range=(0.0, None),
+        )
+
+        # 4. SwingFrequency: count of swing points in rolling time windows
+        swing_event = (swing_high | swing_low).astype(np.float64)
+        for window in config.swing_frequency_windows:
+            freq = swing_event.rolling(window, min_periods=1).sum()
+            self._add_feature(
+                df, "SwingFrequency", freq, postfix=str(window)
+            )
+
+        # 5. SwingTrendlineBreak: linear trendline through last N swing highs/lows
+        # For bullish break: close above descending trendline through swing highs.
+        # For bearish break: close below ascending trendline through swing lows.
+        # We'll use the last config.trendline_swing_count swings of each type.
+
+        # we can implement inside a for loop over rows, but we'll write a helper that uses a rolling apply?
+        # Given time, we can implement a simplified version using a loop over rows (not vectorized, but acceptable).
+        # We'll compute for each row by looking back at swing points.
+
+        # We'll implement using a loop to avoid complexity, but we can also cache the list of swing points.
+        # Given the number of rows (e.g., 1000-5000), it's fine.
+        # We'll compute two series: bullish_trendline_break and bearish_trendline_break.
+
+        # We'll store in lists and then create series.
+        bullish_break = np.full(len(df), np.nan, dtype=np.float64)
+        bearish_break = np.full(len(df), np.nan, dtype=np.float64)
+
+        # Get arrays for speed
+        close = cache.close.to_numpy()
+        high_price_arr = high_price.to_numpy()
+        low_price_arr = low_price.to_numpy()
+        swing_high_arr = swing_high.to_numpy()
+        swing_low_arr = swing_low.to_numpy()
+
+        # We need to collect swing points up to current row.
+        # We'll iterate over rows (i from 0 to len-1)
+        high_indices = []
+        high_prices = []
+        low_indices = []
+        low_prices = []
+        for i in range(len(df)):
+            # Update swing points if current row is a swing
+            if swing_high_arr[i]:
+                high_indices.append(i)
+                high_prices.append(high_price_arr[i])
+            if swing_low_arr[i]:
+                low_indices.append(i)
+                low_prices.append(low_price_arr[i])
+
+            # Keep only last N
+            if len(high_indices) > config.trendline_swing_count:
+                high_indices = high_indices[-config.trendline_swing_count :]
+                high_prices = high_prices[-config.trendline_swing_count :]
+            if len(low_indices) > config.trendline_swing_count:
+                low_indices = low_indices[-config.trendline_swing_count :]
+                low_prices = low_prices[-config.trendline_swing_count :]
+
+            # Compute bullish break if enough high points
+            if len(high_indices) >= 2:
+                x = np.array(high_indices)
+                y = np.array(high_prices)
+                # Fit line
+                A = np.vstack([x, np.ones(len(x))]).T
+                slope, intercept = np.linalg.lstsq(A, y, rcond=None)[0]
+                projected = slope * i + intercept
+                if close[i] > projected:
+                    bullish_break[i] = 1.0
+                else:
+                    bullish_break[i] = 0.0
+
+            # Compute bearish break if enough low points
+            if len(low_indices) >= 2:
+                x = np.array(low_indices)
+                y = np.array(low_prices)
+                A = np.vstack([x, np.ones(len(x))]).T
+                slope, intercept = np.linalg.lstsq(A, y, rcond=None)[0]
+                projected = slope * i + intercept
+                if close[i] < projected:
+                    bearish_break[i] = 1.0
+                else:
+                    bearish_break[i] = 0.0
+
+        self._add_feature(
+            df,
+            "BullishTrendlineBreak",
+            pd.Series(bullish_break, index=df.index),
+            valid_range=(0, 1),
+        )
+        self._add_feature(
+            df,
+            "BearishTrendlineBreak",
+            pd.Series(bearish_break, index=df.index),
+            valid_range=(0, 1),
+        )
+
+        # 6. SwingSlopeAcceleration: compare slope of short vs long swing sequences
+        # Use regression on last N swing highs (and lows) for short and long windows.
+        # We'll compute slope for each type and window.
+        for swing_type, price_series, flag_series in [
+            ("high", high_price, swing_high),
+            ("low", low_price, swing_low),
+        ]:
+            # For each row, we need to compute slope of last n swings.
+            # We'll use a similar rolling approach: maintain list of recent swing indices and prices.
+            # To avoid excessive recomputation, we can compute slopes using formula for linear regression given points.
+            # We'll loop over rows again.
+            short_n = config.acceleration_short_swings
+            long_n = config.acceleration_long_swings
+            slope_short = np.full(len(df), np.nan, dtype=np.float64)
+            slope_long = np.full(len(df), np.nan, dtype=np.float64)
+            # We'll maintain rolling lists for each type
+            indices_list = []
+            prices_list = []
+            for i in range(len(df)):
+                if flag_series.iloc[i]:
+                    indices_list.append(i)
+                    prices_list.append(price_series.iloc[i])
+                    if len(indices_list) > long_n:
+                        indices_list.pop(0)
+                        prices_list.pop(0)
+                # For short slope
+                if len(indices_list) >= short_n:
+                    x = np.array(indices_list[-short_n:])
+                    y = np.array(prices_list[-short_n:])
+                    A = np.vstack([x, np.ones(len(x))]).T
+                    slope, _ = np.linalg.lstsq(A, y, rcond=None)[0]
+                    slope_short[i] = slope
+                if len(indices_list) >= long_n:
+                    x = np.array(indices_list[-long_n:])
+                    y = np.array(prices_list[-long_n:])
+                    A = np.vstack([x, np.ones(len(x))]).T
+                    slope, _ = np.linalg.lstsq(A, y, rcond=None)[0]
+                    slope_long[i] = slope
+            accel = slope_short - slope_long
+            self._add_feature(
+                df,
+                f"Swing{swing_type.capitalize()}SlopeAcceleration",
+                pd.Series(accel, index=df.index),
+                postfix=f"{short_n}_{long_n}",
+            )
+
+        # 7. SwingSymmetryRatio: ratio of last up-swing height to last down-swing height
+        # We need the last completed up and down swings.
+        # Using events list built earlier, we can extract the last up and down.
+        # We'll compute for each row by scanning events up to that row.
+        # We'll produce a single ratio series.
+        symmetry_ratio = np.full(len(df), np.nan, dtype=np.float64)
+        # We'll iterate over rows again, maintaining last up and down amplitudes.
+        # We'll store amplitudes as we go.
+        # We can use the events list; but we need to recompute for each row.
+        # We'll do it in one pass: when we see a low-high pair, we record up amplitude; high-low pair for down.
+        # We'll keep the latest up and down amplitudes.
+        # Then at each row, if both are available, compute ratio.
+        # We'll keep last_up_amp and last_down_amp.
+        last_up_amp = np.nan
+        last_down_amp = np.nan
+        # We need to know the sequence: we can look at events as they appear.
+        # We'll store a list of swing points in order with type.
+        swing_points = []  # list of (type, price)
+        for i in range(len(df)):
+            if swing_high_arr[i]:
+                # If there is a previous low, we have an up swing
+                if swing_points and swing_points[-1][0] == "low":
+                    last_up_amp = high_price_arr[i] - swing_points[-1][1]
+                swing_points.append(("high", high_price_arr[i]))
+            if swing_low_arr[i]:
+                # If there is a previous high, we have a down swing
+                if swing_points and swing_points[-1][0] == "high":
+                    last_down_amp = swing_points[-1][1] - low_price_arr[i]
+                swing_points.append(("low", low_price_arr[i]))
+            # Keep only last few to avoid memory issues (but not necessary)
+            if len(swing_points) > 100:
+                swing_points = swing_points[-50:]
+
+            # Compute ratio if both available and last_down_amp > 0
+            if (
+                not np.isnan(last_up_amp)
+                and not np.isnan(last_down_amp)
+                and last_down_amp > 0
+            ):
+                symmetry_ratio[i] = last_up_amp / last_down_amp
+            else:
+                symmetry_ratio[i] = np.nan
+
+        self._add_feature(
+            df,
+            "SwingSymmetryRatio",
+            pd.Series(symmetry_ratio, index=df.index),
+            valid_range=(0.0, None),
+        )
+
+        return df
+
+    def _swing_intelligence(
+            self,
+            df: pd.DataFrame
+    ) -> pd.DataFrame:
+        """
+        Generate a composite swing-structure signal score.
+
+        The score combines:
+            - Net break of structure strength (bullish - bearish)
+            - Recent swing direction weighted by swing recency
+            - Net rejection strength (support vs resistance)
+            - Structural persistence (fraction of bullish vs bearish structure)
+
+        Returns:
+            pd.DataFrame: df with added 'SwingSignalScore' column.
+        """
+        # Retrieve required features
+        bullish_bos = self._get_feature(df, "BullishBOSStrength").astype(np.float64)
+        bearish_bos = self._get_feature(df, "BearishBOSStrength").astype(np.float64)
+        recent_dir = self._get_feature(df, "RecentSwingDirection").astype(np.float64)
+        rel_age = self._get_feature(df, "RelativeSwingAge").astype(np.float64)
+        low_rej = self._get_feature(df, "SwingLowRejectionStrength").astype(np.float64)
+        high_rej = self._get_feature(df, "SwingHighRejectionStrength").astype(
+            np.float64
+        )
+        structure_state = self._get_feature(df, "StructureState").astype(np.float64)
+
+        # 1. Net break of structure
+        bos_net = bullish_bos - bearish_bos
+
+        # 2. Recent swing score: direction * (1 - abs(rel_age))? Actually we want to weight by recency:
+        # If one swing is much more recent, abs(rel_age) is large, so multiply by that.
+        recent_swing_score = recent_dir * abs(rel_age)
+
+        # 3. Net rejection
+        rejection_net = low_rej - high_rej
+
+        # 4. Structural persistence: fraction of bullish vs bearish states over last 5 bars
+        # We compute rolling mean of structure_state > 0 and < 0
+        window = 5
+        bullish_struct = (structure_state > 0).astype(np.float64)
+        bearish_struct = (structure_state < 0).astype(np.float64)
+        bullish_frac = bullish_struct.rolling(window, min_periods=window).mean()
+        bearish_frac = bearish_struct.rolling(window, min_periods=window).mean()
+        structural_persist = bullish_frac - bearish_frac
+
+        # Combine components with weights
+        signal = (
+            0.30 * bos_net
+            + 0.25 * recent_swing_score
+            + 0.25 * rejection_net
+            + 0.20 * structural_persist
+        )
+
+        # Bound to [-1, 1] using tanh
+        signal = np.tanh(signal)
+        signal = pd.Series(signal, index=df.index, dtype=np.float64)
+
+        # Only keep where all required components are available
+        required = pd.concat(
+            [bos_net, recent_swing_score, rejection_net, structural_persist], axis=1
+        )
+        signal = signal.where(required.notna().all(axis=1))
+
+        self._add_feature(
+            df=df,
+            name="SwingSignalScore",
+            values=signal,
+            normalized=True,
+            valid_range=(-1.0, 1.0),
+        )
         return df

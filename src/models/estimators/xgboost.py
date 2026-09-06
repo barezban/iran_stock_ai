@@ -21,11 +21,17 @@ from src.core.cache import fingerprint
 from src.core.exceptions import ModelTrainingError
 from src.core.types import PathLikeValue
 
-from ..contracts import ModelBackend, ModelFamily, ModelKey, ModelStage
+from ..contracts import (
+    ModelBackend,
+    ModelFamily,
+    ModelIdentity,
+    ModelKey,
+    ModelStage,
+)
 from .base import EstimatorFitReport
 
 
-XGBOOST_ADAPTER_FORMAT_VERSION = "2"
+XGBOOST_ADAPTER_FORMAT_VERSION = "3"
 _METADATA_ATTRIBUTE = "iran_stock_ai_adapter_metadata"
 _SUPPORTED_SUFFIXES = frozenset({".json", ".ubj"})
 
@@ -76,11 +82,11 @@ class XGBoostEstimatorAdapter(
 
     def __init__(
         self,
-        model_key: ModelKey,
+        model_key: ModelIdentity,
         parameters: Mapping[str, object],
     ) -> None:
-        if not isinstance(model_key, ModelKey):
-            raise TypeError("model_key must be ModelKey.")
+        if not isinstance(model_key, ModelIdentity):
+            raise TypeError("model_key must satisfy the model identity contract.")
         if model_key.backend is not ModelBackend.XGBOOST:
             raise ValueError("XGBoostEstimatorAdapter requires the xgboost backend.")
         if not isinstance(parameters, Mapping) or not parameters:
@@ -333,16 +339,7 @@ class XGBoostEstimatorAdapter(
                 raise ValueError(
                     "Native model was written by a different adapter class."
                 )
-            key_payload = metadata["model_key"]
-            key = ModelKey(
-                stage=ModelStage(key_payload["stage"]),
-                family=ModelFamily(key_payload["family"]),
-                target_name=key_payload["target_name"],
-                horizon=int(key_payload["horizon"]),
-                fold_id=int(key_payload["fold_id"]),
-                backend=ModelBackend(key_payload["backend"]),
-                quantiles=tuple(key_payload["quantiles"]),
-            )
+            key = cls._model_key_from_payload(metadata["model_key"])
             instance = cls._from_persisted_metadata(
                 key,
                 metadata["parameters"],
@@ -371,15 +368,7 @@ class XGBoostEstimatorAdapter(
         return {
             "format_version": XGBOOST_ADAPTER_FORMAT_VERSION,
             "adapter_class": f"{type(self).__module__}.{type(self).__qualname__}",
-            "model_key": {
-                "stage": self.model_key.stage.value,
-                "family": self.model_key.family.value,
-                "target_name": self.model_key.target_name,
-                "horizon": self.model_key.horizon,
-                "fold_id": self.model_key.fold_id,
-                "backend": self.model_key.backend.value,
-                "quantiles": list(self.model_key.quantiles),
-            },
+            "model_key": self._model_key_payload(self.model_key),
             "parameters": _json_value(self.parameters),
             "adapter_state": _json_value(self._adapter_state()),
             "feature_columns": list(self._feature_columns),
@@ -411,7 +400,7 @@ class XGBoostEstimatorAdapter(
         }
         if set(value) != required:
             raise ValueError("Adapter metadata fields are incomplete or unknown.")
-        if value["format_version"] != XGBOOST_ADAPTER_FORMAT_VERSION:
+        if value["format_version"] not in {"2", XGBOOST_ADAPTER_FORMAT_VERSION}:
             raise ValueError("Adapter metadata format is unsupported.")
 
     def _adapter_state(self) -> Mapping[str, object]:
@@ -421,7 +410,7 @@ class XGBoostEstimatorAdapter(
     @classmethod
     def _from_persisted_metadata(
         cls,
-        key: ModelKey,
+        key: ModelIdentity,
         parameters: Mapping[str, object],
         adapter_state: object,
     ) -> Self:
@@ -429,6 +418,56 @@ class XGBoostEstimatorAdapter(
         if adapter_state != {}:
             raise ValueError("Base XGBoost adapter state must be empty.")
         return cls(key, parameters)
+
+    @staticmethod
+    def _model_key_payload(value: ModelIdentity) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "scope": "fold" if isinstance(value, ModelKey) else "production",
+            "stage": value.stage.value,
+            "family": value.family.value,
+            "target_name": value.target_name,
+            "horizon": value.horizon,
+            "backend": value.backend.value,
+            "quantiles": list(value.quantiles),
+        }
+        if isinstance(value, ModelKey):
+            payload["fold_id"] = value.fold_id
+        return payload
+
+    @staticmethod
+    def _model_key_from_payload(value: object) -> ModelIdentity:
+        if not isinstance(value, dict):
+            raise ValueError("Native model key metadata must be an object.")
+        try:
+            scope = str(value.get("scope", "fold"))
+            family = ModelFamily(str(value["family"]))
+            target_name = str(value["target_name"])
+            horizon = int(value["horizon"])
+            backend = ModelBackend(str(value["backend"]))
+            quantiles = tuple(float(item) for item in value["quantiles"])
+            if scope == "fold":
+                return ModelKey(
+                    stage=ModelStage(str(value["stage"])),
+                    family=family,
+                    target_name=target_name,
+                    horizon=horizon,
+                    fold_id=int(value["fold_id"]),
+                    backend=backend,
+                    quantiles=quantiles,
+                )
+            if scope == "production":
+                from src.models.contracts import ProductionModelKey
+
+                return ProductionModelKey(
+                    family=family,
+                    target_name=target_name,
+                    horizon=horizon,
+                    backend=backend,
+                    quantiles=quantiles,
+                )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Native model key metadata is invalid.") from error
+        raise ValueError("Native model identity scope is unsupported.")
 
     @staticmethod
     def _validated_features(

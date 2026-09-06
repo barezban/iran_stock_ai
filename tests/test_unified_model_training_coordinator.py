@@ -11,6 +11,7 @@ import pytest
 from config.paths import Paths
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.exceptions import ModelTrainingError
+from src.core.cache import fingerprint
 from src.core.provenance import configuration_fingerprint
 from src.models import (
     HyperparameterSearchConfig,
@@ -116,7 +117,9 @@ class _Trainer:
     def __init__(self, family: ModelFamily, *, emit_predictions: bool = True) -> None:
         self.family = family
         self.emit_predictions = emit_predictions
-        self.calls: list[tuple[ModelKey, object, dict[str, object]]] = []
+        self.calls: list[
+            tuple[ModelKey, object, dict[str, object], object | None]
+        ] = []
 
     def train(
         self,
@@ -125,10 +128,13 @@ class _Trainer:
         code_version: str,
         dataset: object,
         estimator_parameters: dict[str, object],
+        search_result: object | None = None,
     ) -> object:
         assert code_version == "test-v1"
         assert specification.key.family is self.family
-        self.calls.append((specification.key, dataset, estimator_parameters))
+        self.calls.append(
+            (specification.key, dataset, estimator_parameters, search_result)
+        )
         key = specification.key
         model = _reference(
             ArtifactStage.MODELS,
@@ -145,7 +151,18 @@ class _Trainer:
             else None
         )
         return SimpleNamespace(
-            artifact=SimpleNamespace(reference=model),
+            artifact=SimpleNamespace(
+                reference=model,
+                training_evidence=SimpleNamespace(
+                    data_fingerprint=_digest(f"evidence-{key.name}"),
+                    selected_parameters_fingerprint=fingerprint(
+                        estimator_parameters
+                    ),
+                    search_result_fingerprint=(
+                        getattr(search_result, "data_fingerprint", None)
+                    ),
+                ),
+            ),
             report=SimpleNamespace(
                 key=key,
                 data_fingerprint=_digest(f"report-{key.name}"),
@@ -202,6 +219,7 @@ def test_coordinator_trains_complete_plan_and_returns_only_references(tmp_path) 
     assert all(
         value.model_reference.stage is ArtifactStage.MODELS
         and value.prediction_reference.stage is ArtifactStage.PREDICTIONS
+        and value.training_evidence_fingerprint is not None
         for value in run.references
     )
     assert tuple(reference.key for reference in run.references) == tuple(
@@ -319,6 +337,9 @@ def test_coordinator_applies_temporal_search_to_every_job(tmp_path) -> None:
         for call in trainer.calls
     )
     assert all(value.search_result_fingerprint is not None for value in run.references)
+    assert all(
+        call[3] is not None for trainer in trainers for call in trainer.calls
+    )
 
 
 class _BarrierRankingTrainer(_Trainer):

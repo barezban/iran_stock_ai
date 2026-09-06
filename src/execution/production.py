@@ -50,7 +50,7 @@ from src.features import (
     DiskFeatureGenerationReport,
 )
 from src.features.disk_coordinator import GeneratorFactory
-from src.features.selection import (
+from src.feature_selection import (
     SupervisedSelectionReport,
     TwoStageFeatureSelectionCoordinator,
 )
@@ -125,6 +125,9 @@ PRODUCTION_STAGE_ORDER: tuple[ProductionStageName, ...] = (
     "model_training",
     "model_evaluation",
 )
+FOLD_MODEL_TRAINING_STAGE_ORDER: tuple[ProductionStageName, ...] = (
+    PRODUCTION_STAGE_ORDER[:-1]
+)
 PRODUCTION_OPTIONAL_STAGE_ORDER: tuple[ProductionStageName, ...] = (
     "portfolio_backtesting",
 )
@@ -143,6 +146,109 @@ class ProductionStageReport:
             raise ValueError(f"Unsupported production stage: {self.name!r}.")
         if self.duration_seconds < 0.0:
             raise ValueError("duration_seconds cannot be negative.")
+
+
+@dataclass(frozen=True, slots=True)
+class FoldModelTrainingReport:
+    """Lightweight audit for the raw-to-fold-model training graph."""
+
+    stages: tuple[ProductionStageReport, ...]
+    duration_seconds: float
+    ingestion: DirectoryLoadReport
+    preprocessing: UniversePreprocessingReport
+    per_symbol_features: DiskFeatureGenerationReport
+    cross_sectional_features: DiskCrossSectionalReport
+    target_generation: UniverseTargetReport
+    target_assembly: UniverseAssemblyReport
+    observation_join: FeatureTargetJoinReport
+    walk_forward: ExpandingWindowSplitReport
+    supervised_selection: tuple[SupervisedSelectionReport, ...]
+    datasets: tuple[ModelDatasetBuildReport, ...]
+    model_training: UnifiedModelTrainingRun
+
+    def __post_init__(self) -> None:
+        stages = tuple(self.stages)
+        if tuple(value.name for value in stages) != FOLD_MODEL_TRAINING_STAGE_ORDER:
+            raise ValueError("Fold-model training stages must be complete and ordered.")
+        if self.duration_seconds < sum(value.duration_seconds for value in stages):
+            raise ValueError("Total duration cannot be shorter than its stages.")
+        if not isinstance(self.model_training, UnifiedModelTrainingRun):
+            raise TypeError("model_training must be UnifiedModelTrainingRun.")
+        object.__setattr__(self, "stages", stages)
+        object.__setattr__(
+            self, "supervised_selection", tuple(self.supervised_selection)
+        )
+        object.__setattr__(self, "datasets", tuple(self.datasets))
+
+
+@dataclass(frozen=True, slots=True)
+class FoldModelTrainingResult:
+    """Immutable artifact graph produced before evaluation or backtesting."""
+
+    run_id: str
+    processed_artifacts: Mapping[str, ArtifactReference]
+    per_symbol_feature_artifacts: Mapping[str, ArtifactReference]
+    cross_sectional_reference: ArtifactReference
+    target_reference: TargetDatasetReference
+    selection_artifacts: Mapping[ModelDatasetKey, ArtifactReference]
+    dataset_artifacts: Mapping[ModelDatasetKey, ArtifactReference]
+    model_training: UnifiedModelTrainingRun
+    report: FoldModelTrainingReport
+    model_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
+    prediction_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_id, str) or len(self.run_id) != 64:
+            raise ValueError("run_id must be a SHA-256 fingerprint.")
+        processed = dict(self.processed_artifacts)
+        features = dict(self.per_symbol_feature_artifacts)
+        selections = dict(self.selection_artifacts)
+        datasets = dict(self.dataset_artifacts)
+        if not processed or tuple(processed) != tuple(features):
+            raise ValueError(
+                "Processed and per-symbol feature universes must be non-empty and aligned."
+            )
+        if not selections or not datasets or set(selections) != set(datasets):
+            raise ValueError(
+                "Selection and dataset artifact keys must be non-empty and identical."
+            )
+        if not isinstance(self.model_training, UnifiedModelTrainingRun):
+            raise TypeError("model_training must be UnifiedModelTrainingRun.")
+        if not isinstance(self.report, FoldModelTrainingReport):
+            raise TypeError("report must be FoldModelTrainingReport.")
+        if self.report.model_training != self.model_training:
+            raise ValueError(
+                "Fold-training result and report must reference the same training run."
+            )
+        trained = self.model_training.references
+        trained_dataset_keys = {value.key.dataset_key for value in trained}
+        if trained_dataset_keys != set(datasets):
+            raise ValueError(
+                "Model-training coverage must exactly match the model datasets."
+            )
+        for value in trained:
+            if value.dataset_reference != datasets[value.key.dataset_key]:
+                raise ValueError(
+                    "A trained model references a different production dataset."
+                )
+        object.__setattr__(self, "processed_artifacts", MappingProxyType(processed))
+        object.__setattr__(
+            self, "per_symbol_feature_artifacts", MappingProxyType(features)
+        )
+        object.__setattr__(self, "selection_artifacts", MappingProxyType(selections))
+        object.__setattr__(self, "dataset_artifacts", MappingProxyType(datasets))
+        object.__setattr__(
+            self,
+            "model_references",
+            MappingProxyType({value.key: value.model_reference for value in trained}),
+        )
+        object.__setattr__(
+            self,
+            "prediction_references",
+            MappingProxyType(
+                {value.key: value.prediction_reference for value in trained}
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,7 +646,34 @@ class ProductionExecutionCoordinator:
         self.logger = logger or logging.getLogger(__name__)
         self._validate_dependencies()
         self._run_lock = Lock()
+        self.last_training_result: FoldModelTrainingResult | None = None
         self.last_result: ProductionExecutionResult | None = None
+
+    def run_fold_training(
+        self,
+        raw_source: PathLikeValue | None = None,
+    ) -> FoldModelTrainingResult:
+        """Run the canonical graph through fold-model training only.
+
+        Evaluation, backtesting, production refitting, and registry promotion are
+        intentionally outside this entry point.
+        """
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("This production coordinator is already running.")
+        try:
+            self.last_result = None
+            self.last_training_result = None
+            result = self._execute_fold_training(raw_source)
+            self.last_training_result = result
+            self.logger.info(
+                "Fold-model training %s published %d models and predictions in %.3fs.",
+                result.run_id[:12],
+                len(result.model_references),
+                result.report.duration_seconds,
+            )
+            return result
+        finally:
+            self._run_lock.release()
 
     def run(
         self,
@@ -550,85 +683,19 @@ class ProductionExecutionCoordinator:
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("This production coordinator is already running.")
         started = perf_counter()
-        stage_reports: list[ProductionStageReport] = []
         try:
             self.last_result = None
-            loaded = self._stage(
-                "ingestion",
-                lambda: self._load_universe(raw_source),
-                stage_reports,
-            )
-            ingestion_report = loaded.report
-            preprocessed = self._stage(
-                "preprocessing",
-                partial(self._preprocess_universe, loaded),
-                stage_reports,
-            )
-            del loaded
-            processed_references = tuple(preprocessed.artifacts.values())
-
-            generated_features = self._stage(
-                "per_symbol_features",
-                lambda: self._generate_per_symbol_features(processed_references),
-                stage_reports,
-            )
-            feature_references = tuple(generated_features.artifacts.values())
-            cross_report = self._stage(
-                "cross_sectional_features",
-                lambda: self._generate_cross_sectional_features(feature_references),
-                stage_reports,
-            )
-            generated_targets, target_reference = self._stage(
-                "targets",
-                lambda: self._generate_targets(processed_references),
-                stage_reports,
-            )
-
-            planning = self._stage(
-                "walk_forward_planning",
-                lambda: self._build_walk_forward_plans(
-                    cross_report.output_reference,
-                    target_reference,
-                ),
-                stage_reports,
-            )
-            join_report, split_result = planning
-            plans = tuple(split_result.plans.values())
-            selected = self._stage(
-                "feature_selection",
-                partial(
-                    self.selection.run,
-                    plans=plans,
-                    feature_reference=cross_report.output_reference,
-                    target_reference=target_reference,
-                ),
-                stage_reports,
-            )
-            selection_artifacts = {
-                ModelDatasetKey(*key): value.write_result.schema.reference
-                for key, value in selected.supervised.items()
-            }
-            datasets = self._stage(
-                "dataset_building",
-                lambda: self.dataset_builder.build_all(
-                    tuple(
-                        selection_artifacts[key] for key in sorted(selection_artifacts)
-                    )
-                ),
-                stage_reports,
-            )
-            trained_models = self._stage(
-                "model_training",
-                partial(self._train_models, datasets.artifacts),
-                stage_reports,
-            )
+            self.last_training_result = None
+            training = self._execute_fold_training(raw_source, started=started)
+            self.last_training_result = training
+            stage_reports = list(training.report.stages)
             evaluation_reference = self._stage(
                 "model_evaluation",
                 partial(
                     self._evaluate_models,
-                    trained_models,
-                    target_reference,
-                    cross_report.output_reference,
+                    training.model_training,
+                    training.target_reference,
+                    training.cross_sectional_reference,
                 ),
                 stage_reports,
             )
@@ -639,9 +706,9 @@ class ProductionExecutionCoordinator:
                     partial(
                         self._backtest_models,
                         evaluation_reference,
-                        preprocessed.artifacts,
-                        cross_report.output_reference,
-                        trained_models,
+                        training.processed_artifacts,
+                        training.cross_sectional_reference,
+                        training.model_training,
                     ),
                     stage_reports,
                 )
@@ -651,23 +718,23 @@ class ProductionExecutionCoordinator:
                     {
                         "processed": tuple(
                             value.artifact_id
-                            for value in preprocessed.artifacts.values()
+                            for value in training.processed_artifacts.values()
                         ),
                         "features": tuple(
                             value.artifact_id
-                            for value in generated_features.artifacts.values()
+                            for value in training.per_symbol_feature_artifacts.values()
                         ),
-                        "cross_sectional": cross_report.output_reference.artifact_id,
-                        "targets": target_reference.dataset_id,
+                        "cross_sectional": training.cross_sectional_reference.artifact_id,
+                        "targets": training.target_reference.dataset_id,
                         "selections": tuple(
-                            selection_artifacts[key].artifact_id
-                            for key in sorted(selection_artifacts)
+                            training.selection_artifacts[key].artifact_id
+                            for key in sorted(training.selection_artifacts)
                         ),
                         "datasets": tuple(
-                            datasets.artifacts[key].artifact_id
-                            for key in sorted(datasets.artifacts)
+                            training.dataset_artifacts[key].artifact_id
+                            for key in sorted(training.dataset_artifacts)
                         ),
-                        "model_training": trained_models.data_fingerprint,
+                        "model_training": training.model_training.data_fingerprint,
                         "model_evaluation": (
                             evaluation_reference.evaluation_fingerprint
                         ),
@@ -677,32 +744,29 @@ class ProductionExecutionCoordinator:
                         ),
                     }
                 ),
-                processed_artifacts=preprocessed.artifacts,
-                per_symbol_feature_artifacts=generated_features.artifacts,
-                cross_sectional_reference=cross_report.output_reference,
-                target_reference=target_reference,
-                selection_artifacts=selection_artifacts,
-                dataset_artifacts=datasets.artifacts,
-                model_training=trained_models,
+                processed_artifacts=training.processed_artifacts,
+                per_symbol_feature_artifacts=training.per_symbol_feature_artifacts,
+                cross_sectional_reference=training.cross_sectional_reference,
+                target_reference=training.target_reference,
+                selection_artifacts=training.selection_artifacts,
+                dataset_artifacts=training.dataset_artifacts,
+                model_training=training.model_training,
                 evaluation_reference=evaluation_reference,
                 backtest_references=backtest_references,
                 report=ProductionExecutionReport(
                     stages=tuple(stage_reports),
                     duration_seconds=perf_counter() - started,
-                    ingestion=ingestion_report,
-                    preprocessing=preprocessed.report,
-                    per_symbol_features=generated_features.report,
-                    cross_sectional_features=cross_report,
-                    target_generation=generated_targets.generation_report,
-                    target_assembly=generated_targets.assembly_report,
-                    observation_join=join_report,
-                    walk_forward=split_result.report,
-                    supervised_selection=tuple(
-                        selected.supervised[key].report
-                        for key in sorted(selected.supervised)
-                    ),
-                    datasets=datasets.reports,
-                    model_training=trained_models,
+                    ingestion=training.report.ingestion,
+                    preprocessing=training.report.preprocessing,
+                    per_symbol_features=training.report.per_symbol_features,
+                    cross_sectional_features=training.report.cross_sectional_features,
+                    target_generation=training.report.target_generation,
+                    target_assembly=training.report.target_assembly,
+                    observation_join=training.report.observation_join,
+                    walk_forward=training.report.walk_forward,
+                    supervised_selection=training.report.supervised_selection,
+                    datasets=training.report.datasets,
+                    model_training=training.model_training,
                     model_evaluation=evaluation_reference,
                     portfolio_backtests=tuple(
                         backtest_references[horizon]
@@ -720,10 +784,135 @@ class ProductionExecutionCoordinator:
                 len(result.backtest_references),
                 result.report.duration_seconds,
             )
-            del planning, plans, selected, datasets, trained_models
             return result
         finally:
             self._run_lock.release()
+
+    def _execute_fold_training(
+        self,
+        raw_source: PathLikeValue | None,
+        *,
+        started: float | None = None,
+    ) -> FoldModelTrainingResult:
+        """Execute the shared nine-stage graph while the run lock is held."""
+        execution_started = perf_counter() if started is None else started
+        stage_reports: list[ProductionStageReport] = []
+        loaded = self._stage(
+            "ingestion",
+            lambda: self._load_universe(raw_source),
+            stage_reports,
+        )
+        ingestion_report = loaded.report
+        preprocessed = self._stage(
+            "preprocessing",
+            partial(self._preprocess_universe, loaded),
+            stage_reports,
+        )
+        del loaded
+        processed_references = tuple(preprocessed.artifacts.values())
+        generated_features = self._stage(
+            "per_symbol_features",
+            lambda: self._generate_per_symbol_features(processed_references),
+            stage_reports,
+        )
+        cross_report = self._stage(
+            "cross_sectional_features",
+            lambda: self._generate_cross_sectional_features(
+                tuple(generated_features.artifacts.values())
+            ),
+            stage_reports,
+        )
+        generated_targets, target_reference = self._stage(
+            "targets",
+            lambda: self._generate_targets(processed_references),
+            stage_reports,
+        )
+        join_report, split_result = self._stage(
+            "walk_forward_planning",
+            lambda: self._build_walk_forward_plans(
+                cross_report.output_reference,
+                target_reference,
+            ),
+            stage_reports,
+        )
+        plans = tuple(split_result.plans.values())
+        selected = self._stage(
+            "feature_selection",
+            partial(
+                self.selection.run,
+                plans=plans,
+                feature_reference=cross_report.output_reference,
+                target_reference=target_reference,
+            ),
+            stage_reports,
+        )
+        selection_artifacts = {
+            ModelDatasetKey(*key): value.write_result.schema.reference
+            for key, value in selected.supervised.items()
+        }
+        datasets = self._stage(
+            "dataset_building",
+            lambda: self.dataset_builder.build_all(
+                tuple(selection_artifacts[key] for key in sorted(selection_artifacts))
+            ),
+            stage_reports,
+        )
+        trained_models = self._stage(
+            "model_training",
+            partial(self._train_models, datasets.artifacts),
+            stage_reports,
+        )
+        result = FoldModelTrainingResult(
+            run_id=fingerprint(
+                {
+                    "processed": tuple(
+                        value.artifact_id for value in preprocessed.artifacts.values()
+                    ),
+                    "features": tuple(
+                        value.artifact_id
+                        for value in generated_features.artifacts.values()
+                    ),
+                    "cross_sectional": cross_report.output_reference.artifact_id,
+                    "targets": target_reference.dataset_id,
+                    "selections": tuple(
+                        selection_artifacts[key].artifact_id
+                        for key in sorted(selection_artifacts)
+                    ),
+                    "datasets": tuple(
+                        datasets.artifacts[key].artifact_id
+                        for key in sorted(datasets.artifacts)
+                    ),
+                    "model_training": trained_models.data_fingerprint,
+                }
+            ),
+            processed_artifacts=preprocessed.artifacts,
+            per_symbol_feature_artifacts=generated_features.artifacts,
+            cross_sectional_reference=cross_report.output_reference,
+            target_reference=target_reference,
+            selection_artifacts=selection_artifacts,
+            dataset_artifacts=datasets.artifacts,
+            model_training=trained_models,
+            report=FoldModelTrainingReport(
+                stages=tuple(stage_reports),
+                duration_seconds=perf_counter() - execution_started,
+                ingestion=ingestion_report,
+                preprocessing=preprocessed.report,
+                per_symbol_features=generated_features.report,
+                cross_sectional_features=cross_report,
+                target_generation=generated_targets.generation_report,
+                target_assembly=generated_targets.assembly_report,
+                observation_join=join_report,
+                walk_forward=split_result.report,
+                supervised_selection=tuple(
+                    selected.supervised[key].report
+                    for key in sorted(selected.supervised)
+                ),
+                datasets=datasets.reports,
+                model_training=trained_models,
+            ),
+        )
+        del plans, selected, datasets, trained_models
+        return result
 
     def _backtest_models(
         self,

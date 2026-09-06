@@ -52,6 +52,7 @@ class _ModelTrainer(Protocol):
         code_version: str,
         dataset: TargetFoldDataset | None = None,
         estimator_parameters: dict[str, object] | None = None,
+        search_result: TemporalSearchResult | None = None,
     ) -> _TrainingResult: ...
 
 
@@ -66,6 +67,7 @@ class TrainedModelReference:
     report_fingerprint: str
     estimator_parameters_fingerprint: str
     search_result_fingerprint: str | None = None
+    training_evidence_fingerprint: str | None = None
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -113,6 +115,13 @@ class TrainedModelReference:
             raise ValueError(
                 "search_result_fingerprint must be a SHA-256 fingerprint or None."
             )
+        if self.training_evidence_fingerprint is not None and (
+            not isinstance(self.training_evidence_fingerprint, str)
+            or not _SHA256.fullmatch(self.training_evidence_fingerprint)
+        ):
+            raise ValueError(
+                "training_evidence_fingerprint must be SHA-256 or None."
+            )
         object.__setattr__(
             self,
             "data_fingerprint",
@@ -125,6 +134,7 @@ class TrainedModelReference:
                     "report": self.report_fingerprint,
                     "parameters": self.estimator_parameters_fingerprint,
                     "search": self.search_result_fingerprint,
+                    "training_evidence": self.training_evidence_fingerprint,
                 }
             ),
         )
@@ -402,6 +412,7 @@ class UnifiedModelTrainingCoordinator:
                 code_version=code_version,
                 dataset=dataset,
                 estimator_parameters=parameters,
+                search_result=search_result,
             )
             return self._lightweight_reference(
                 specification,
@@ -517,6 +528,18 @@ class UnifiedModelTrainingCoordinator:
     ) -> TrainedModelReference:
         artifact = getattr(result, "artifact", None)
         model_reference = getattr(artifact, "reference", None)
+        evidence = getattr(artifact, "training_evidence", None)
+        evidence_fingerprint = getattr(evidence, "data_fingerprint", None)
+        evidence_parameter_fingerprint = getattr(
+            evidence,
+            "selected_parameters_fingerprint",
+            None,
+        )
+        evidence_search_fingerprint = getattr(
+            evidence,
+            "search_result_fingerprint",
+            None,
+        )
         report = getattr(result, "report", None)
         report_key = getattr(report, "key", None)
         report_fingerprint = getattr(report, "data_fingerprint", None)
@@ -526,6 +549,14 @@ class UnifiedModelTrainingCoordinator:
             or not isinstance(model_reference, ArtifactReference)
             or not isinstance(prediction_reference, ArtifactReference)
             or not isinstance(report_fingerprint, str)
+            or not isinstance(evidence_fingerprint, str)
+            or evidence_parameter_fingerprint != fingerprint(parameters)
+            or evidence_search_fingerprint
+            != (
+                search_result.data_fingerprint
+                if search_result is not None
+                else None
+            )
         ):
             raise ArtifactContractError(
                 "A family trainer returned incomplete model/prediction lineage."
@@ -540,6 +571,7 @@ class UnifiedModelTrainingCoordinator:
             search_result_fingerprint=(
                 search_result.data_fingerprint if search_result is not None else None
             ),
+            training_evidence_fingerprint=evidence_fingerprint,
         )
 
 

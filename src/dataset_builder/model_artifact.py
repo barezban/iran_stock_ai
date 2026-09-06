@@ -25,7 +25,7 @@ from src.core.artifacts import (
 )
 from src.core.dataset import Dataset
 from src.core.exceptions import ArtifactContractError
-from src.features.selection import (
+from src.feature_selection import (
     SupervisedSelectionArtifactReader,
     SupervisedSelectionSchema,
 )

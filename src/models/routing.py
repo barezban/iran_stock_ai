@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 
 from src.core.provenance import configuration_fingerprint
 from src.targets import TargetNameSchema
@@ -22,6 +23,7 @@ class ModelTargetRouter:
     """Build one complete model plan from validated dataset descriptors."""
 
     def __init__(self, config: ModelTrainingConfig | None = None) -> None:
+        self._uses_default_config = config is None
         self.config = config or ModelTrainingConfig()
         if not isinstance(self.config, ModelTrainingConfig):
             raise TypeError("config must be ModelTrainingConfig.")
@@ -30,6 +32,19 @@ class ModelTargetRouter:
         """Require full target coverage and emit deterministic model specs."""
         if not isinstance(catalog, ModelDatasetCatalog):
             raise TypeError("catalog must be ModelDatasetCatalog.")
+        configured_maximum = catalog.target_config.relevance_grade_count - 1
+        if (
+            self._uses_default_config
+            and catalog.origin == "artifacts"
+            and self.config.ranking.maximum_relevance_grade != configured_maximum
+        ):
+            self.config = replace(
+                self.config,
+                ranking=replace(
+                    self.config.ranking,
+                    maximum_relevance_grade=configured_maximum,
+                ),
+            )
         self._validate_coverage(catalog)
         specifications = tuple(
             self._specification(descriptor) for descriptor in catalog.datasets.values()

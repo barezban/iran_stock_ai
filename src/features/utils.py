@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from numpy.lib.stride_tricks import sliding_window_view
+
 
 EPS = 1e-12
 
@@ -628,176 +630,102 @@ def linear_regression(
     # Fixed X coordinates
     ###########################################################################
 
-    x = np.arange(
-        window,
-        dtype=np.float64,
-    )
-
+    x = np.arange(window, dtype=np.float64)
     x_mean: int = x.mean()
-
     x_centered = x - x_mean
-
     ss_x = np.sum(x_centered**2)
 
     ###########################################################################
     # Input
     ###########################################################################
 
-    values = series.to_numpy(
-        dtype=np.float64,
-        copy=False,
-    )
-
+    values = series.to_numpy(dtype=np.float64, copy=False)
     n = len(values)
 
     ###########################################################################
     # Output arrays
     ###########################################################################
 
-    slopes = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    normalized_slopes = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    intercepts = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    r2_values = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    rmse_values = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    fitted_values = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    max_residuals = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
-
-    residuals_std = np.full(
-        n,
-        np.nan,
-        dtype=np.float64,
-    )
+    slopes = np.full(n, np.nan, dtype=np.float64)
+    normalized_slopes = np.full(n, np.nan, dtype=np.float64)
+    intercepts = np.full(n, np.nan, dtype=np.float64)
+    r2s = np.full(n, np.nan, dtype=np.float64)
+    rmses = np.full(n, np.nan, dtype=np.float64)
+    predictions = np.full(n, np.nan, dtype=np.float64)
+    max_residuals = np.full(n, np.nan, dtype=np.float64)
+    residual_stds = np.full(n, np.nan, dtype=np.float64)
 
     ###########################################################################
     # Rolling regression
     ###########################################################################
 
-    for end in range(
-        window - 1,
-        n,
-    ):
-        start = end - window + 1
-
-        y = values[start : end + 1]
-
-        #######################################################################
-        # Skip incomplete / invalid windows
-        #######################################################################
-
-        if not np.all(np.isfinite(y)):
-            continue
-
-        #######################################################################
-        # Center Y
-        #######################################################################
-
-        y_mean = y.mean()
-
-        y_centered = y - y_mean
-
-        #######################################################################
-        # Regression slope
-        #######################################################################
-
-        slope = np.sum(x_centered * y_centered) / ss_x
-
-        #######################################################################
-        # Intercept
-        #######################################################################
-
-        intercept = y_mean - slope * x_mean
-
-        #######################################################################
-        # Fitted values
-        #######################################################################
-
-        fitted = intercept + slope * x
-
-        #######################################################################
-        # R²
-        #######################################################################
-
-        ss_total = np.sum(y_centered**2)
-
-        residual = y - fitted
-
-        ss_residual = np.sum(residual ** 2)
-
-        if ss_total <= EPS:
-            r2 = 0.0
-        else:
-            r2 = 1.0 - ss_residual / ss_total
-
-        r2 = np.clip(
-            r2,
-            0.0,
-            1.0,
+    if n < window:
+        return RollingRegressionResult(
+            slope=pd.Series(slopes, index=series.index),
+            normalized_slope=pd.Series(normalized_slopes, index=series.index),
+            intercept=pd.Series(intercepts, index=series.index),
+            r2=pd.Series(r2s, index=series.index),
+            rmse=pd.Series(rmses, index=series.index),
+            prediction=pd.Series(predictions, index=series.index),
+            max_residual=pd.Series(max_residuals, index=series.index),
+            residual_std=pd.Series(residual_stds, index=series.index),
         )
 
-        #######################################################################
+    # Create sliding windows (view, no copy)
+    windows = sliding_window_view(values, window_shape=window)  # shape (n - window + 1, window)
+
+    # Identify windows with any NaN
+    valid = ~np.isnan(windows).any(axis=1)  # shape (N,)
+
+    # Compute only for valid windows
+    if np.any(valid):
+        valid_windows = windows[valid]  # shape (M, window)
+        y_mean_valid = np.mean(valid_windows, axis=1)  # (M,)
+        y_centered_valid = valid_windows - y_mean_valid[:, None]  # (M, window)
+
+        # Slopes
+        slope_valid = np.sum(x_centered * y_centered_valid, axis=1) / ss_x  # (M,)
+
+        # Intercepts
+        intercept_valid = y_mean_valid - slope_valid * x_mean  # (M,)
+
+        # Fitted values
+        fitted_valid = slope_valid[:, None] * x + intercept_valid[:, None]  # (M, window)
+
+        # Residuals
+        residual_valid = valid_windows - fitted_valid  # (M, window)
+
+        # R²
+        ss_res_valid = np.sum(residual_valid ** 2, axis=1)  # (M,)
+        ss_tot_valid = np.sum(y_centered_valid ** 2, axis=1)  # (M,)
+        r2_valid = np.where(ss_tot_valid > 0, 1.0 - ss_res_valid / ss_tot_valid, 0.0)
+        r2_valid = np.clip(r2_valid, 0.0, 1.0)
+
+        # RMSE
+        rmse_valid = np.sqrt(ss_res_valid / window)
+
+        # Prediction (last fitted value)
+        prediction_valid = fitted_valid[:, -1]  # (M,)
+
+        # Max residual (using max, not absolute – matches original)
+        max_residual_valid = np.max(residual_valid, axis=1)  # (M,)
+
+        # Residual standard deviation (population std)
+        residual_std_valid = np.std(residual_valid, axis=1, ddof=0)  # (M,)
+
         # Normalized slope
-        #######################################################################
+        normalized_slope_valid = slope_valid / (np.abs(y_mean_valid) + EPS)
 
-        normalized_slope = slope / (abs(y_mean) + EPS)
-
-        #######################################################################
-        # Store
-        #######################################################################
-
-        slopes[end] = slope
-
-        normalized_slopes[end] = normalized_slope
-
-        intercepts[end] = intercept
-
-        r2_values[end] = r2
-
-        # RMSE belongs to the current rolling regression window.  Dividing by
-        # the length of the complete input series makes historical values
-        # change whenever later rows are appended, violating causality.
-        rmse_values[end] = np.sqrt(ss_residual / window)
-
-        fitted_values[end] = fitted[-1]
-
-        max_residuals[end] = residual.max()
-
-        residuals_std[end] = residual.std()
-
-
+        # Store results into full arrays at positions window-1 .. n-1
+        indices = np.arange(window - 1, n)
+        slopes[indices[valid]] = slope_valid
+        normalized_slopes[indices[valid]] = normalized_slope_valid
+        intercepts[indices[valid]] = intercept_valid
+        r2s[indices[valid]] = r2_valid
+        rmses[indices[valid]] = rmse_valid
+        predictions[indices[valid]] = prediction_valid
+        max_residuals[indices[valid]] = max_residual_valid
+        residual_stds[indices[valid]] = residual_std_valid
     ###########################################################################
     # Return indexed Series
     ###########################################################################
@@ -806,9 +734,9 @@ def linear_regression(
         slope=pd.Series(slopes, index=series.index),
         normalized_slope=pd.Series(normalized_slopes, index=series.index),
         intercept=pd.Series(intercepts, index=series.index),
-        r2=pd.Series(r2_values, index=series.index),
-        rmse=pd.Series(rmse_values, index=series.index),
-        prediction=pd.Series(fitted_values, index=series.index),
+        r2=pd.Series(r2s, index=series.index),
+        rmse=pd.Series(rmses, index=series.index),
+        prediction=pd.Series(predictions, index=series.index),
         max_residual=pd.Series(max_residuals, index=series.index),
-        residual_std=pd.Series(residuals_std, index=series.index),
+        residual_std=pd.Series(residual_stds, index=series.index),
     )

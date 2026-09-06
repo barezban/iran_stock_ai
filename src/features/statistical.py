@@ -194,7 +194,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
 
         log_close = np.log(cache.safe_close)
         log_return = cache.log_returns
-        simple_return = cache.returns
+        simple_return = cache.close_returns
 
         abs_log_return = log_return.abs()
 

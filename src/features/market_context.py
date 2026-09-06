@@ -15,8 +15,6 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
-from sqlalchemy.testing.suite.test_reflection import metadata
-
 from config.constants import CLOSE, VOLUME
 from src.core.cache import fingerprint
 
@@ -155,7 +153,9 @@ class MarketContextFeatures(BaseFeatureGenerator):
             name="MarketContextFeatures",
             category="market_context",
             description="Point-in-time stock-relative market context features.",
-            feature_prefix=self._config.feature_prefix,
+            # Market-context names are already globally descriptive and form
+            # a long-standing public schema, so no family prefix is added.
+            feature_prefix="",
         )
 
         super().__init__(
@@ -213,7 +213,7 @@ class MarketContextFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
         """Append configured features using market data bound to ``context``."""
         if not self._config.enabled:
-            return stock_df
+            return self.disabled_frame(stock_df)
 
         market_df = self._market_frame(context)
         self._validate(stock_df, market_df)
@@ -367,11 +367,15 @@ class MarketContextFeatures(BaseFeatureGenerator):
     def _expected_feature_names(self) -> tuple[str, ...]:
         names: list[str] = []
         if self._config.include_market_trend:
-            names.extend(f"TEDPIXReturn{w}" for w in self._config.trend_windows)
-            names.extend(f"EqualWeightReturn{w}" for w in self._config.trend_windows)
+            for window in self._config.trend_windows:
+                names.extend(
+                    (f"TEDPIXReturn{window}", f"EqualWeightReturn{window}")
+                )
         if self._config.include_relative_strength:
-            names.extend(f"RelativeReturn{w}" for w in self._config.trend_windows)
-            names.extend(f"RelativeEqualWeight{w}" for w in self._config.trend_windows)
+            for window in self._config.trend_windows:
+                names.extend(
+                    (f"RelativeReturn{window}", f"RelativeEqualWeight{window}")
+                )
         if self._config.include_breadth:
             names.extend(
                 (

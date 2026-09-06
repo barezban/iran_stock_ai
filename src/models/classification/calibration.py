@@ -14,7 +14,7 @@ from src.core.cache import fingerprint
 from src.core.provenance import configuration_fingerprint
 
 from ..configuration import IsotonicCalibrationConfig
-from ..contracts import ModelKey
+from ..contracts import ModelIdentity, ModelKey
 from .estimator import BinaryXGBoostClassifierAdapter
 
 
@@ -124,13 +124,13 @@ class IsotonicCalibrationModel:
         raw_probability: object,
         target: object,
         *,
-        model_key: ModelKey,
+        model_key: ModelIdentity,
         source_validation_fingerprint: str,
         config: IsotonicCalibrationConfig,
     ) -> IsotonicCalibrationModel:
         """Fit sklearn isotonic regression after enforcing sufficiency limits."""
-        if not isinstance(model_key, ModelKey):
-            raise TypeError("model_key must be ModelKey.")
+        if not isinstance(model_key, ModelIdentity):
+            raise TypeError("model_key must satisfy the model identity contract.")
         if not isinstance(config, IsotonicCalibrationConfig):
             raise TypeError("config must be IsotonicCalibrationConfig.")
         probability = _probabilities(raw_probability, name="raw_probability")
@@ -254,11 +254,16 @@ class CalibratedBinaryClassifier:
         ):
             raise ValueError("Classifier and isotonic calibrator identities differ.")
         report = self.adapter.last_fit_report
-        if (
-            report is None
-            or report.validation_fingerprint
+        if report is None:
+            raise ValueError("Classifier has no completed fit report.")
+        historical_mismatch = isinstance(self.adapter.model_key, ModelKey) and (
+            report.validation_fingerprint
             != self.calibrator.source_validation_fingerprint
-        ):
+        )
+        production_mismatch = not isinstance(
+            self.adapter.model_key, ModelKey
+        ) and (report.validation_rows != 0 or report.validation_fingerprint is not None)
+        if historical_mismatch or production_mismatch:
             raise ValueError(
                 "Calibrator validation lineage differs from the classifier."
             )

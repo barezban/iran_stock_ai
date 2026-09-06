@@ -196,6 +196,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         ################################################################
 
         body = c - o
+
         abs_body = body.abs()
 
         candle_range = h - l
@@ -205,7 +206,6 @@ class PriceActionFeatures(BaseFeatureGenerator):
         lower_shadow = pd.concat([o, c], axis=1).min(axis=1) - l
 
         total_shadow = upper_shadow + lower_shadow
-
         midpoint = (h + l) / 2.0
 
         ################################################################
@@ -246,34 +246,20 @@ class PriceActionFeatures(BaseFeatureGenerator):
             valid_range=(0.0, None)
         )
 
-        ################################################################
-        # Direction
-        ################################################################
-
         self._add_feature(
-            df=df,
-            name="Bullish",
-            values=(body > 0).astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1)
+            df, "Bullish", (body > 0).astype(np.int8),
+            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
         )
-
         self._add_feature(
-            df=df,
-            name="Bearish",
-            values=(body < 0).astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
+            df, "Bearish", (body < 0).astype(np.int8),
+            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
         )
-
         self._add_feature(
-            df=df,
-            name="DojiLike",
-            values=(
-                abs_body
-                <= candle_range * self._config.doji_like_body_to_range_ratio
-            ).astype(np.int8),
-            dtype="int8",
+            df,
+            "DojiLike",
+            (abs_body <= candle_range * self._config.doji_like_body_to_range_ratio).astype(np.int8),
+            dtype=self._config.int_dtype,
+            normalized=True,
             valid_range=(0, 1),
         )
 
@@ -289,7 +275,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="AbsBodyRatio",
-            values=(abs_body / safe_range),
+            values=abs_body / safe_range,
             normalized=True,
             valid_range=(0, 1.0),
         )
@@ -297,7 +283,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BodyRatio",
-            values=(body / safe_range),
+            values=body / safe_range,
             normalized=True,
             valid_range=(-1.0, 1.0),
         )
@@ -305,7 +291,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="UpperShadowRatio",
-            values=(upper_shadow / safe_range),
+            values=upper_shadow / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -313,7 +299,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="LowerShadowRatio",
-            values=(lower_shadow / safe_range),
+            values=lower_shadow / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -326,30 +312,14 @@ class PriceActionFeatures(BaseFeatureGenerator):
             valid_range=(0.0, 1.0),
         )
 
-        ################################################################
-        # Body Position
-        ################################################################
-
+        self._add_feature(df, "Midpoint", midpoint)
         self._add_feature(
-            df=df,
-            name="Midpoint",
-            values=midpoint,
+            df, "CloseAboveMid", (c > midpoint).astype(np.int8),
+            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
         )
-
         self._add_feature(
-            df=df,
-            name="CloseAboveMid",
-            values=(c > midpoint).astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df=df,
-            name="OpenAboveMid",
-            values=(o > midpoint).astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
+            df, "OpenAboveMid", (o > midpoint).astype(np.int8),
+            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
         )
 
         ################################################################
@@ -387,7 +357,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         # of stocks with very different absolute price levels.
         # ========================================================
 
-        safe_close = c.replace(0, np.nan)
+        safe_close = cache.safe_close
 
         self._add_feature(
             df,
@@ -443,14 +413,10 @@ class PriceActionFeatures(BaseFeatureGenerator):
             valid_range=(0, 1),
         )
 
-        ################################################################
-        # Marubozu
-        ################################################################
-
         self._add_feature(
-            df=df,
-            name="MarubozuScore",
-            values=1.0 - (total_shadow / safe_range),
+            df,
+            "MarubozuScore",
+            1.0 - total_shadow / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
         )
@@ -461,7 +427,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         shadow_symmetry = (
             1 - np.abs(upper_shadow - lower_shadow) /
-            total_shadow.replace(0, np.nan)
+            (total_shadow.replace(0, np.nan) + EPS)
         )
 
         self._add_feature(
@@ -486,60 +452,48 @@ class PriceActionFeatures(BaseFeatureGenerator):
         # Candle Compression
         ################################################################
 
-        rolling_range = (
-            candle_range
+        rolling_range = candle_range.rolling(
+            self._config.compression_window,
+            min_periods=self._config.compression_min_periods,
+        ).mean()
+        rolling_body = abs_body.rolling(
+            self._config.compression_window,
+            min_periods=self._config.compression_min_periods,
+        ).mean()
+        rolling_shadow = total_shadow.rolling(
+            self._config.compression_window,
+            min_periods=self._config.compression_min_periods,
+        ).mean()
+        self._add_feature(
+            df, f"RangeVsMean{self._config.compression_window}",
+            candle_range / (rolling_range + EPS), valid_range=(0.0, None),
+        )
+        self._add_feature(
+            df, f"BodyVsMean{self._config.compression_window}",
+            abs_body / (rolling_body + EPS), valid_range=(0.0, None),
+        )
+        self._add_feature(
+            df, f"ShadowVsMean{self._config.compression_window}",
+            total_shadow / (rolling_shadow + EPS), valid_range=(0.0, None),
+        )
+
+        fluctuation_range = candle_range / (cache.final.shift(1) + EPS)
+
+        rolling_max_fluctuation_range = (
+            fluctuation_range
             .rolling(
                 window=self._config.compression_window,
-                min_periods=self._config.compression_min_periods,
             )
-            .mean()
+            .max()
         )
 
         self._add_feature(
             df=df,
-            name=f"RangeVsMean{self._config.compression_window}",
-            values=candle_range / (rolling_range + EPS ),
-            valid_range=(0.0, None),
+            name=f"fluctuation_rangeVsMax{self._config.compression_window}",
+            values=fluctuation_range / (rolling_max_fluctuation_range + EPS ),
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
-        ################################################################
-        # Body Compression
-        ################################################################
-
-        rolling_body = (
-            abs_body
-            .rolling(
-                window=self._config.compression_window,
-                min_periods=self._config.compression_min_periods,
-            )
-            .mean()
-        )
-
-        self._add_feature(
-            df=df,
-            name=f"BodyVsMean{self._config.compression_window}",
-            values=abs_body / (rolling_body + EPS),
-            valid_range=(0, None),
-        )
-
-        ################################################################
-        # Shadow Compression
-        ################################################################
-
-        rolling_shadow = (
-            total_shadow
-            .rolling(
-                window=self._config.compression_window,
-                min_periods=self._config.compression_min_periods,
-            )
-            .mean()
-        )
-
-        self._add_feature(
-            df=df,
-            name=f"ShadowVsMean{self._config.compression_window}",
-            values= total_shadow / (rolling_shadow + EPS),
-            valid_range=(0.0, None),
-        )
 
         return df

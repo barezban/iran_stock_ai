@@ -48,9 +48,9 @@ class ConsecutiveConfig:
     strict_range_validation: bool = False
     feature_prefix: str = "CONS"
 
-    directional_windows: tuple[int, ...] = (5, 10, 20)
-    persistence_windows: tuple[int, ...] = (5, 10)
-    monotonic_windows: tuple[int, ...] = (5, 10)
+    directional_windows: tuple[int, ...] = (3, 5, 10)
+    persistence_windows: tuple[int, ...] = (3, 5)
+    monotonic_windows: tuple[int, ...] = (3, 5)
 
     neutral_body_ratio: float = 0.05
 
@@ -258,60 +258,54 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Structural comparison with previous candle
         #######################################################################
 
-        higher_high = (
-            high
-            >
-            high.shift(1)
+        previous_high = high.shift(1)
+        previous_low = low.shift(1)
+        previous_close = close.shift(1)
+        previous_body = body_abs.shift(1)
+        previous_range = candle_range.shift(1)
+
+        higher_high = (high > previous_high).astype(np.float64).where(
+            previous_high.notna()
         )
 
-        lower_high = (
-            high
-            <
-            high.shift(1)
+        lower_high = (high < previous_high).astype(np.float64).where(
+            previous_high.notna()
         )
 
-        higher_low = (
-            low
-            >
-            low.shift(1)
+        higher_low = (low > previous_low).astype(np.float64).where(
+            previous_low.notna()
         )
 
-        lower_low = (
-            low
-            <
-            low.shift(1)
+        lower_low = (low < previous_low).astype(np.float64).where(
+            previous_low.notna()
         )
 
-        higher_close = (
-            close
-            >
-            close.shift(1)
+        higher_close = (close > previous_close).astype(np.float64).where(
+            previous_close.notna()
         )
 
-        lower_close = (
-            close
-            <
-            close.shift(1)
+        lower_close = (close < previous_close).astype(np.float64).where(
+            previous_close.notna()
         )
 
-        equal_close = (
-            close == close.shift(1)
+        equal_close = (close == previous_close).astype(np.float64).where(
+            previous_close.notna()
         )
 
-        body_expanding = (
-            body_abs > body_abs.shift(1)
+        body_expanding = (body_abs > previous_body).astype(np.float64).where(
+            previous_body.notna()
         )
 
-        body_contracting = (
-            body_abs < body_abs.shift(1)
+        body_contracting = (body_abs < previous_body).astype(np.float64).where(
+            previous_body.notna()
         )
 
-        range_expanding = (
-            candle_range > candle_range.shift(1)
+        range_expanding = (candle_range > previous_range).astype(np.float64).where(
+            previous_range.notna()
         )
 
-        range_contracting = (
-            candle_range < candle_range.shift(1)
+        range_contracting = (candle_range < previous_range).astype(np.float64).where(
+            previous_range.notna()
         )
 
         #######################################################################
@@ -411,7 +405,67 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         
         data = self._intelligence_composite_features(data)
 
-        return self.finalize_frame(data, source_columns)
+        data = self.finalize_frame(data, source_columns)
+        public_names = self._public_feature_names()
+        public_columns = [
+            self._feature_column_name(name)
+            for name in public_names
+            if self._feature_column_name(name) in data
+        ]
+        generated = set(self.generated_features)
+        internal_columns = [
+            column for column in data.columns
+            if column in generated and column not in public_columns
+        ]
+        if internal_columns:
+            data = data.drop(columns=internal_columns)
+        self.generated_features = public_columns
+        return data
+
+    def _public_feature_names(self) -> tuple[str, ...]:
+        """Return the stable, compact public consecutive-feature schema."""
+        names = [
+            "HigherClose", "LowerClose", "EqualClose",
+            "HigherCloseStreak", "LowerCloseStreak",
+            "HigherHigh", "LowerHigh", "HigherHighStreak", "LowerHighStreak",
+            "HigherLow", "LowerLow", "HigherLowStreak", "LowerLowStreak",
+            "HigherOpenStreak", "LowerOpenStreak",
+            "BullishStreak", "BearishStreak", "SignedCandleStreak",
+            "RisingStructure", "FallingStructure",
+            "RisingStructureStreak", "FallingStructureStreak",
+            "BullishPriceConfirmation", "BearishPriceConfirmation",
+            "PositiveReturnStreak", "NegativeReturnStreak",
+        ]
+        for window in self._config.directional_windows:
+            names.extend(
+                (
+                    f"BullishFraction{window}",
+                    f"BearishFraction{window}",
+                    f"HigherCloseFraction{window}",
+                    f"LowerCloseFraction{window}",
+                )
+            )
+        names.extend(
+            f"DirectionalBalance{window}"
+            for window in self._config.directional_windows
+        )
+        names.append("ReturnDirectionPersistence")
+        names.extend(
+            f"ReturnDirectionPersistence{window}"
+            for window in self._config.persistence_windows
+        )
+        names.extend(
+            (
+                "SameCandleDirection",
+                "RangeExpansionStreak", "RangeContractionStreak",
+                "BodyExpansionStreak", "BodyContractionStreak",
+                "CloseAbovePrevMidStreak", "CloseBelowPrevMidStreak",
+                "StrongUpSequenceStreak", "StrongDownSequenceStreak",
+            )
+        )
+        for window in self._config.monotonic_windows:
+            names.extend((f"MonotonicUp{window}", f"MonotonicDown{window}"))
+        return tuple(names)
 
 
     ###########################################################################
@@ -563,6 +617,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     def _rolling_ratio(
         condition: pd.Series,
         window: int,
+        *,
+        min_periods: int | None = None,
     ) -> pd.Series:
         """
         Calculate the fraction of True observations over a rolling window.
@@ -577,7 +633,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             .astype(np.float64)
             .rolling(
                 window=window,
-                min_periods=window,
+                min_periods=window if min_periods is None else min_periods,
             )
             .mean()
         )
@@ -827,7 +883,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "HigherClose",
             higher_close,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -836,7 +892,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "LowerClose",
             lower_close,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -845,7 +901,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "EqualClose",
             equal_close,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -854,7 +910,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "HigherCloseStreak",
             self._state_run_length(higher_close),
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -862,7 +918,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "LowerCloseStreak",
             self._state_run_length(lower_close),
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -877,7 +933,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "HigherHigh",
             higher_high,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -886,7 +942,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "LowerHigh",
             lower_high,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -895,7 +951,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "HigherHighStreak",
             self._state_run_length(higher_high),
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -903,7 +959,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "LowerHighStreak",
             self._state_run_length(lower_high),
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -918,7 +974,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "HigherLow",
             higher_low,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -927,7 +983,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "LowerLow",
             lower_low,
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
         )
@@ -936,7 +992,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "HigherLowStreak",
             self._state_run_length(higher_low),
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -944,7 +1000,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             df,
             "LowerLowStreak",
             self._state_run_length(lower_low),
-            dtype=self._config.int_dtype,
+            dtype=self._config.float_dtype,
             valid_range=(0, None),
         )
 
@@ -1704,6 +1760,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             bullish_fraction = self._rolling_ratio(
                 internal_cache.bullish,
                 window=window,
+                min_periods=1,
             )
 
             self._add_feature(
@@ -1717,6 +1774,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             bearish_fraction = self._rolling_ratio(
                 internal_cache.bearish,
                 window=window,
+                min_periods=1,
             )
 
             self._add_feature(
@@ -1746,7 +1804,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
             self._add_feature(
                 df,
-                f"CandleDirectionBalance{window}",
+                f"DirectionalBalance{window}",
                 candle_balance,
                 normalized=True,
                 valid_range=(-1.0, 1.0),
@@ -1935,7 +1993,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         #######################################################################
 
         direction_columns = [
-            f"CandleDirectionBalance{window}"
+            f"DirectionalBalance{window}"
             for window in self._config.directional_windows
         ]
 
@@ -2335,7 +2393,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # 1. Close return
         # ==========================================================
 
-        close_return = external_cache.returns
+        close_return = external_cache.close_returns
 
         positive_return = self._binary_state(close_return > 0, close_return)
         negative_return = self._binary_state(close_return < 0, close_return)

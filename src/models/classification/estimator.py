@@ -8,14 +8,18 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
-from ..contracts import ModelFamily, ModelKey, ModelStage
+from ..contracts import ModelFamily, ModelIdentity, ModelStage
 from ..estimators import XGBoostEstimatorAdapter
 
 
 class BinaryXGBoostClassifierAdapter(XGBoostEstimatorAdapter):
     """Predict the positive-class probability instead of hard class labels."""
 
-    def __init__(self, model_key: ModelKey, parameters: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        model_key: ModelIdentity,
+        parameters: Mapping[str, object],
+    ) -> None:
         if (
             model_key.stage is not ModelStage.STAGE_A
             or model_key.family is not ModelFamily.CLASSIFICATION

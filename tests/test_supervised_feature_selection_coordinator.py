@@ -24,7 +24,7 @@ from src.core import StockData
 from src.features.artifact_io import FeatureDataWriter
 from src.features.base import FeatureSet
 from src.features.cross_sectional_artifact import CrossSectionalArtifactWriter
-from src.features.selection import (
+from src.feature_selection import (
     SupervisedFeatureSelectionCoordinator as ExplicitSupervisedCoordinator,
     SupervisedFeatureSelectorConfig,
     SupervisedSelectionCoordinatorConfig,

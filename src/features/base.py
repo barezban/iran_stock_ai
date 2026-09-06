@@ -22,7 +22,7 @@ def _canonical_category(value: str) -> str:
     return value.strip().lower().replace("-", " ").replace(" ", "_")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class FeatureMetadata:
     """Stable identity and dependency metadata for one feature generator."""
 
@@ -33,7 +33,7 @@ class FeatureMetadata:
     feature_prefix: str = ""
     dependencies: Sequence[str] = ()
     tags: Sequence[str] = ()
-    feature_names: list[str] = field(default_factory=list)
+    feature_names: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         name = self.name.strip()
@@ -43,6 +43,7 @@ class FeatureMetadata:
         description = self.description.strip()
         dependencies = tuple(item.strip() for item in self.dependencies)
         tags = tuple(item.strip().lower() for item in self.tags)
+        feature_names = tuple(item.strip() for item in self.feature_names)
         if not name:
             raise ValueError("Feature generator name cannot be blank.")
         if not version:
@@ -57,6 +58,10 @@ class FeatureMetadata:
             raise ValueError("Feature dependencies must be unique.")
         if any(not item for item in tags) or len(set(tags)) != len(tags):
             raise ValueError("Feature tags must be non-blank and unique.")
+        if any(not item for item in feature_names):
+            raise ValueError("Feature names must be non-blank strings.")
+        if len(set(feature_names)) != len(feature_names):
+            raise ValueError("Feature names must be unique.")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "version", version)
         object.__setattr__(self, "description", description)
@@ -64,6 +69,7 @@ class FeatureMetadata:
         object.__setattr__(self, "feature_prefix", prefix)
         object.__setattr__(self, "dependencies", dependencies)
         object.__setattr__(self, "tags", tags)
+        object.__setattr__(self, "feature_names", feature_names)
 
 
 @dataclass(slots=True)
@@ -252,11 +258,11 @@ class BaseFeatureGenerator(
 
     @property
     def feature_names(self) -> list[str]:
-        return self._metadata.feature_names
+        return self._generated_features
 
     @feature_names.setter
     def feature_names(self, value: Sequence[str]) -> None:
-        self._metadata.feature_names = list(value)
+        self._generated_features = list(value)
 
     @property
     def generated_features(self) -> list[str]:
@@ -265,7 +271,11 @@ class BaseFeatureGenerator(
     @generated_features.setter
     def generated_features(self, value: Sequence[str]) -> None:
         self._generated_features = list(value)
-        self._metadata.feature_names = list(value)
+
+    @property
+    def feature_columns(self) -> list[str]:
+        """Backward-compatible alias for columns emitted by the latest run."""
+        return self._generated_features
 
     @abstractmethod
     def transform(
@@ -320,6 +330,11 @@ class BaseFeatureGenerator(
         clean_name = name.strip()
         suffix = postfix if postfix is not None else ""
         prefix = self._metadata.feature_prefix
+        configured_prefix = getattr(self._configuration, "feature_prefix", None)
+        if prefix and clean_name.startswith(f"{prefix}_"):
+            return f"{clean_name}{suffix}"
+        if prefix and configured_prefix is None:
+            return f"{clean_name}{suffix}"
         if prefix:
             return f"{prefix}_{clean_name}{suffix}"
         return f"{clean_name}{suffix}"
@@ -362,6 +377,12 @@ class BaseFeatureGenerator(
         ):
             self.begin_feature_batch(prepared)
         return prepared
+
+    def disabled_frame(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Validate and return an unchanged frame under the configured copy policy."""
+        self._validate_frame_contract(df)
+        self._generated_features.clear()
+        return df.copy(deep=self.copy_input) if self.copy_input else df
 
     def begin_feature_batch(self, df: pd.DataFrame) -> None:
         """Begin buffering generated feature columns for one target frame."""
@@ -413,8 +434,6 @@ class BaseFeatureGenerator(
             self._generated_features = [
                 column for column in df.columns if column not in set(source_columns)
             ]
-        self._metadata.feature_names = list(self._generated_features)
-
         return df
 
     # ==========================================================
@@ -500,9 +519,9 @@ class BaseFeatureGenerator(
         # 2. Duplicate protection: Prevent accidental overwrite
         # --------------------------------------------------------
 
-        if (
-            normalized_name in df.columns
-            and not allow_existing
+        raw_name = name.strip()
+        if not allow_existing and (
+            normalized_name in df.columns or raw_name in df.columns
         ):
             raise ValueError(
                 f"Feature '{name}' already exists "
@@ -538,7 +557,11 @@ class BaseFeatureGenerator(
         # --------------------------------------------------------
 
         if isinstance(values, pd.Series):
-            series = values.reindex(df.index)
+            if not values.index.equals(df.index):
+                raise ValueError(
+                    f"Feature '{name}' index does not match DataFrame index."
+                )
+            series = values.copy(deep=False)
 
         else:
             if isinstance(values, tuple) and len(values) == 1:

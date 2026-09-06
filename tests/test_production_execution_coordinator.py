@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ import pytest
 
 from config.paths import Paths
 from config.settings import Settings
+from scripts import train_models as train_models_cli
 from src.backtest import BacktestConfig, BacktestRunReference
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.dataset_builder import ModelDatasetKey
@@ -19,6 +21,7 @@ from src.evaluation import (
     EvaluationRunReference,
 )
 from src.execution import (
+    FOLD_MODEL_TRAINING_STAGE_ORDER,
     PRODUCTION_OPTIONAL_STAGE_ORDER,
     PRODUCTION_STAGE_ORDER,
     ProductionExecutionCoordinator,
@@ -440,6 +443,92 @@ def test_production_coordinator_executes_canonical_stages_and_returns_references
     assert result.evaluation_reference == evaluation_reference
     assert result.report.model_evaluation == result.evaluation_reference
     assert coordinator.last_result is result
+
+
+def test_fold_training_entry_point_stops_before_evaluation_and_backtesting(
+    tmp_path,
+) -> None:
+    coordinator, calls, dataset, model_key, model_reference, prediction_reference, _ = (
+        _coordinator(tmp_path, backtesting=True)
+    )
+
+    result = coordinator.run_fold_training()
+
+    assert tuple(stage.name for stage in result.report.stages) == (
+        FOLD_MODEL_TRAINING_STAGE_ORDER
+    )
+    assert calls == [
+        "ingestion",
+        "preprocessing",
+        "per_symbol_features",
+        "cross_sectional_features",
+        "targets",
+        "reference_targets",
+        "read_cross_sectional",
+        "read_targets",
+        "join_observations",
+        "split_walk_forward",
+        "feature_selection",
+        "dataset_building",
+        "model_dataset_input",
+        "model_routing",
+        "model_training",
+    ]
+    assert result.dataset_artifacts == {
+        ModelDatasetKey("Target_MaxReturn", 5, 0): dataset
+    }
+    assert result.model_references == {model_key: model_reference}
+    assert result.prediction_references == {model_key: prediction_reference}
+    assert coordinator.last_training_result is result
+    assert coordinator.last_result is None
+
+
+def test_train_models_cli_emits_the_fold_training_summary(
+    tmp_path,
+    monkeypatch,
+    capsys,
+) -> None:
+    coordinator, calls, *_ = _coordinator(tmp_path)
+    result = coordinator.run_fold_training()
+    calls.clear()
+    observed: dict[str, object] = {}
+
+    def run_training(**kwargs):
+        observed.update(kwargs)
+        return result
+
+    monkeypatch.setattr(train_models_cli, "train_models", run_training)
+    raw_source = tmp_path / "raw-input"
+    status = train_models_cli.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--raw-source",
+            str(raw_source),
+            "--code-version",
+            "release-1",
+        ]
+    )
+
+    assert status == 0
+    assert observed["raw_source"] == raw_source
+    assert observed["code_version"] == "release-1"
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_id"] == result.run_id
+    assert payload["model_count"] == 1
+    assert payload["prediction_count"] == 1
+    assert [stage["name"] for stage in payload["stages"]] == list(
+        FOLD_MODEL_TRAINING_STAGE_ORDER
+    )
+
+
+def test_train_models_cli_returns_nonzero_on_failure(tmp_path, monkeypatch) -> None:
+    def fail(**_kwargs):
+        raise RuntimeError("training failed")
+
+    monkeypatch.setattr(train_models_cli, "train_models", fail)
+
+    assert train_models_cli.main(["--project-root", str(tmp_path)]) == 1
 
 
 def test_production_coordinator_stops_at_first_failed_stage(tmp_path) -> None:

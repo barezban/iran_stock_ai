@@ -11,14 +11,18 @@ import xgboost as xgb
 from src.core.cache import fingerprint
 from src.core.exceptions import ModelTrainingError
 
-from ..contracts import ModelFamily, ModelKey, ModelStage
+from ..contracts import ModelFamily, ModelIdentity, ModelStage
 from ..estimators import EstimatorFitReport, XGBoostEstimatorAdapter
 
 
 class XGBoostNDCGRankerAdapter(XGBoostEstimatorAdapter):
     """Fit ``rank:ndcg`` with aligned contiguous daily query IDs."""
 
-    def __init__(self, model_key: ModelKey, parameters: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        model_key: ModelIdentity,
+        parameters: Mapping[str, object],
+    ) -> None:
         if (
             model_key.stage is not ModelStage.STAGE_B
             or model_key.family is not ModelFamily.RANKING
@@ -108,6 +112,33 @@ class XGBoostNDCGRankerAdapter(XGBoostEstimatorAdapter):
             "Ranking fit requires explicit train and validation qids."
         )
 
+    def fit_production(
+        self,
+        X: pd.DataFrame,
+        y: pd.Series,
+        *,
+        qid: pd.Series,
+        sample_weight: pd.Series | None = None,
+    ) -> XGBoostNDCGRankerAdapter:
+        """Fit all mature groups with fixed rounds and no validation holdout."""
+        train_qid = self._validated_qid(qid, X.index, partition="training")
+        qid_fingerprint = fingerprint(train_qid)
+        self._fit_qid = train_qid
+        self._fit_group_weight = self._group_weights(
+            sample_weight,
+            train_qid,
+            partition="training",
+        )
+        try:
+            super().fit_with_validation(X, y, sample_weight=sample_weight)
+            if fingerprint(train_qid) != qid_fingerprint:
+                raise ModelTrainingError("XGBoost ranking mutated query IDs.")
+            self._bind_qid_fingerprints(qid_fingerprint, None)
+            return self
+        finally:
+            self._fit_qid = None
+            self._fit_group_weight = None
+
     def _fit_estimator(
         self,
         estimator: xgb.XGBModel,
@@ -119,18 +150,21 @@ class XGBoostNDCGRankerAdapter(XGBoostEstimatorAdapter):
     ) -> None:
         if (
             not isinstance(estimator, xgb.XGBRanker)
-            or validation is None
             or self._fit_qid is None
-            or self._validation_qid is None
         ):
             raise ModelTrainingError("Ranking fit context is incomplete.")
-        X_validation, y_validation, _validation_row_weight = validation
         kwargs: dict[str, object] = {
             "qid": self._fit_qid.to_numpy(dtype=np.int64, copy=False),
-            "eval_set": [(X_validation, y_validation)],
-            "eval_qid": [self._validation_qid.to_numpy(dtype=np.int64, copy=False)],
             "verbose": False,
         }
+        if validation is not None:
+            if self._validation_qid is None:
+                raise ModelTrainingError("Ranking validation qid is missing.")
+            X_validation, y_validation, _validation_row_weight = validation
+            kwargs["eval_set"] = [(X_validation, y_validation)]
+            kwargs["eval_qid"] = [
+                self._validation_qid.to_numpy(dtype=np.int64, copy=False)
+            ]
         if self._fit_group_weight is not None:
             kwargs["sample_weight"] = self._fit_group_weight
         if self._validation_group_weight is not None:
@@ -215,9 +249,9 @@ class XGBoostNDCGRankerAdapter(XGBoostEstimatorAdapter):
     def _bind_qid_fingerprints(
         self,
         training_qid_fingerprint: str,
-        validation_qid_fingerprint: str,
+        validation_qid_fingerprint: str | None,
     ) -> None:
-        report = self.last_fit_report
+        report: EstimatorFitReport | None = getattr(self, "last_fit_report", None)
         if report is None:
             raise ModelTrainingError("Ranking fit produced no report.")
         training = fingerprint(
@@ -226,11 +260,15 @@ class XGBoostNDCGRankerAdapter(XGBoostEstimatorAdapter):
                 "qid": training_qid_fingerprint,
             }
         )
-        validation = fingerprint(
-            {
-                "base": report.validation_fingerprint,
-                "qid": validation_qid_fingerprint,
-            }
+        validation = (
+            fingerprint(
+                {
+                    "base": report.validation_fingerprint,
+                    "qid": validation_qid_fingerprint,
+                }
+            )
+            if validation_qid_fingerprint is not None
+            else None
         )
         self._training_fingerprint = training
         self.last_fit_report = EstimatorFitReport(

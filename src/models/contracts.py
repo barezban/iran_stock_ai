@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 import pandas as pd
 
@@ -38,6 +39,35 @@ class ModelBackend(StrEnum):
     """Supported implementation backends."""
 
     XGBOOST = "xgboost"
+
+
+@runtime_checkable
+class ModelIdentity(Protocol):
+    """Structural identity accepted by reusable estimator adapters."""
+
+    @property
+    def stage(self) -> ModelStage: ...
+
+    @property
+    def family(self) -> ModelFamily: ...
+
+    @property
+    def target_name(self) -> str: ...
+
+    @property
+    def horizon(self) -> int: ...
+
+    @property
+    def backend(self) -> ModelBackend: ...
+
+    @property
+    def quantiles(self) -> tuple[float, ...]: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def data_fingerprint(self) -> str: ...
 
 
 def _validated_quantiles(values: tuple[float, ...]) -> tuple[float, ...]:
@@ -142,6 +172,85 @@ class ModelKey:
                 "backend": self.backend.value,
                 "quantiles": self.quantiles,
             }
+        )
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class ProductionModelKey:
+    """Fold-independent semantic identity of one deployable model."""
+
+    family: ModelFamily
+    target_name: str
+    horizon: int
+    backend: ModelBackend = ModelBackend.XGBOOST
+    quantiles: tuple[float, ...] = ()
+    data_fingerprint: str = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        try:
+            family = ModelFamily(self.family)
+            backend = ModelBackend(self.backend)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Model family or backend is unsupported.") from error
+        if not isinstance(self.target_name, str):
+            raise TypeError("target_name must be a string.")
+        target = self.target_name.strip()
+        if not _SAFE_TARGET.fullmatch(target):
+            raise ValueError(
+                "target_name may contain only letters, digits, '.', '_' and '-'."
+            )
+        if not isinstance(self.horizon, int) or isinstance(self.horizon, bool):
+            raise TypeError("horizon must be an integer.")
+        if self.horizon <= 0:
+            raise ValueError("horizon must be positive.")
+        quantiles = tuple(self.quantiles)
+        if family is ModelFamily.QUANTILE:
+            quantiles = _validated_quantiles(quantiles)
+        elif quantiles:
+            raise ValueError("Only quantile production keys may contain quantiles.")
+        if family is ModelFamily.RANKING and target != TARGET_RELEVANCE:
+            raise ValueError("The production ranker must use Target_Relevance.")
+        object.__setattr__(self, "family", family)
+        object.__setattr__(self, "backend", backend)
+        object.__setattr__(self, "target_name", target)
+        object.__setattr__(self, "quantiles", quantiles)
+        object.__setattr__(
+            self,
+            "data_fingerprint",
+            fingerprint(
+                {
+                    "scope": "production",
+                    "stage": self.stage.value,
+                    "family": family.value,
+                    "target_name": target,
+                    "horizon": self.horizon,
+                    "backend": backend.value,
+                    "quantiles": quantiles,
+                }
+            ),
+        )
+
+    @property
+    def stage(self) -> ModelStage:
+        """Return the architectural stage implied by the model family."""
+        return (
+            ModelStage.STAGE_B
+            if self.family is ModelFamily.RANKING
+            else ModelStage.STAGE_A
+        )
+
+    @property
+    def name(self) -> str:
+        """Return a deterministic deployment-safe model name."""
+        quantile_suffix = (
+            "-q" + "-".join(f"{value:g}" for value in self.quantiles)
+            if self.quantiles
+            else ""
+        )
+        return (
+            f"production-{self.stage.value}-{self.family.value}-"
+            f"{self.target_name}-h{self.horizon}-{self.backend.value}"
+            f"{quantile_suffix}"
         )
 
 

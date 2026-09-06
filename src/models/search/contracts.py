@@ -7,11 +7,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
+from typing import cast
+
+import pandas as pd
 
 from src.core.cache import fingerprint
-from src.validation import InnerTemporalPlan
+from src.core.exceptions import ArtifactContractError
+from src.validation import InnerTemporalFold, InnerTemporalPlan
 
-from ..contracts import ModelKey
+from ..contracts import ModelBackend, ModelFamily, ModelKey, ModelStage
 
 
 class SearchDirection(StrEnum):
@@ -70,6 +74,43 @@ class HyperparameterTrial:
             fingerprint(dict(parameters)),
         )
 
+    def to_dict(self) -> dict[str, object]:
+        """Return a canonical JSON-compatible trial payload."""
+        return {
+            "trial_id": self.trial_id,
+            "parameters": dict(self.parameters),
+            "fold_scores": list(self.fold_scores),
+            "mean_score": self.mean_score,
+            "score_std": self.score_std,
+            "candidate_fingerprint": self.candidate_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> HyperparameterTrial:
+        """Reconstruct and verify one serialized successful trial."""
+        if not isinstance(value, Mapping):
+            raise TypeError("Serialized trial must be a mapping.")
+        try:
+            result = cls(
+                trial_id=int(cast(int, value["trial_id"])),
+                parameters=cast(Mapping[str, object], value["parameters"]),
+                fold_scores=tuple(
+                    float(cast(float, item))
+                    for item in cast(list[object], value["fold_scores"])
+                ),
+                mean_score=float(cast(float, value["mean_score"])),
+                score_std=float(cast(float, value["score_std"])),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "Serialized hyperparameter trial is invalid."
+            ) from error
+        if value.get("candidate_fingerprint") != result.candidate_fingerprint:
+            raise ArtifactContractError(
+                "Serialized trial candidate fingerprint is invalid."
+            )
+        return result
+
 
 @dataclass(frozen=True, slots=True)
 class HyperparameterTrialFailure:
@@ -90,6 +131,32 @@ class HyperparameterTrialFailure:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} cannot be blank.")
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a canonical JSON-compatible failed-trial payload."""
+        return {
+            "trial_id": self.trial_id,
+            "parameters": dict(self.parameters),
+            "error_type": self.error_type,
+            "message": self.message,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> HyperparameterTrialFailure:
+        """Reconstruct one serialized failed trial."""
+        if not isinstance(value, Mapping):
+            raise TypeError("Serialized trial failure must be a mapping.")
+        try:
+            return cls(
+                trial_id=int(cast(int, value["trial_id"])),
+                parameters=cast(Mapping[str, object], value["parameters"]),
+                error_type=str(value["error_type"]),
+                message=str(value["message"]),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "Serialized hyperparameter trial failure is invalid."
+            ) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,3 +258,160 @@ class TemporalSearchResult:
     def best_parameter_overrides(self) -> Mapping[str, object]:
         """Explicit alias documenting that baseline parameters are not repeated."""
         return self.best_trial.parameters
+
+    def to_dict(self) -> dict[str, object]:
+        """Return the complete, canonical inner-search audit payload."""
+        return {
+            "key": _model_key_to_dict(self.key),
+            "backend": self.backend,
+            "objective_name": self.objective_name,
+            "direction": self.direction.value,
+            "inner_plan": _inner_plan_to_dict(self.inner_plan),
+            "dataset_fingerprint": self.dataset_fingerprint,
+            "search_configuration_fingerprint": (
+                self.search_configuration_fingerprint
+            ),
+            "trials": [value.to_dict() for value in self.trials],
+            "failures": [value.to_dict() for value in self.failures],
+            "best_trial_id": self.best_trial_id,
+            "data_fingerprint": self.data_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> TemporalSearchResult:
+        """Reconstruct and fully verify a persisted inner-search audit."""
+        if not isinstance(value, Mapping):
+            raise TypeError("Serialized temporal search must be a mapping.")
+        try:
+            raw_trials = cast(list[object], value["trials"])
+            raw_failures = cast(list[object], value["failures"])
+            result = cls(
+                key=_model_key_from_dict(
+                    cast(Mapping[str, object], value["key"])
+                ),
+                backend=str(value["backend"]),
+                objective_name=str(value["objective_name"]),
+                direction=SearchDirection(str(value["direction"])),
+                inner_plan=_inner_plan_from_dict(
+                    cast(Mapping[str, object], value["inner_plan"])
+                ),
+                dataset_fingerprint=str(value["dataset_fingerprint"]),
+                search_configuration_fingerprint=str(
+                    value["search_configuration_fingerprint"]
+                ),
+                trials=tuple(
+                    HyperparameterTrial.from_dict(
+                        cast(Mapping[str, object], item)
+                    )
+                    for item in raw_trials
+                ),
+                failures=tuple(
+                    HyperparameterTrialFailure.from_dict(
+                        cast(Mapping[str, object], item)
+                    )
+                    for item in raw_failures
+                ),
+                best_trial_id=int(cast(int, value["best_trial_id"])),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "Serialized temporal hyperparameter search is invalid."
+            ) from error
+        if value.get("data_fingerprint") != result.data_fingerprint:
+            raise ArtifactContractError(
+                "Temporal-search data fingerprint is inconsistent."
+            )
+        return result
+
+
+def _model_key_to_dict(value: ModelKey) -> dict[str, object]:
+    return {
+        "stage": value.stage.value,
+        "family": value.family.value,
+        "target_name": value.target_name,
+        "horizon": value.horizon,
+        "fold_id": value.fold_id,
+        "backend": value.backend.value,
+        "quantiles": list(value.quantiles),
+    }
+
+
+def _model_key_from_dict(value: Mapping[str, object]) -> ModelKey:
+    try:
+        return ModelKey(
+            stage=ModelStage(str(value["stage"])),
+            family=ModelFamily(str(value["family"])),
+            target_name=str(value["target_name"]),
+            horizon=int(cast(int, value["horizon"])),
+            fold_id=int(cast(int, value["fold_id"])),
+            backend=ModelBackend(str(value["backend"])),
+            quantiles=tuple(
+                float(cast(float, item))
+                for item in cast(list[object], value["quantiles"])
+            ),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ArtifactContractError("Serialized model key is invalid.") from error
+
+
+def _inner_plan_to_dict(value: InnerTemporalPlan) -> dict[str, object]:
+    return {
+        "horizon": value.horizon,
+        "outer_training_fingerprint": value.outer_training_fingerprint,
+        "folds": [
+            {
+                "fold_id": fold.fold_id,
+                "horizon": fold.horizon,
+                "train_dates": [item.isoformat() for item in fold.train_dates],
+                "validation_dates": [
+                    item.isoformat() for item in fold.validation_dates
+                ],
+                "purge_sessions": fold.purge_sessions,
+                "data_fingerprint": fold.data_fingerprint,
+            }
+            for fold in value.folds
+        ],
+        "data_fingerprint": value.data_fingerprint,
+    }
+
+
+def _inner_plan_from_dict(value: Mapping[str, object]) -> InnerTemporalPlan:
+    try:
+        folds = tuple(
+            _inner_fold_from_dict(cast(Mapping[str, object], item))
+            for item in cast(list[object], value["folds"])
+        )
+        result = InnerTemporalPlan(
+            horizon=int(cast(int, value["horizon"])),
+            outer_training_fingerprint=str(value["outer_training_fingerprint"]),
+            folds=folds,
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ArtifactContractError(
+            "Serialized inner temporal plan is invalid."
+        ) from error
+    if value.get("data_fingerprint") != result.data_fingerprint:
+        raise ArtifactContractError("Inner-plan fingerprint is inconsistent.")
+    return result
+
+
+def _inner_fold_from_dict(value: Mapping[str, object]) -> InnerTemporalFold:
+    try:
+        result = InnerTemporalFold(
+            fold_id=int(cast(int, value["fold_id"])),
+            horizon=int(cast(int, value["horizon"])),
+            train_dates=pd.DatetimeIndex(
+                cast(list[object], value["train_dates"])
+            ),
+            validation_dates=pd.DatetimeIndex(
+                cast(list[object], value["validation_dates"])
+            ),
+            purge_sessions=int(cast(int, value["purge_sessions"])),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ArtifactContractError(
+            "Serialized inner temporal fold is invalid."
+        ) from error
+    if value.get("data_fingerprint") != result.data_fingerprint:
+        raise ArtifactContractError("Inner-fold fingerprint is inconsistent.")
+    return result

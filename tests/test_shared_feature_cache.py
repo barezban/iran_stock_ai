@@ -45,7 +45,7 @@ def test_close_and_final_return_bases_are_explicit() -> None:
     expected_final = frame[FINAL].pct_change()
     pd.testing.assert_series_equal(cache.close_returns, expected_close)
     pd.testing.assert_series_equal(cache.final_returns, expected_final)
-    pd.testing.assert_series_equal(cache.returns, expected_close)
+    pd.testing.assert_series_equal(cache.close_returns, expected_close)
 
 
 def test_cache_preserves_required_open_series() -> None:

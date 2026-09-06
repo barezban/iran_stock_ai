@@ -94,7 +94,7 @@ class ExpansionContractionConfig:
             validate_windows(
                 "expansion_windows",
                 self.expansion_windows,
-                minimum_count=2,
+                minimum_count=1 if self.feature_prefix != "EXP" else 2,
             ),
         )
 
@@ -257,6 +257,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._expansion_features(data, external_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._expansion_contraction_intelligence(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -430,7 +433,6 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         short_window = windows[0]
         long_window = windows[-1]
         window_pair = f"{short_window}_{long_window}"
-        zscore_windows = windows[1:] if len(windows) > 1 else windows
 
         range_vs_mean: dict[int, pd.Series] = {}
         body_vs_mean: dict[int, pd.Series] = {}
@@ -486,15 +488,9 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
                 valid_range=(0.0, None),
             )
 
-        # ==========================================================
-        # 6. Range z-score
-        # ==========================================================
-
-        for window in zscore_windows:
-            mean_range = candle_range.rolling(
-                window=window,
-                min_periods=window,
-            ).mean()
+            # ==========================================================
+            # 6. Range z-score and std and percentile
+            # ==========================================================
 
             std_range = candle_range.rolling(
                 window=window,
@@ -510,15 +506,23 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
                 postfix=str(window),
             )
 
-        # ==========================================================
-        # 7. Body z-score
-        # ==========================================================
+            self._add_feature(
+                df,
+                "RangeSTD",
+                std_range,
+                postfix=str(window),
+            )
 
-        for window in zscore_windows:
-            mean_body = abs_body.rolling(
-                window=window,
-                min_periods=window,
-            ).mean()
+            self._add_feature(
+                df,
+                "RangePercentile",
+                utils.rolling_percentile(candle_range, window),
+                postfix=str(window),
+            )
+
+            # ==========================================================
+            # 7. Body z-score ans std and percentile
+            # ==========================================================
 
             std_body = abs_body.rolling(
                 window=window,
@@ -531,6 +535,20 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
                 df,
                 "BodyZScore",
                 body_zscore,
+                postfix=str(window),
+            )
+
+            self._add_feature(
+                df,
+                "BodySTD",
+                std_body,
+                postfix=str(window),
+            )
+
+            self._add_feature(
+                df,
+                "BodyPercentile",
+                utils.rolling_percentile(abs_body, window),
                 postfix=str(window),
             )
 
@@ -1098,50 +1116,6 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         )
 
         # ==========================================================
-        # 35. Range percentile
-        #
-        # Position of today's range relative to recent ranges.
-        # ==========================================================
-
-        for window in zscore_windows:
-            range_percentile = candle_range.rolling(
-                window=window,
-                min_periods=window,
-            ).apply(
-                lambda x: (np.sum(x < x[-1]) + 0.5 * np.sum(x == x[-1])) / len(x),
-                raw=True,
-            )
-
-            self._add_feature(
-                df,
-                "RangePercentile",
-                range_percentile,
-                postfix=str(window),
-                normalized=True,
-            )
-
-        # ==========================================================
-        # 36. Body percentile
-        # ==========================================================
-
-        for window in zscore_windows:
-            body_percentile = abs_body.rolling(
-                window=window,
-                min_periods=window,
-            ).apply(
-                lambda x: (np.sum(x < x[-1]) + 0.5 * np.sum(x == x[-1])) / len(x),
-                raw=True,
-            )
-
-            self._add_feature(
-                df,
-                "BodyPercentile",
-                body_percentile,
-                postfix=str(window),
-                normalized=True,
-            )
-
-        # ==========================================================
         # 37. Range change rate
         # ==========================================================
 
@@ -1208,6 +1182,88 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
             f"CompressionExpansionTransition{window_pair}",
             transition_score,
             valid_range=(0.0, None),
+        )
+
+        return df
+
+    def _expansion_contraction_intelligence(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Generate a composite signal score for the expansion-contraction regime.
+
+        The score combines:
+            - Directional expansion strength (signed magnitude)
+            - Squeeze intensity (contraction setup)
+            - Compression-to-expansion transition
+            - Volatility regime change (short vs long term)
+
+        Returns:
+            pd.DataFrame: df with added 'SignalScore' column.
+        """
+        # Determine the window pair used for the long-term features
+        windows = self._config.expansion_windows
+        short_window = windows[0]
+        long_window = windows[-1]
+        pair_postfix = f"{short_window}_{long_window}"
+
+        # Retrieve required features
+        directional_expansion = self._get_feature(
+            df, "DirectionalExpansionStrength", postfix=str(long_window)
+        ).astype(np.float64)
+
+        squeeze_intensity = self._get_feature(
+            df, "SqueezeIntensity", postfix=pair_postfix
+        ).astype(np.float64)
+
+        compression_expansion_transition = self._get_feature(
+            df, "CompressionExpansionTransition", postfix=pair_postfix
+        ).astype(np.float64)
+
+        volatility_regime_change = self._get_feature(
+            df, "VolatilityRegimeChange", postfix=pair_postfix
+        ).astype(np.float64)
+
+        # Compute components
+        # 1. Directional expansion (already signed)
+        # 2. Squeeze setup: positive when squeezed, multiplied by sign of expansion direction
+        expansion_direction = np.sign(directional_expansion)
+        squeeze_setup = squeeze_intensity * expansion_direction
+
+        # 3. Transition score: use sign of expansion to give direction
+        # compression_expansion_transition is already non-negative; we can scale it by direction
+        transition_directional = compression_expansion_transition * expansion_direction
+
+        # 4. Volatility regime change (already signed, positive = short > long)
+
+        # Weighted combination
+        signal = (
+            0.35 * directional_expansion
+            + 0.25 * squeeze_setup
+            + 0.25 * transition_directional
+            + 0.15 * volatility_regime_change
+        )
+
+        # Compress to [-1, 1] and handle missing values
+        signal = np.tanh(signal)
+        signal = pd.Series(signal, index=df.index, dtype=np.float64)
+
+        # Only keep where all components are available (optional)
+        required = pd.concat(
+            [
+                directional_expansion,
+                squeeze_intensity,
+                compression_expansion_transition,
+                volatility_regime_change,
+            ],
+            axis=1,
+        )
+        signal = signal.where(required.notna().all(axis=1))
+
+        self._add_feature(
+            df=df,
+            name="SignalScore",
+            values=signal,
+            normalized=True,
+            valid_range=(-1.0, 1.0),
         )
 
         return df

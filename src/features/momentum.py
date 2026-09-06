@@ -447,7 +447,7 @@ class MomentumFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="Return",
-            values=cache.returns,
+            values=cache.close_returns,
         )
 
         ###########################################################################

@@ -170,7 +170,7 @@ class GapFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self._config.enabled:
-            return df
+            return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
 
@@ -183,6 +183,9 @@ class GapFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._gap_features(data, external_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._gap_intelligence(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -738,6 +741,49 @@ class GapFeatures(BaseFeatureGenerator):
             "GapVsCurrentRange",
             open_gap.abs() / current_range,
             valid_range=(0.0, None),
+        )
+
+        return df
+
+
+    def _gap_intelligence(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Generate a single composite gap signal score.
+
+        The score combines:
+            - Direction (bullish/bearish)
+            - Magnitude (size of gap relative to price)
+            - Fill percentage (less fill = stronger signal)
+            - Intraday continuation (move in gap direction)
+
+        Returns:
+            pd.DataFrame: df with added 'GapSignalScore' column.
+        """
+        # Retrieve required features
+        open_gap_pct = self._get_feature(df, "OpenGapPct")
+        gap_continuation = self._get_feature(df, "GapContinuationStrength")
+        gap_fill = self._get_feature(df, "GapFillPct")
+
+        # Initialize score with 0.0 (neutral)
+        score = pd.Series(0.0, index=df.index, dtype=np.float64)
+
+        # Only compute where a gap exists
+        valid = open_gap_pct.notna() & (open_gap_pct != 0.0)
+        if valid.any():
+            direction = np.sign(open_gap_pct.loc[valid])           # +1 or -1
+            magnitude = np.abs(open_gap_pct.loc[valid])            # size
+            fill_penalty = 1.0 - gap_fill.loc[valid].fillna(0.0)   # unfilled = higher
+            cont_boost = 1.0 + np.abs(gap_continuation.loc[valid].fillna(0.0))
+
+            raw = direction * magnitude * fill_penalty * cont_boost
+            score.loc[valid] = np.tanh(raw * 2.0)  # scale factor to keep reasonable range
+
+        self._add_feature(
+            df=df,
+            name="GapSignalScore",
+            values=score,
+            normalized=True,
+            valid_range=(-1.0, 1.0)
         )
 
         return df

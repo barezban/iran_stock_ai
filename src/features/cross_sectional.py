@@ -197,6 +197,28 @@ class CrossSectionalConfig:
 
     require_sector_column: bool = False
 
+    # Independently selectable inference/training feature families.
+    include_return_ranks: bool = True
+    include_return_zscores: bool = True
+    include_excess_returns: bool = True
+    include_momentum_ranks: bool = True
+    include_momentum_zscores: bool = True
+    include_volume_ranks: bool = True
+    include_volume_zscores: bool = True
+    include_liquidity_ranks: bool = True
+    include_liquidity_zscores: bool = True
+    include_liquidity_excess: bool = True
+    include_volatility_ranks: bool = True
+    include_volatility_zscores: bool = True
+    include_volatility_excess: bool = True
+    include_downside_risk_ranks: bool = True
+    include_downside_risk_zscores: bool = True
+    include_risk_adjusted_ranks: bool = True
+    include_risk_adjusted_zscores: bool = True
+    include_technical_ranks: bool = True
+    include_technical_zscores: bool = True
+    include_technical_excess: bool = True
+
     ###############################################################################
     # Iteration 2: Return and momentum sources
     ###############################################################################
@@ -589,6 +611,17 @@ class CrossSectionalConfig:
                 raise TypeError(f"{item.name} must be boolean.")
         prefix = validate_non_blank("feature_prefix", self.feature_prefix)
         object.__setattr__(self, "feature_prefix", prefix)
+
+        if not self.strict_source_columns and self.return_rank_columns is None:
+            default_return_columns = type(self).__dataclass_fields__[
+                "return_leadership_columns"
+            ].default
+            if self.return_leadership_columns == default_return_columns:
+                object.__setattr__(
+                    self,
+                    "return_leadership_columns",
+                    (f"{prefix}_ROC_3_Rank", f"{prefix}_ROC_5_Rank"),
+                )
 
         legacy_aliases = {
             "return_rank_columns": "return_leadership_columns",
@@ -1148,7 +1181,7 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         """
 
         if not self._config.enabled:
-            return df
+            return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
 
@@ -1182,7 +1215,24 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         
         data = self._cross_sectional_intelligence(data, cache)
 
-        return self.finalize_frame(data, source_columns)
+        data = self.finalize_frame(data, source_columns)
+        if self._config.fillna:
+            data = self._sanitize(data, self.generated_features)
+        return data
+
+    @staticmethod
+    def _sanitize(
+        df: pd.DataFrame,
+        generated_columns: Sequence[str],
+    ) -> pd.DataFrame:
+        """Replace infinities only in generated columns, preserving source data."""
+        result = df.copy()
+        columns = [column for column in generated_columns if column in result]
+        if columns:
+            result.loc[:, columns] = result.loc[:, columns].replace(
+                [np.inf, -np.inf], np.nan
+            )
+        return result
 
     ###########################################################################
     # Validation
@@ -1659,8 +1709,14 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         ).transform("sum")
         distinct_count = grouped.transform("nunique")
 
-        denominator = (valid_count - 1).where(valid_count.gt(1))
-        rank = (ordinal_rank - 1.0) / denominator
+        rank_min = ordinal_rank.groupby(
+            group_keys, sort=False, observed=True
+        ).transform("min")
+        rank_max = ordinal_rank.groupby(
+            group_keys, sort=False, observed=True
+        ).transform("max")
+        denominator = (rank_max - rank_min).where(rank_max.gt(rank_min))
+        rank = (ordinal_rank - rank_min) / denominator
 
         neutral_group = valid_count.le(1) | distinct_count.le(1)
         rank = rank.mask(neutral_group & numeric.notna(), 0.5)
@@ -1904,6 +1960,19 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         return values
 
     @staticmethod
+    def _configured_as_lower_is_better(
+        source_name: str,
+        configured_names: Sequence[str],
+    ) -> bool:
+        """Match canonical source names and accepted legacy suffix aliases."""
+        return any(
+            source_name == configured
+            or configured.endswith(f"_{source_name}")
+            or source_name.endswith(f"_{configured}")
+            for configured in configured_names
+        )
+
+    @staticmethod
     def _cross_sectional_name(name: str, postfix: str) -> str:
         # return '_'.join(name.split('_')[1:]) + '_' + postfix
 
@@ -1956,16 +2025,27 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         existing: list[str] = []
         missing: list[str] = []
 
+        aliases = {
+            "MOM_Return": ("Return",),
+            "MOM_ROC3": ("ROC_3", "ROC3"),
+            "MOM_ROC5": ("ROC_5", "ROC5"),
+            "VOL_RelativeVolume20": ("RelativeVolume20",),
+            "VOLA_ATRRatio14": ("ATRRatio14",),
+            "TRN_TrendAgreement": ("TrendConsistency",),
+            "TRN_TrendStrength20": ("TrendConsistency",),
+        }
         for name in names:
-            if name in df.columns:
-                existing.append(name)
+            candidates = (name, *aliases.get(name, ()))
+            resolved = next((candidate for candidate in candidates if candidate in df), None)
+            if resolved is not None:
+                existing.append(resolved)
             else:
                 missing.append(name)
 
         if missing and self._config.strict_source_columns:
             raise ValueError(f"{context} requires missing source features: {missing}.")
 
-        return tuple(existing)
+        return tuple(dict.fromkeys(existing))
 
     ###############################################################################
     # Return Cross-Sectional Features
@@ -2013,49 +2093,34 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # 1. Percentile rank
         ###########################################################################
 
-        rank = self._percentile_rank(
-            source,
-            cache,
-            ascending=True,
-        )
-
-        self._add_feature(
-            df,
-            self._cross_sectional_name(source_name, "Rank"),
-            rank,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
+        if self._config.include_return_ranks:
+            rank = self._percentile_rank(source, cache, ascending=True)
+            self._add_feature(
+                df, self._cross_sectional_name(source_name, "Rank"), rank,
+                normalized=True, valid_range=(0.0, 1.0),
+            )
 
         ###########################################################################
         # 2. Cross-sectional z-score
         ###########################################################################
 
-        zscore = self._zscore(
-            source,
-            cache,
-        )
-
-        self._add_feature(
-            df,
-            self._cross_sectional_name(source_name, "ZScore"),
-            zscore,
-        )
+        if self._config.include_return_zscores:
+            self._add_feature(
+                df,
+                self._cross_sectional_name(source_name, "ZScore"),
+                self._zscore(source, cache),
+            )
 
         ###########################################################################
         # 3. Excess return
         ###########################################################################
 
-        excess = self._demean(
-            source,
-            cache,
-        )
-
-        self._add_feature(
-            df,
-            self._cross_sectional_name(source_name, "Excess"),
-            excess,
-        )
+        if self._config.include_excess_returns:
+            self._add_feature(
+                df,
+                self._cross_sectional_name(source_name, "Excess"),
+                self._demean(source, cache),
+            )
 
     ###############################################################################
     # Momentum Cross-Sectional Features
@@ -2089,34 +2154,22 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # 1. Percentile rank
         ###########################################################################
 
-        rank = self._percentile_rank(
-            source,
-            cache,
-            ascending=True,
-        )
-
-        self._add_feature(
-            df,
-            self._cross_sectional_name(source_name, "Rank"),
-            rank,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
+        if self._config.include_momentum_ranks:
+            rank = self._percentile_rank(source, cache, ascending=True)
+            self._add_feature(
+                df, self._cross_sectional_name(source_name, "Rank"), rank,
+                normalized=True, valid_range=(0.0, 1.0),
+            )
 
         ###########################################################################
         # 2. Cross-sectional z-score
         ###########################################################################
 
-        zscore = self._zscore(
-            source,
-            cache,
-        )
-
-        self._add_feature(
-            df,
-            self._cross_sectional_name(source_name, "ZScore"),
-            zscore,
-        )
+        if self._config.include_momentum_zscores:
+            self._add_feature(
+                df, self._cross_sectional_name(source_name, "ZScore"),
+                self._zscore(source, cache),
+            )
 
     ###############################################################################
     # Volume Cross-Sectional Features
@@ -2202,7 +2255,9 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         if source is None:
             return
 
-        lower_is_better = source_name in self._config.lower_is_better_liquidity_features
+        lower_is_better = self._configured_as_lower_is_better(
+            source_name, self._config.lower_is_better_liquidity_features
+        )
 
         ###########################################################################
         # 1. Liquidity percentile rank
@@ -2290,7 +2345,9 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         if source is None:
             return
 
-        lower_is_better = source_name in self._config.lower_is_better_risk_features
+        lower_is_better = self._configured_as_lower_is_better(
+            source_name, self._config.lower_is_better_risk_features
+        )
 
         ###########################################################################
         # 1. Safety percentile rank
@@ -2373,7 +2430,9 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         if source is None:
             return
 
-        lower_is_better = source_name in self._config.lower_is_better_risk_features
+        lower_is_better = self._configured_as_lower_is_better(
+            source_name, self._config.lower_is_better_risk_features
+        )
 
         ###########################################################################
         # 1. Safety rank
@@ -2436,7 +2495,9 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         if source is None:
             return
 
-        lower_is_better = source_name in self._config.lower_is_better_risk_features
+        lower_is_better = self._configured_as_lower_is_better(
+            source_name, self._config.lower_is_better_risk_features
+        )
 
         ###########################################################################
         # 1. Quality percentile rank
@@ -2505,7 +2566,9 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
 
         source = df[source_name]
 
-        lower_is_better = source_name in self._config.lower_is_better_technical_features
+        lower_is_better = self._configured_as_lower_is_better(
+            source_name, self._config.lower_is_better_technical_features
+        )
 
         ###########################################################################
         # 1. Strength percentile rank
@@ -3469,9 +3532,27 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # Resolve upstream features
         ###########################################################################
 
-        return_source_columns = self._config.return_feature_columns
-
-        momentum_source_columns = self._config.momentum_feature_columns
+        return_enabled = any((
+            self._config.include_return_ranks,
+            self._config.include_return_zscores,
+            self._config.include_excess_returns,
+        ))
+        momentum_enabled = any((
+            self._config.include_momentum_ranks,
+            self._config.include_momentum_zscores,
+        ))
+        return_source_columns = (
+            self._resolve_source_features(
+                df, self._config.return_feature_columns,
+                context="Cross-sectional return features",
+            ) if return_enabled else ()
+        )
+        momentum_source_columns = (
+            self._resolve_source_features(
+                df, self._config.momentum_feature_columns,
+                context="Cross-sectional momentum features",
+            ) if momentum_enabled else ()
+        )
 
         ###########################################################################
         # Return features
@@ -3501,9 +3582,11 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
 
         rank_names: list[str] = []
 
-        rank_names.extend(self._cross_sectional_name(source_name, "Rank") for source_name in return_source_columns)
+        if self._config.include_return_ranks:
+            rank_names.extend(self._cross_sectional_name(source_name, "Rank") for source_name in return_source_columns)
 
-        rank_names.extend(self._cross_sectional_name(source_name, "Rank") for source_name in momentum_source_columns)
+        if self._config.include_momentum_ranks:
+            rank_names.extend(self._cross_sectional_name(source_name, "Rank") for source_name in momentum_source_columns)
 
         rank_names = list(self._resolve_generated_features(df, rank_names))
 
@@ -3578,9 +3661,24 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # Resolve source features
         ###########################################################################
 
-        volume_source_columns = self._config.volume_feature_columns
-
-        liquidity_source_columns = self._config.liquidity_feature_columns
+        volume_enabled = self._config.include_volume_ranks or self._config.include_volume_zscores
+        liquidity_enabled = any((
+            self._config.include_liquidity_ranks,
+            self._config.include_liquidity_zscores,
+            self._config.include_liquidity_excess,
+        ))
+        volume_source_columns = (
+            self._resolve_source_features(
+                df, self._config.volume_feature_columns,
+                context="Cross-sectional volume features",
+            ) if volume_enabled else ()
+        )
+        liquidity_source_columns = (
+            self._resolve_source_features(
+                df, self._config.liquidity_feature_columns,
+                context="Cross-sectional liquidity features",
+            ) if liquidity_enabled else ()
+        )
 
         ###########################################################################
         # Generate volume features
@@ -3696,11 +3794,28 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # Resolve upstream sources
         ###########################################################################
 
-        volatility_sources = self._config.volatility_feature_columns
-
-        downside_sources = self._config.downside_risk_feature_columns
-
-        risk_adjusted_sources = self._config.risk_adjusted_feature_columns
+        volatility_sources = (
+            self._resolve_source_features(
+                df, self._config.volatility_feature_columns,
+                context="Cross-sectional volatility features",
+            ) if any((self._config.include_volatility_ranks,
+                      self._config.include_volatility_zscores,
+                      self._config.include_volatility_excess)) else ()
+        )
+        downside_sources = (
+            self._resolve_source_features(
+                df, self._config.downside_risk_feature_columns,
+                context="Cross-sectional downside-risk features",
+            ) if (self._config.include_downside_risk_ranks or
+                  self._config.include_downside_risk_zscores) else ()
+        )
+        risk_adjusted_sources = (
+            self._resolve_source_features(
+                df, self._config.risk_adjusted_feature_columns,
+                context="Cross-sectional risk-adjusted features",
+            ) if (self._config.include_risk_adjusted_ranks or
+                  self._config.include_risk_adjusted_zscores) else ()
+        )
 
         ###########################################################################
         # Volatility features
@@ -3817,6 +3932,12 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         It consumes features already generated by the single-stock technical
         modules and compares them across the contemporaneous universe.
         """
+        if not any((
+            self._config.include_technical_ranks,
+            self._config.include_technical_zscores,
+            self._config.include_technical_excess,
+        )):
+            return df
 
         ###########################################################################
         # 1. Trend
@@ -3954,22 +4075,33 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # Resolve upstream sources
         ###########################################################################
 
-        return_sources = self._resolve_source_features(
-            df,
-            self._config.sector_return_feature_columns,
-            context="Sector-relative return features",
+        return_sources = (
+            self._resolve_source_features(
+                df,
+                self._config.sector_return_feature_columns,
+                context="Sector-relative return features",
+            ) if any((self._config.include_return_ranks,
+                      self._config.include_return_zscores,
+                      self._config.include_excess_returns)) else ()
         )
 
-        momentum_sources = self._resolve_source_features(
-            df,
-            self._config.sector_momentum_feature_columns,
-            context="Sector-relative momentum features",
+        momentum_sources = (
+            self._resolve_source_features(
+                df,
+                self._config.sector_momentum_feature_columns,
+                context="Sector-relative momentum features",
+            ) if (self._config.include_momentum_ranks or
+                  self._config.include_momentum_zscores) else ()
         )
 
-        technical_sources = self._resolve_source_features(
-            df,
-            self._config.sector_technical_feature_columns,
-            context="Sector-relative technical features",
+        technical_sources = (
+            self._resolve_source_features(
+                df,
+                self._config.sector_technical_feature_columns,
+                context="Sector-relative technical features",
+            ) if any((self._config.include_technical_ranks,
+                      self._config.include_technical_zscores,
+                      self._config.include_technical_excess)) else ()
         )
 
         ###########################################################################

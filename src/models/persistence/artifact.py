@@ -9,7 +9,7 @@ import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import pandas as pd
 
@@ -33,13 +33,17 @@ from ..contracts import (
     ModelTrainingSpec,
 )
 from ..estimators import XGBoostEstimatorAdapter
+from ..search.contracts import TemporalSearchResult
 from .contracts import (
     MODEL_ARTIFACT_FORMAT_VERSION,
     MODEL_ARTIFACT_SCHEMA_VERSION,
     MODEL_NATIVE_PAYLOAD,
+    MODEL_TRAINING_EVIDENCE_PAYLOAD,
+    FoldTrainingEvidence,
     ModelArtifactAttachment,
     ModelArtifactBundle,
     ModelArtifactWriteResult,
+    ParameterSelectionSource,
 )
 
 
@@ -72,12 +76,14 @@ def _model_data_fingerprint(
     training_spec_fingerprint: str,
     training_fingerprint: str,
     validation_fingerprint: str | None,
+    training_evidence_fingerprint: str,
 ) -> str:
     return fingerprint(
         {
             "training_spec": training_spec_fingerprint,
             "training": training_fingerprint,
             "validation": validation_fingerprint,
+            "training_evidence": training_evidence_fingerprint,
         }
     )
 
@@ -98,9 +104,15 @@ class ModelArtifactWriter:
         *,
         code_version: str,
         attachments: Iterable[ModelArtifactAttachment] = (),
+        search_result: TemporalSearchResult | None = None,
     ) -> ModelArtifactWriteResult:
         """Validate lineage, then atomically publish a model generation."""
         self._validate_adapter(adapter, specification)
+        evidence = self._training_evidence(
+            adapter,
+            specification,
+            search_result,
+        )
         normalized_attachments = self._attachments(attachments)
         self._validate_source_lineage(specification)
         output = self.key_root(specification.key)
@@ -110,6 +122,10 @@ class ModelArtifactWriter:
             try:
                 native_path = adapter.save(temporary / MODEL_NATIVE_PAYLOAD)
                 partitions = [self._partition(native_path)]
+                evidence_path = temporary / MODEL_TRAINING_EVIDENCE_PAYLOAD
+                evidence_path.write_text(evidence.to_json(), encoding="utf-8")
+                _fsync_file(evidence_path)
+                partitions.append(self._partition(evidence_path))
                 media_types: dict[str, str] = {}
                 for attachment in normalized_attachments:
                     path = temporary / attachment.name
@@ -126,6 +142,7 @@ class ModelArtifactWriter:
                     specification.data_fingerprint,
                     adapter.training_fingerprint,
                     report.validation_fingerprint,
+                    evidence.data_fingerprint,
                 )
                 manifest = ArtifactManifest.create(
                     stage=ArtifactStage.MODELS,
@@ -159,12 +176,13 @@ class ModelArtifactWriter:
                         adapter,
                         specification,
                         media_types,
+                        evidence,
                     ),
                 )
                 generation = output / manifest.artifact_id
                 manifest_path = generation / "manifest.json"
                 if generation.exists():
-                    result = self._reuse_existing(generation, manifest)
+                    result = self._reuse_existing(generation, manifest, evidence)
                     self._publish_latest(output, result.reference)
                     return result
 
@@ -182,6 +200,7 @@ class ModelArtifactWriter:
                     manifest,
                     reference,
                     False,
+                    evidence,
                 )
             finally:
                 if temporary.exists():
@@ -279,6 +298,33 @@ class ModelArtifactWriter:
             )
 
     @staticmethod
+    def _training_evidence(
+        adapter: XGBoostEstimatorAdapter,
+        specification: ModelTrainingSpec,
+        search_result: TemporalSearchResult | None,
+    ) -> FoldTrainingEvidence:
+        report = adapter.last_fit_report
+        assert report is not None
+        if search_result is not None and not isinstance(
+            search_result, TemporalSearchResult
+        ):
+            raise TypeError("search_result must be TemporalSearchResult or None.")
+        return FoldTrainingEvidence(
+            key=specification.key,
+            training_spec_fingerprint=specification.data_fingerprint,
+            dataset_fingerprint=specification.dataset_fingerprint,
+            configuration_fingerprint=specification.configuration_fingerprint,
+            selected_parameters=dict(adapter.parameters),
+            fit_report=report,
+            selection_source=(
+                ParameterSelectionSource.TEMPORAL_SEARCH
+                if search_result is not None
+                else ParameterSelectionSource.FAMILY_DEFAULTS
+            ),
+            temporal_search=search_result,
+        )
+
+    @staticmethod
     def _attachments(
         values: Iterable[ModelArtifactAttachment],
     ) -> tuple[ModelArtifactAttachment, ...]:
@@ -308,6 +354,7 @@ class ModelArtifactWriter:
         adapter: XGBoostEstimatorAdapter,
         specification: ModelTrainingSpec,
         media_types: dict[str, str],
+        evidence: FoldTrainingEvidence,
     ) -> dict[str, object]:
         report = adapter.last_fit_report
         assert report is not None
@@ -334,7 +381,13 @@ class ModelArtifactWriter:
             "training_rows": report.training_rows,
             "validation_rows": report.validation_rows,
             "best_iteration": report.best_iteration,
-            "estimator_parameters_fingerprint": fingerprint(adapter.parameters),
+            "estimator_parameters_fingerprint": (
+                evidence.selected_parameters_fingerprint
+            ),
+            "training_evidence_payload": MODEL_TRAINING_EVIDENCE_PAYLOAD,
+            "training_evidence_fingerprint": evidence.data_fingerprint,
+            "parameter_selection_source": evidence.selection_source.value,
+            "search_result_fingerprint": evidence.search_result_fingerprint,
             "native_payload": MODEL_NATIVE_PAYLOAD,
             "attachment_media_types_json": json.dumps(media_types, sort_keys=True),
         }
@@ -343,6 +396,7 @@ class ModelArtifactWriter:
         self,
         generation: Path,
         expected: ArtifactManifest,
+        evidence: FoldTrainingEvidence,
     ) -> ModelArtifactWriteResult:
         manifest_path = generation / "manifest.json"
         if not manifest_path.is_file():
@@ -364,6 +418,7 @@ class ModelArtifactWriter:
             existing,
             reference,
             True,
+            evidence,
         )
 
     def _reference(
@@ -432,6 +487,82 @@ class ModelArtifactReader:
         self._validate_reference_name(reference, key)
         return reference
 
+    def read_training_evidence(
+        self,
+        reference: ArtifactReference,
+    ) -> FoldTrainingEvidence:
+        """Read checksum-verified fold evidence without loading XGBoost state."""
+        if not isinstance(reference, ArtifactReference):
+            raise TypeError("reference must be ArtifactReference.")
+        manifest = reference.load(
+            Path(self.paths.data_dir),
+            verify_partitions=True,
+        )
+        attributes = manifest.attributes
+        if (
+            manifest.stage is not ArtifactStage.MODELS
+            or manifest.schema_version != MODEL_ARTIFACT_SCHEMA_VERSION
+            or manifest.storage_format != "xgboost-native"
+            or manifest.format_version != MODEL_ARTIFACT_FORMAT_VERSION
+            or attributes.get("artifact_kind") != "trained_model"
+            or attributes.get("training_evidence_payload")
+            != MODEL_TRAINING_EVIDENCE_PAYLOAD
+        ):
+            raise ArtifactContractError(
+                "Reference contains no supported fold-training evidence."
+            )
+        key = self._key(attributes)
+        self._validate_reference_name(reference, key)
+        resolved_manifest = reference.resolve(Path(self.paths.data_dir))
+        expected_manifest = (
+            ModelArtifactWriter(self.paths).key_root(key)
+            / reference.artifact_id
+            / "manifest.json"
+        )
+        partition_paths = {value.relative_path for value in manifest.partitions}
+        source_ids = tuple(value.artifact_id for value in manifest.source_artifacts)
+        if (
+            resolved_manifest != expected_manifest
+            or MODEL_TRAINING_EVIDENCE_PAYLOAD not in partition_paths
+            or len(manifest.source_artifacts) != 2
+            or manifest.source_artifacts[0].stage is not ArtifactStage.DATASETS
+            or manifest.source_artifacts[1].stage is not ArtifactStage.FEATURES
+            or source_ids
+            != (
+                attributes.get("dataset_artifact_id"),
+                attributes.get("selection_artifact_id"),
+            )
+        ):
+            raise ArtifactContractError(
+                "Training evidence is outside the canonical model generation."
+            )
+        evidence = FoldTrainingEvidence.from_json(
+            (resolved_manifest.parent / MODEL_TRAINING_EVIDENCE_PAYLOAD).read_text(
+                encoding="utf-8"
+            )
+        )
+        if (
+            evidence.key != key
+            or evidence.training_spec_fingerprint
+            != attributes.get("training_spec_fingerprint")
+            or evidence.dataset_fingerprint
+            != attributes.get("dataset_fingerprint")
+            or evidence.configuration_fingerprint
+            != manifest.configuration_fingerprint
+            or evidence.selected_parameters_fingerprint
+            != attributes.get("estimator_parameters_fingerprint")
+            or evidence.data_fingerprint
+            != attributes.get("training_evidence_fingerprint")
+            or evidence.selection_source.value
+            != attributes.get("parameter_selection_source")
+            or evidence.search_result_fingerprint
+            != attributes.get("search_result_fingerprint")
+        ):
+            raise ArtifactContractError(
+                "Training evidence differs from its model manifest identity."
+            )
+        return evidence
+
     def read(
         self,
         reference: ArtifactReference,
@@ -458,6 +589,8 @@ class ModelArtifactReader:
             or manifest.format_version != MODEL_ARTIFACT_FORMAT_VERSION
             or attributes.get("artifact_kind") != "trained_model"
             or attributes.get("native_payload") != MODEL_NATIVE_PAYLOAD
+            or attributes.get("training_evidence_payload")
+            != MODEL_TRAINING_EVIDENCE_PAYLOAD
             or len(manifest.source_artifacts) != 2
         ):
             raise ArtifactContractError("Reference is not a supported trained model.")
@@ -511,18 +644,32 @@ class ModelArtifactReader:
             raise ArtifactContractError(
                 "Model attachment metadata contains an unsafe entry."
             ) from error
-        expected_paths = {MODEL_NATIVE_PAYLOAD, *media_types}
+        expected_paths = {
+            MODEL_NATIVE_PAYLOAD,
+            MODEL_TRAINING_EVIDENCE_PAYLOAD,
+            *media_types,
+        }
         if partition_paths != expected_paths:
             raise ArtifactContractError(
                 "Model partitions differ from declared native and attachment payloads."
             )
         try:
             adapter = adapter_class.load(artifact_dir / MODEL_NATIVE_PAYLOAD)
-        except (FileNotFoundError, ModelTrainingError, ValueError) as error:
+            evidence = FoldTrainingEvidence.from_json(
+                (artifact_dir / MODEL_TRAINING_EVIDENCE_PAYLOAD).read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (
+            ArtifactContractError,
+            FileNotFoundError,
+            ModelTrainingError,
+            ValueError,
+        ) as error:
             raise ArtifactContractError(
-                "Native model payload failed adapter validation."
+                "Model or training-evidence payload failed validation."
             ) from error
-        self._validate_loaded(adapter, key, manifest)
+        self._validate_loaded(adapter, evidence, key, manifest)
         attachments = {
             name: (artifact_dir / name).read_bytes() for name in sorted(media_types)
         }
@@ -530,6 +677,7 @@ class ModelArtifactReader:
             adapter=adapter,
             reference=reference,
             manifest=manifest,
+            training_evidence=evidence,
             attachments=attachments,
             attachment_media_types=media_types,
         )
@@ -544,8 +692,8 @@ class ModelArtifactReader:
                 stage=ModelStage(str(attributes.get("stage"))),
                 family=ModelFamily(str(attributes.get("family"))),
                 target_name=str(attributes.get("target_name")),
-                horizon=int(attributes.get("horizon")),
-                fold_id=int(attributes.get("fold_id")),
+                horizon=int(cast(int, attributes.get("horizon"))),
+                fold_id=int(cast(int, attributes.get("fold_id"))),
                 backend=ModelBackend(str(attributes.get("backend"))),
                 quantiles=quantiles,
             )
@@ -571,6 +719,7 @@ class ModelArtifactReader:
     @staticmethod
     def _validate_loaded(
         adapter: XGBoostEstimatorAdapter,
+        evidence: FoldTrainingEvidence,
         key: ModelKey,
         manifest: ArtifactManifest,
     ) -> None:
@@ -597,6 +746,7 @@ class ModelArtifactReader:
                 if attributes.get("validation_fingerprint") is not None
                 else None
             ),
+            str(attributes.get("training_evidence_fingerprint")),
         )
         report = adapter.last_fit_report
         fingerprints = (
@@ -604,6 +754,7 @@ class ModelArtifactReader:
             attributes.get("dataset_fingerprint"),
             attributes.get("training_fingerprint"),
             attributes.get("estimator_parameters_fingerprint"),
+            attributes.get("training_evidence_fingerprint"),
         )
         validation_fingerprint = attributes.get("validation_fingerprint")
         schema = tuple(
@@ -632,6 +783,23 @@ class ModelArtifactReader:
             or report.validation_rows != attributes.get("validation_rows")
             or report.validation_fingerprint != attributes.get("validation_fingerprint")
             or report.best_iteration != attributes.get("best_iteration")
+            or evidence.key != key
+            or evidence.training_spec_fingerprint
+            != attributes.get("training_spec_fingerprint")
+            or evidence.dataset_fingerprint
+            != attributes.get("dataset_fingerprint")
+            or evidence.configuration_fingerprint
+            != manifest.configuration_fingerprint
+            or evidence.fit_report != report
+            or evidence.selected_parameters != adapter.parameters
+            or evidence.selected_parameters_fingerprint
+            != attributes.get("estimator_parameters_fingerprint")
+            or evidence.data_fingerprint
+            != attributes.get("training_evidence_fingerprint")
+            or evidence.selection_source.value
+            != attributes.get("parameter_selection_source")
+            or evidence.search_result_fingerprint
+            != attributes.get("search_result_fingerprint")
             or any(
                 not isinstance(value, str)
                 or len(value) != 64
@@ -649,8 +817,6 @@ class ModelArtifactReader:
                     )
                 )
             )
-            or fingerprint(adapter.parameters)
-            != attributes.get("estimator_parameters_fingerprint")
             or manifest.data_fingerprint != expected_data_fingerprint
             or source_ids
             != (

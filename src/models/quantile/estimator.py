@@ -10,7 +10,7 @@ import pandas as pd
 import xgboost as xgb
 
 from ..configuration import QuantileCrossingPolicy
-from ..contracts import ModelFamily, ModelKey, ModelStage
+from ..contracts import ModelFamily, ModelIdentity, ModelStage
 from ..estimators import XGBoostEstimatorAdapter
 from .contracts import JointQuantilePrediction, quantile_label
 
@@ -20,7 +20,7 @@ class JointQuantileXGBoostAdapter(XGBoostEstimatorAdapter):
 
     def __init__(
         self,
-        model_key: ModelKey,
+        model_key: ModelIdentity,
         parameters: Mapping[str, object],
         *,
         crossing_policy: QuantileCrossingPolicy = "report_and_project",
@@ -92,7 +92,7 @@ class JointQuantileXGBoostAdapter(XGBoostEstimatorAdapter):
     @classmethod
     def _from_persisted_metadata(
         cls,
-        key: ModelKey,
+        key: ModelIdentity,
         parameters: Mapping[str, object],
         adapter_state: object,
     ) -> Self:

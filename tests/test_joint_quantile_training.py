@@ -27,6 +27,7 @@ from src.models import (
     JointQuantileModelTrainer,
     JointQuantileTrainingPipeline,
     JointQuantileXGBoostAdapter,
+    ModelArtifactWriter,
     ModelArtifactWriteResult,
     ModelFamily,
     ModelKey,
@@ -179,7 +180,9 @@ class _ArtifactWriter:
         specification: ModelTrainingSpec,
         *,
         code_version: str,
+        search_result=None,
     ) -> ModelArtifactWriteResult:
+        assert search_result is None
         self.adapters.append(adapter)
         generation = self.root / f"generation-{len(self.adapters)}"
         generation.mkdir(parents=True)
@@ -216,6 +219,11 @@ class _ArtifactWriter:
             manifest,
             reference,
             False,
+            ModelArtifactWriter._training_evidence(  # noqa: SLF001
+                adapter,
+                specification,
+                None,
+            ),
         )
 
 

@@ -9,6 +9,7 @@ import pytest
 from config.constants import TARGET_MAX_RETURN, TARGET_RELEVANCE
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.dataset import Dataset, DatasetMetadata, DatasetSplit
+from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
 from src.dataset_builder import (
     FoldRankingGroups,
@@ -252,6 +253,25 @@ def test_deterministic_search_uses_only_outer_training_scores() -> None:
     )
     assert selected["objective"] == "reg:quantileerror"
     assert selected["quantile_alpha"] == (0.1, 0.5, 0.9)
+
+
+def test_temporal_search_result_serialization_preserves_full_inner_audit() -> None:
+    config = _config()
+    value = _dataset()
+    specification = _specification(value, config)
+    result = TemporalHyperparameterSearch(config).search(specification, value)
+
+    restored = type(result).from_dict(result.to_dict())
+
+    assert restored.data_fingerprint == result.data_fingerprint
+    assert restored.key == result.key
+    assert restored.inner_plan.data_fingerprint == result.inner_plan.data_fingerprint
+    assert restored.trials == result.trials
+
+    corrupted = result.to_dict()
+    corrupted["best_trial_id"] = 999
+    with pytest.raises(ArtifactContractError, match="Serialized temporal"):
+        type(result).from_dict(corrupted)
 
 
 def test_optuna_backend_is_lazy_and_actionably_optional() -> None:

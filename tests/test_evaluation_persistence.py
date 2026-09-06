@@ -238,6 +238,7 @@ def _source_lineage(
         dataset_reference=dataset,
         report_fingerprint=_digest("training-report"),
         estimator_parameters_fingerprint=_digest("estimator-parameters"),
+        training_evidence_fingerprint=_digest("training-evidence"),
     )
 
 

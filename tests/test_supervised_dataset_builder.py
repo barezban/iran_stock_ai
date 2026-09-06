@@ -33,12 +33,12 @@ from src.dataset_builder import (
 from src.features.artifact_io import FeatureDataWriter
 from src.features.base import FeatureSet
 from src.features.cross_sectional_artifact import CrossSectionalArtifactWriter
-from src.features.feature_selector import (
+from src.feature_selection.feature_selector import (
     FeatureSelectionPipeline,
     SelectionFitContext,
     SelectionResult,
 )
-from src.features.selection import (
+from src.feature_selection import (
     SupervisedFeatureSelectionPipeline,
     SupervisedFeatureSelectorConfig,
     SupervisedSelectionArtifactWriter,

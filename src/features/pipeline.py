@@ -202,10 +202,26 @@ class FeaturePipeline(Pipeline):
         operation: str,
     ) -> FeatureSet:
         self.context.cache.pop(VALIDATED_OHLC_FRAME_CACHE_KEY, None)
-        validated_ohlc = self._validate(df)
-        self.context.cache[VALIDATED_OHLC_FRAME_CACHE_KEY] = validated_ohlc
-        source_columns = tuple(str(column) for column in df.columns)
         generators = tuple(self.registry)
+        require_ohlc = not generators or any(
+            generator._configuration is not None
+            and generator.category != "cross_sectional"
+            for generator in generators
+        )
+        validated_ohlc = FeaturePipeline._validate(
+            df,
+            validate_ohlc=require_ohlc,
+            require_ohlc_columns=not (
+                generators
+                and all(
+                    generator.category == "cross_sectional"
+                    for generator in generators
+                )
+            ),
+        )
+        if validated_ohlc is not None:
+            self.context.cache[VALIDATED_OHLC_FRAME_CACHE_KEY] = validated_ohlc
+        source_columns = tuple(str(column) for column in df.columns)
         self._validate_setup(generators, df, source_columns, operation)
         self._generated_by_stage = {}
         if self.config.copy_on_write:
@@ -228,7 +244,7 @@ class FeaturePipeline(Pipeline):
         caught: Exception | None = None
         try:
             self.context._pipeline_owns_dataframe = self.config.copy_on_write
-            self.context._pipeline_validated_ohlc = True
+            self.context._pipeline_validated_ohlc = validated_ohlc is not None
             result = Pipeline._execute(
                 self,
                 working,
@@ -538,8 +554,23 @@ class FeaturePipeline(Pipeline):
         return len(self.registry)
 
     @staticmethod
-    def _validate(df: pd.DataFrame) -> ValidatedOHLCFrameEntry:
+    def _validate(
+        df: pd.DataFrame,
+        *,
+        validate_ohlc: bool = True,
+        require_ohlc_columns: bool = True,
+    ) -> ValidatedOHLCFrameEntry | None:
         BaseFeatureGenerator._validate_frame_contract(df)
+        if not validate_ohlc:
+            if require_ohlc_columns:
+                required = ("Open", "High", "Low", "Close")
+                missing = [column for column in required if column not in df]
+                if missing:
+                    raise FeatureGenerationError(
+                        "Invalid OHLC feature input: Missing required OHLC "
+                        f"columns: {missing}."
+                    )
+            return None
         try:
             return validate_ohlc_frame(df)
         except DataValidationError as cause:

@@ -61,7 +61,8 @@ class CandlestickConfig:
     """
 
     enabled: bool = True
-    copy: bool = False
+    copy: bool = True
+    dtype: str | None = None
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
@@ -90,6 +91,8 @@ class CandlestickConfig:
     pattern_volatility_window: int = 10
 
     def __post_init__(self) -> None:
+        if self.dtype is not None:
+            object.__setattr__(self, "float_dtype", self.dtype)
         validate_common_config(self)
         if not isinstance(self.strict_range_validation, bool):
             raise TypeError("strict_range_validation must be boolean.")
@@ -104,6 +107,7 @@ class CandlestickConfig:
             choices = ", ".join(sorted(SUPPORTED_FLOAT_DTYPES))
             raise ValueError(f"float_dtype must be one of: {choices}.")
         object.__setattr__(self, "float_dtype", float_dtype.name)
+        object.__setattr__(self, "dtype", float_dtype.name)
 
         try:
             int_dtype = np.dtype(self.int_dtype)
@@ -325,7 +329,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         if not self._config.enabled:
-            return df
+            return self.disabled_frame(df)
 
         source_columns = tuple(df.columns)
 

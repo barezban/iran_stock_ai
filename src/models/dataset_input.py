@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import cast
+from typing import Literal, cast
 
 import pandas as pd
 
@@ -20,7 +20,7 @@ from src.dataset_builder import (
     ModelDatasetKey,
     TargetFoldDataset,
 )
-from src.features.selection import SupervisedSelectionArtifactReader
+from src.feature_selection import SupervisedSelectionArtifactReader
 from src.targets import (
     TARGET_RELEVANCE_GRADE,
     TargetConfig,
@@ -163,11 +163,14 @@ class ModelDatasetCatalog:
     """Immutable model-key catalog with no retained market DataFrames."""
 
     datasets: Mapping[ModelDatasetKey, ModelDatasetDescriptor]
+    origin: Literal["memory", "artifacts"] = "memory"
     target_reference: TargetDatasetReference = field(init=False)
     target_config: TargetConfig = field(init=False)
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.origin not in ("memory", "artifacts"):
+            raise ValueError("origin must be 'memory' or 'artifacts'.")
         values = dict(self.datasets)
         if not values:
             raise ValueError("datasets cannot be empty.")
@@ -262,7 +265,7 @@ class ModelDatasetInputLoader:
             )
             descriptors[key] = descriptor
             del value, selection, descriptor
-        return ModelDatasetCatalog(descriptors)
+        return ModelDatasetCatalog(descriptors, origin="artifacts")
 
     @staticmethod
     def _references(

@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import src.features.feature_selector as selector_module
+import src.feature_selection.feature_selector as selector_module
 from src.core.cache import fingerprint
-from src.features.feature_selector import (
+from src.feature_selection.feature_selector import (
     CorrelationSelector,
     FeatureSelectionPipeline,
     FeatureSelectorConfig,

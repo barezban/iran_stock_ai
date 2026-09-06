@@ -29,6 +29,7 @@ from .classification import (
 from .contracts import (
     ModelBackend,
     ModelFamily,
+    ModelIdentity,
     ModelKey,
     ModelStage,
     ModelTrainingPlan,
@@ -54,11 +55,15 @@ from .persistence import (
     MODEL_ARTIFACT_FORMAT_VERSION,
     MODEL_ARTIFACT_SCHEMA_VERSION,
     MODEL_NATIVE_PAYLOAD,
+    MODEL_TRAINING_EVIDENCE_PAYLOAD,
+    MODEL_TRAINING_EVIDENCE_SCHEMA_VERSION,
+    FoldTrainingEvidence,
     ModelArtifactAttachment,
     ModelArtifactBundle,
     ModelArtifactReader,
     ModelArtifactWriteResult,
     ModelArtifactWriter,
+    ParameterSelectionSource,
 )
 from .predictions import (
     DATE_COLUMN,
@@ -116,7 +121,6 @@ from .search import (
     TemporalSearchResult,
     require_optuna,
 )
-
 __all__ = [
     "ClassifierModelConfig",
     "HyperparameterSearchConfig",
@@ -155,6 +159,7 @@ __all__ = [
     "ModelDatasetDescriptor",
     "ModelDatasetInputLoader",
     "ModelFamily",
+    "ModelIdentity",
     "ModelKey",
     "ModelStage",
     "ModelTrainingConfig",
@@ -212,4 +217,8 @@ __all__ = [
     "MODEL_ARTIFACT_FORMAT_VERSION",
     "MODEL_ARTIFACT_SCHEMA_VERSION",
     "MODEL_NATIVE_PAYLOAD",
+    "MODEL_TRAINING_EVIDENCE_PAYLOAD",
+    "MODEL_TRAINING_EVIDENCE_SCHEMA_VERSION",
+    "FoldTrainingEvidence",
+    "ParameterSelectionSource",
 ]

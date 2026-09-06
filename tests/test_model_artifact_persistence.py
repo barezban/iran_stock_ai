@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,8 @@ from src.core.artifacts import (
 from src.core.exceptions import ArtifactContractError, ModelTrainingError
 from src.models import (
     MODEL_NATIVE_PAYLOAD,
+    MODEL_TRAINING_EVIDENCE_PAYLOAD,
+    HyperparameterTrial,
     ModelArtifactAttachment,
     ModelArtifactReader,
     ModelArtifactWriter,
@@ -29,8 +32,12 @@ from src.models import (
     ModelKey,
     ModelStage,
     ModelTrainingSpec,
+    ParameterSelectionSource,
+    SearchDirection,
+    TemporalSearchResult,
     XGBoostEstimatorAdapter,
 )
+from src.validation import InnerTemporalFold, InnerTemporalPlan
 
 
 class _BinaryAdapter(XGBoostEstimatorAdapter):
@@ -211,11 +218,117 @@ def test_model_artifact_round_trip_preserves_identity_lineage_and_predictions(
         specification.selection_reference.artifact_id
     )
     assert (result.artifact_dir / MODEL_NATIVE_PAYLOAD).is_file()
+    assert (result.artifact_dir / MODEL_TRAINING_EVIDENCE_PAYLOAD).is_file()
     assert bundle.adapter.model_key == specification.key
     assert bundle.adapter.feature_columns == specification.feature_columns
     assert bundle.attachments[attachment.name] == attachment.payload
     assert bundle.attachment_media_types[attachment.name] == attachment.media_type
+    assert bundle.training_evidence == result.training_evidence
+    assert bundle.training_evidence.selection_source is (
+        ParameterSelectionSource.FAMILY_DEFAULTS
+    )
+    assert dict(bundle.training_evidence.selected_parameters) == dict(
+        adapter.parameters
+    )
+    assert bundle.training_evidence.fit_report == adapter.last_fit_report
+    assert (
+        ModelArtifactReader(paths).read_training_evidence(result.reference)
+        == bundle.training_evidence
+    )
     np.testing.assert_array_equal(bundle.adapter.predict(X), expected)
+
+
+def _search_result(specification: ModelTrainingSpec) -> TemporalSearchResult:
+    train_dates = pd.bdate_range("2024-01-02", periods=10)
+    validation_dates = pd.bdate_range("2024-01-18", periods=3)
+    plan = InnerTemporalPlan(
+        horizon=specification.key.horizon,
+        outer_training_fingerprint="8" * 64,
+        folds=(
+            InnerTemporalFold(
+                fold_id=0,
+                horizon=specification.key.horizon,
+                train_dates=train_dates,
+                validation_dates=validation_dates,
+                purge_sessions=2,
+            ),
+        ),
+    )
+    return TemporalSearchResult(
+        key=specification.key,
+        backend="deterministic_grid",
+        objective_name="raw_log_loss",
+        direction=SearchDirection.MINIMIZE,
+        inner_plan=plan,
+        dataset_fingerprint=specification.dataset_fingerprint,
+        search_configuration_fingerprint="9" * 64,
+        trials=(
+            HyperparameterTrial(
+                trial_id=0,
+                parameters={"max_depth": 2},
+                fold_scores=(0.42,),
+                mean_score=0.42,
+                score_std=0.0,
+            ),
+        ),
+        failures=(),
+        best_trial_id=0,
+    )
+
+
+def test_temporal_search_evidence_round_trip_preserves_complete_audit(
+    tmp_path: Path,
+) -> None:
+    paths = Paths(project_root=tmp_path)
+    specification = _spec(paths)
+    adapter, _X = _fitted()
+    search = _search_result(specification)
+
+    result = ModelArtifactWriter(paths).write(
+        adapter,
+        specification,
+        code_version="test-v1",
+        search_result=search,
+    )
+    evidence = ModelArtifactReader(paths).read_training_evidence(result.reference)
+
+    assert evidence.selection_source is ParameterSelectionSource.TEMPORAL_SEARCH
+    assert evidence.temporal_search is not None
+    assert evidence.temporal_search.data_fingerprint == search.data_fingerprint
+    assert (
+        evidence.temporal_search.inner_plan.data_fingerprint
+        == search.inner_plan.data_fingerprint
+    )
+    assert evidence.search_result_fingerprint == search.data_fingerprint
+    assert evidence.temporal_search.best_trial.parameters == {"max_depth": 2}
+    assert evidence.selected_parameters["max_depth"] == 2
+    assert evidence.selected_parameters_fingerprint == result.manifest.attributes[
+        "estimator_parameters_fingerprint"
+    ]
+
+
+def test_writer_rejects_search_evidence_that_does_not_match_selected_parameters(
+    tmp_path: Path,
+) -> None:
+    paths = Paths(project_root=tmp_path)
+    specification = _spec(paths)
+    adapter, _X = _fitted()
+    search = _search_result(specification)
+    mismatched_trial = HyperparameterTrial(
+        trial_id=0,
+        parameters={"max_depth": 7},
+        fold_scores=(0.42,),
+        mean_score=0.42,
+        score_std=0.0,
+    )
+
+    with pytest.raises(ValueError, match="winning search overrides"):
+        ModelArtifactWriter(paths).write(
+            adapter,
+            specification,
+            code_version="test-v1",
+            search_result=replace(search, trials=(mismatched_trial,)),
+        )
 
 
 def test_identical_publication_reuses_generation_and_latest_reference(
@@ -265,7 +378,14 @@ def test_attachment_content_creates_a_new_generation_and_activates_it(
 
 @pytest.mark.parametrize(
     "name",
-    ["model.ubj", "manifest.json", "../calibrator.bin", "nested/file.bin", ""],
+    [
+        "model.ubj",
+        "training_evidence.json",
+        "manifest.json",
+        "../calibrator.bin",
+        "nested/file.bin",
+        "",
+    ],
 )
 def test_attachment_contract_rejects_reserved_or_unsafe_names(name: str) -> None:
     with pytest.raises(ValueError, match="attachment"):
@@ -326,6 +446,24 @@ def test_reader_detects_payload_corruption_before_native_loading(
 
     with pytest.raises(ArtifactContractError, match="mismatch"):
         ModelArtifactReader(paths).read(result.reference, _BinaryAdapter)
+
+
+def test_evidence_reader_detects_corruption_before_decoding(tmp_path: Path) -> None:
+    paths = Paths(project_root=tmp_path)
+    specification = _spec(paths)
+    adapter, _X = _fitted()
+    result = ModelArtifactWriter(paths).write(
+        adapter,
+        specification,
+        code_version="test-v1",
+    )
+    (result.artifact_dir / MODEL_TRAINING_EVIDENCE_PAYLOAD).write_text(
+        "{}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ArtifactContractError, match="mismatch"):
+        ModelArtifactReader(paths).read_training_evidence(result.reference)
 
 
 def test_reader_requires_explicit_matching_adapter_class(tmp_path: Path) -> None:

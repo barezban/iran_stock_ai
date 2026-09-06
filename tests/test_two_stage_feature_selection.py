@@ -6,8 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.features.feature_selector import SelectionFitContext
-from src.features.selection import (
+from src.feature_selection import (
+    SelectionFitContext,
     SupervisedFeatureSelectorConfig,
     UnsupervisedFeatureSelectionConfig,
     UnsupervisedFeatureSelectionPipeline,

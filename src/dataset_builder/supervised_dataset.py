@@ -17,7 +17,7 @@ from src.core.cache import fingerprint
 from src.core.exceptions import DatasetBuildError
 from src.features.cross_sectional_artifact import CrossSectionalArtifactReader
 from src.features.base import FeatureSet
-from src.features.selection import (
+from src.feature_selection import (
     SupervisedSelectionArtifactReader,
     SupervisedSelectionSchema,
     UnsupervisedSelectionArtifactReader,

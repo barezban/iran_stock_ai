@@ -52,7 +52,7 @@ class SharedFeatureCache:
 
     close_returns: pd.Series
     final_returns: pd.Series
-    returns: pd.Series
+    close_returns: pd.Series
     log_returns: pd.Series
 
     true_range: pd.Series
@@ -176,9 +176,6 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     close_returns = close.pct_change()
     final_returns = final.pct_change()
 
-    # ``returns`` remains the compatibility alias used by price-based feature
-    # generators. Its basis is explicitly Close, matching OHLC indicators.
-    returns = close_returns
     log_returns = pd.Series(np.log1p(close_returns), index=close.index)
 
     true_range = pd.concat(
@@ -207,7 +204,6 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
         previous_close=previous_close,
         close_returns=close_returns,
         final_returns=final_returns,
-        returns=returns,
         log_returns=log_returns,
         true_range=true_range,
         typical_price=typical_price,

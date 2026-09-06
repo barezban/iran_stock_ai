@@ -15,6 +15,7 @@ from src.dataset_builder import ModelDatasetArtifactReader, TargetFoldDataset
 
 if TYPE_CHECKING:
     from ..predictions import PredictionArtifactEngine
+    from ..search import TemporalSearchResult
 
 from ..configuration import ModelTrainingConfig, RankingModelConfig
 from ..contracts import ModelFamily, ModelStage, ModelTrainingPlan, ModelTrainingSpec
@@ -68,6 +69,7 @@ class NDCGRankingModelTrainer:
         code_version: str,
         dataset: TargetFoldDataset | None = None,
         estimator_parameters: Mapping[str, object] | None = None,
+        search_result: TemporalSearchResult | None = None,
     ) -> RankingModelTrainingResult:
         self._validate_specification(specification)
         if not isinstance(code_version, str) or not code_version.strip():
@@ -121,6 +123,7 @@ class NDCGRankingModelTrainer:
             adapter,
             specification,
             code_version=code_version.strip(),
+            search_result=search_result,
         )
         assert adapter.last_fit_report is not None
         report = RankingTrainingReport(
