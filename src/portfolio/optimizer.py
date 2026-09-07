@@ -547,7 +547,8 @@ class DeterministicPortfolioOptimizer:
         minimum_alpha = min(breakpoints, key=lambda value: (turnover(value), -value))
         if turnover(minimum_alpha) > maximum + 1e-12:
             raise ArtifactContractError(
-                "No final-three portfolio satisfies the turnover limit."
+                "No portfolio with the requested position count satisfies the "
+                "turnover limit."
             )
         low = minimum_alpha
         high = 1.0
@@ -673,7 +674,7 @@ class DeterministicPortfolioOptimizer:
         ]
         if len(selected_allocations) != limits.maximum_positions:
             raise ArtifactContractError(
-                "Lot sizing prevented construction of the final-three portfolio."
+                "Lot sizing prevented construction of the requested-size portfolio."
             )
         if any(
             value.target_weight > limits.maximum_position_weight + 1e-10

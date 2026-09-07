@@ -56,6 +56,7 @@ def _lineage(config: PortfolioConfig) -> PortfolioLineage:
         holdings_data_fingerprint=_digest("holdings-data"),
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
+        requested_position_count=3,
     )
 
 
@@ -217,13 +218,15 @@ def test_portfolio_wide_limits_are_exposed_separately_for_optimizer() -> None:
         )
     )
 
-    limits = PortfolioConstraintEvaluator(config).optimization_constraints()
+    limits = PortfolioConstraintEvaluator(config).optimization_constraints(
+        position_count=4
+    )
 
     assert limits.maximum_position_weight == 0.40
     assert limits.maximum_sector_weight == 0.60
     assert limits.minimum_cash_reserve == 0.15
     assert limits.maximum_turnover == 0.30
-    assert limits.maximum_positions == 3
+    assert limits.maximum_positions == 4
     assert limits.minimum_order_value == 50_000.0
     assert not limits.allow_fractional_shares
     assert limits.round_lot_size == 10

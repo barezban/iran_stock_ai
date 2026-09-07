@@ -107,20 +107,36 @@ class PortfolioConstraintEvaluator:
             tradability_reference=tradability.source_reference,
             tradability_data_fingerprint=tradability.source_data_fingerprint,
             tradability_snapshot_fingerprint=tradability.data_fingerprint,
-            optimization_constraints=self.optimization_constraints(),
+            optimization_constraints=self.optimization_constraints(
+                position_count=combination.lineage.requested_position_count,
+            ),
             eligible=tuple(eligible),
             rejected=tuple(rejected),
         )
 
-    def optimization_constraints(self) -> OptimizationConstraintSet:
+    def optimization_constraints(
+        self,
+        *,
+        position_count: int,
+    ) -> OptimizationConstraintSet:
         """Return only limits that require portfolio-level optimization."""
+        if (
+            not isinstance(position_count, int)
+            or isinstance(position_count, bool)
+            or position_count <= 0
+        ):
+            raise ValueError("position_count must be a positive integer.")
+        if position_count > self.config.candidate_selection.top_k:
+            raise ArtifactContractError(
+                "Requested position_count cannot exceed the configured top_k."
+            )
         policy = self.config.constraints
         return OptimizationConstraintSet(
             maximum_position_weight=policy.maximum_position_weight,
             maximum_sector_weight=policy.maximum_sector_weight,
             minimum_cash_reserve=policy.minimum_cash_reserve,
             maximum_turnover=policy.maximum_turnover,
-            maximum_positions=self.config.candidate_selection.final_position_count,
+            maximum_positions=position_count,
             minimum_order_value=policy.minimum_order_value,
             allow_fractional_shares=policy.allow_fractional_shares,
             round_lot_size=policy.round_lot_size,

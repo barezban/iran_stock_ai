@@ -124,6 +124,7 @@ def _runtime(
         holdings_data_fingerprint=snapshot.data_fingerprint,
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
+        requested_position_count=3,
     )
     combination = HorizonCombinationResult(
         lineage=lineage,

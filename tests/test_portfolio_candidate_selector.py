@@ -44,10 +44,7 @@ def _reference(stage: ArtifactStage, name: str) -> ArtifactReference:
 def _config(*, top_k: int = 2) -> PortfolioConfig:
     return replace(
         PortfolioConfig(),
-        candidate_selection=CandidateSelectionConfig(
-            top_k=top_k,
-            final_position_count=min(top_k, 2),
-        ),
+        candidate_selection=CandidateSelectionConfig(top_k=top_k),
         constraints=PortfolioConstraintConfig(maximum_position_weight=0.50),
     )
 
@@ -105,6 +102,7 @@ def _input(
     request = PortfolioDecisionRequest(
         prediction_reference=prediction,
         holdings=holdings,
+        position_count=min(config.candidate_selection.top_k, 2),
         approved_symbols=approved_symbols,
     )
     lineage = PortfolioLineage(
@@ -120,6 +118,7 @@ def _input(
         holdings_data_fingerprint=holdings.data_fingerprint,
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
+        requested_position_count=request.position_count,
     )
     return ValidatedPortfolioPredictionInput(
         request=request,

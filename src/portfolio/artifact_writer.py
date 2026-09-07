@@ -186,6 +186,9 @@ class PortfolioArtifactWriter:
                     "holdings_data_fingerprint": (
                         lineage.holdings_data_fingerprint
                     ),
+                    "requested_position_count": (
+                        lineage.requested_position_count
+                    ),
                     "portfolio_configuration_fingerprint": (
                         lineage.configuration_fingerprint
                     ),
@@ -424,6 +427,7 @@ class PortfolioArtifactReader:
             "feature_data_fingerprint": lineage.feature_data_fingerprint,
             "holdings_snapshot_id": lineage.holdings_snapshot_id,
             "holdings_data_fingerprint": lineage.holdings_data_fingerprint,
+            "requested_position_count": lineage.requested_position_count,
             "portfolio_configuration_fingerprint": (
                 lineage.configuration_fingerprint
             ),

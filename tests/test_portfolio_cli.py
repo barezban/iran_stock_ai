@@ -165,6 +165,7 @@ def _result(
         holdings_data_fingerprint=request.holdings.data_fingerprint,
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
+        requested_position_count=request.position_count,
     )
     generation = _reference(ArtifactStage.PREDICTIONS, "portfolio-generation")
     return PortfolioDecisionResult(
@@ -216,7 +217,7 @@ def test_build_portfolio_delegates_to_coordinator(tmp_path) -> None:
     paths = Paths(project_root=tmp_path)
     settings = Settings(paths=paths)
     prediction = _reference(ArtifactStage.PREDICTIONS, "prediction")
-    request = PortfolioDecisionRequest(prediction, _holdings())
+    request = PortfolioDecisionRequest(prediction, _holdings(), position_count=3)
     expected = _result(request, settings)
     observed: dict[str, object] = {}
     runtime_config = build_portfolio.config_from_settings(settings)
@@ -287,6 +288,8 @@ def test_cli_emits_atomic_decision_reference_and_summary(
             str(files["prediction"]),
             "--holdings-reference",
             str(files["holdings"]),
+            "--position-count",
+            "4",
             "--tradability-snapshot",
             str(files["tradability"]),
             "--covariance-snapshot",
@@ -305,6 +308,7 @@ def test_cli_emits_atomic_decision_reference_and_summary(
     assert isinstance(request, PortfolioDecisionRequest)
     assert request.prediction_reference == prediction
     assert request.holdings == holdings
+    assert request.position_count == 4
     assert request.approved_symbols == ("AAA", "BBB")
     assert observed["tradability"] == tradability
     assert observed["covariance"] == covariance
@@ -318,6 +322,7 @@ def test_cli_emits_atomic_decision_reference_and_summary(
     assert payload["rejected_count"] == 2
     assert payload["order_intent_count"] == 3
     assert payload["champion_generation"] == 3
+    assert payload["requested_position_count"] == 4
     assert payload["trading_date"] == "2026-09-07"
 
 

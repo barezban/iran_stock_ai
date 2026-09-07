@@ -84,6 +84,7 @@ def _lineage(*, configuration: str = "configuration") -> PortfolioLineage:
         holdings_data_fingerprint=_digest("holdings-data"),
         configuration_fingerprint=_digest(configuration),
         output_schema_fingerprint=_digest("output-schema"),
+        requested_position_count=3,
     )
 
 
@@ -172,14 +173,27 @@ def test_request_requires_an_explicit_prediction_artifact() -> None:
     request = PortfolioDecisionRequest(
         prediction_reference=_reference(ArtifactStage.PREDICTIONS, "predictions"),
         holdings=_holdings(),
+        position_count=4,
         approved_symbols=("فولاد", "خودرو"),
     )
     assert request.approved_symbols == ("خودرو", "فولاد")
+    assert request.position_count == 4
 
     with pytest.raises(ArtifactContractError, match="prediction artifact"):
         PortfolioDecisionRequest(
             prediction_reference=_reference(ArtifactStage.FEATURES, "features"),
             holdings=_holdings(),
+            position_count=3,
+        )
+
+    with pytest.raises(ValueError, match="position_count"):
+        PortfolioDecisionRequest(
+            prediction_reference=_reference(
+                ArtifactStage.PREDICTIONS,
+                "predictions",
+            ),
+            holdings=_holdings(),
+            position_count=0,
         )
 
 
@@ -204,6 +218,7 @@ def test_lineage_requires_all_exact_upstream_identities() -> None:
             holdings_data_fingerprint=lineage.holdings_data_fingerprint,
             configuration_fingerprint=lineage.configuration_fingerprint,
             output_schema_fingerprint=lineage.output_schema_fingerprint,
+            requested_position_count=lineage.requested_position_count,
         )
 
 

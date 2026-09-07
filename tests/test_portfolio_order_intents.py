@@ -95,6 +95,7 @@ def _lineage(config: PortfolioConfig, holdings) -> PortfolioLineage:
         holdings_data_fingerprint=holdings.snapshot.data_fingerprint,
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
+        requested_position_count=3,
     )
 
 

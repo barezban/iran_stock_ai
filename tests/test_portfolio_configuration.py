@@ -7,7 +7,6 @@ from dataclasses import replace
 import pytest
 
 from src.portfolio import (
-    CandidateSelectionConfig,
     HorizonCombinationConfig,
     PortfolioConfig,
     PortfolioConstraintConfig,
@@ -22,7 +21,6 @@ def test_default_portfolio_policy_finalizes_candidate_and_risk_thresholds() -> N
 
     assert config.horizons == (5, 10)
     assert config.candidate_selection.top_k == 10
-    assert config.candidate_selection.final_position_count == 3
     assert config.candidate_selection.tie_break_columns == (
         "RankingScore",
         "Symbol",
@@ -117,10 +115,6 @@ def test_configuration_fingerprints_are_deterministic_and_policy_sensitive() -> 
 @pytest.mark.parametrize(
     ("factory", "message"),
     [
-        (
-            lambda: CandidateSelectionConfig(top_k=2, final_position_count=3),
-            "final_position_count",
-        ),
         (
             lambda: RiskFilterConfig(minimum_return_probability=1.1),
             "minimum_return_probability",

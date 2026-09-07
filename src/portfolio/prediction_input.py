@@ -194,6 +194,10 @@ class PortfolioPredictionInputValidator:
         """Read only ``request.prediction_reference`` and fail closed on drift."""
         if not isinstance(request, PortfolioDecisionRequest):
             raise TypeError("request must be PortfolioDecisionRequest.")
+        if request.position_count > self.config.candidate_selection.top_k:
+            raise ArtifactContractError(
+                "Requested position_count cannot exceed the configured top_k."
+            )
         reference = request.prediction_reference
         self._validate_explicit_location(reference)
         loaded = self.prediction_reader.read(reference)
@@ -266,6 +270,7 @@ class PortfolioPredictionInputValidator:
             holdings_data_fingerprint=request.holdings.data_fingerprint,
             configuration_fingerprint=self.config.configuration_fingerprint,
             output_schema_fingerprint=self.config.output_schema_fingerprint,
+            requested_position_count=request.position_count,
         )
         return ValidatedPortfolioPredictionInput(
             request=request,

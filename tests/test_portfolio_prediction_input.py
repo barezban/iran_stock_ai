@@ -233,6 +233,7 @@ def _request(reference: ArtifactReference) -> PortfolioDecisionRequest:
             as_of_date=DATE,
             cash=1_000_000.0,
         ),
+        position_count=2,
     )
 
 
@@ -288,6 +289,23 @@ def test_rejects_partial_horizon_coverage(tmp_path) -> None:
 
     with pytest.raises(ArtifactContractError, match="horizon coverage"):
         PortfolioPredictionInputValidator(paths).read(_request(reference))
+
+
+def test_rejects_user_position_count_above_candidate_top_k(tmp_path) -> None:
+    paths = Paths(project_root=tmp_path)
+    reference, _, _, _ = _valid_artifact(paths)
+    request = PortfolioDecisionRequest(
+        prediction_reference=reference,
+        holdings=HoldingsSnapshot(
+            snapshot_id=_digest("holdings"),
+            as_of_date=DATE,
+            cash=1_000_000.0,
+        ),
+        position_count=11,
+    )
+
+    with pytest.raises(ArtifactContractError, match="cannot exceed.*top_k"):
+        PortfolioPredictionInputValidator(paths).read(request)
 
 
 def test_rejects_champion_lineage_drift_between_manifest_and_rows(tmp_path) -> None:

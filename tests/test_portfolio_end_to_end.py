@@ -37,6 +37,8 @@ from src.inference import (
 )
 from src.models.contracts import ModelFamily
 from src.portfolio import (
+    DECISION_AUDIT_SCHEMA_FINGERPRINT,
+    DECISION_AUDIT_SCHEMA_VERSION,
     CandidateSelectionConfig,
     ConstraintRejectionReason,
     CovarianceSnapshot,
@@ -49,11 +51,16 @@ from src.portfolio import (
     PortfolioConstraintConfig,
     PortfolioConstraintEvaluator,
     PortfolioDecisionCoordinator,
+    PortfolioDecisionAuditAssembler,
     PortfolioDecisionRequest,
+    PortfolioHoldingsValidator,
     PortfolioHorizonCombiner,
     PortfolioObjectiveConfig,
     PortfolioRiskFilter,
+    PortfolioPredictionInputValidator,
     RiskRejectionReason,
+    HorizonDecisionStatus,
+    SymbolDecisionStatus,
     TradabilityRecord,
     TradabilitySnapshot,
 )
@@ -328,10 +335,7 @@ def _config(
     base = PortfolioConfig()
     return replace(
         base,
-        candidate_selection=CandidateSelectionConfig(
-            top_k=top_k,
-            final_position_count=3,
-        ),
+        candidate_selection=CandidateSelectionConfig(top_k=top_k),
         constraints=constraints
         or replace(
             base.constraints,
@@ -466,6 +470,37 @@ def _coordinator(
     )
 
 
+def _audit(
+    paths: Paths,
+    config: PortfolioConfig,
+    request: PortfolioDecisionRequest,
+    tradability: TradabilitySnapshot,
+    probe: _PipelineProbe,
+    generation,
+):
+    assert probe.selection is not None
+    assert probe.filtered is not None
+    assert probe.combined is not None
+    assert probe.constrained is not None
+    validated = PortfolioPredictionInputValidator(paths, config=config).read(request)
+    holdings = PortfolioHoldingsValidator(config).validate(
+        request.holdings,
+        trading_date=validated.trading_date,
+    )
+    loaded = PortfolioArtifactReader(paths).read(generation)
+    return PortfolioDecisionAuditAssembler(config).assemble(
+        predictions=validated,
+        holdings=holdings,
+        selection=probe.selection,
+        risk_filter=probe.filtered,
+        combination=probe.combined,
+        constraints=probe.constrained,
+        optimization=loaded.optimization,
+        order_intents=loaded.order_intents,
+        tradability=tradability,
+    )
+
+
 def test_complete_two_horizon_funnel_is_deterministic_and_auditable(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -483,7 +518,7 @@ def test_complete_two_horizon_funnel_is_deterministic_and_auditable(
     )
     prediction, attributes = _prediction_artifact(paths)
     holdings = _holdings()
-    request = PortfolioDecisionRequest(prediction, holdings)
+    request = PortfolioDecisionRequest(prediction, holdings, position_count=3)
     tradability = _tradability(
         unsafe={"AAA": {"average_daily_value": 1_500_000.0}}
     )
@@ -568,6 +603,72 @@ def test_complete_two_horizon_funnel_is_deterministic_and_auditable(
     assert loaded.manifest.attributes["champion_bundle_id"] == lineage.champion_bundle_id
     assert loaded.manifest.attributes["champion_event_id"] == lineage.champion_event_id
 
+    audit = _audit(
+        paths,
+        config,
+        request,
+        tradability,
+        probe,
+        first.generation_reference,
+    )
+    repeated_audit = _audit(
+        paths,
+        config,
+        request,
+        tradability,
+        probe,
+        repeated.generation_reference,
+    )
+    assert audit.data_fingerprint == repeated_audit.data_fingerprint
+    assert audit.schema_version == DECISION_AUDIT_SCHEMA_VERSION
+    assert audit.schema_fingerprint == DECISION_AUDIT_SCHEMA_FINGERPRINT
+    assert len(audit.horizon_records) == len(SYMBOLS) * len(config.horizons)
+    assert audit.selected_symbols == tuple(sorted(first.selected_symbols))
+    horizon_by_identity = {
+        (value.symbol, value.horizon): value for value in audit.horizon_records
+    }
+    assert horizon_by_identity[("AAA", 5)].status is (
+        HorizonDecisionStatus.RISK_APPROVED
+    )
+    assert horizon_by_identity[("DDD", 5)].status is (
+        HorizonDecisionStatus.NOT_IN_TOP_K
+    )
+    assert horizon_by_identity[("AAA", 5)].return_raw_probability == 0.80
+    assert horizon_by_identity[("AAA", 5)].return_calibrated_probability == 0.80
+    symbol_by_name = {value.symbol: value for value in audit.symbol_records}
+    assert symbol_by_name["AAA"].status is SymbolDecisionStatus.SELECTED
+    assert symbol_by_name["DDD"].status is SymbolDecisionStatus.NOT_IN_TOP_K
+    assert symbol_by_name["AAA"].combined_expected_return == 0.12
+    assert symbol_by_name["AAA"].sector == "Shared"
+    assert symbol_by_name["AAA"].estimated_capacity == 150_000.0
+    assert symbol_by_name["AAA"].order_intent_id is not None
+
+
+@pytest.mark.parametrize("position_count", (1, 2, 4))
+def test_user_request_determines_final_position_count(
+    tmp_path,
+    position_count: int,
+) -> None:
+    paths = Paths(project_root=tmp_path)
+    config = _config(top_k=6)
+    prediction, _ = _prediction_artifact(paths)
+    request = PortfolioDecisionRequest(
+        prediction,
+        _holdings(cash=1_000_000.0, positions=()),
+        position_count=position_count,
+    )
+
+    result = _coordinator(paths, config).run(
+        request,
+        tradability=_tradability(),
+        code_version="portfolio-user-cardinality-v1",
+    )
+
+    assert len(result.selected_symbols) == position_count
+    loaded = PortfolioArtifactReader(paths).read(result.generation_reference)
+    assert loaded.optimization.lineage.requested_position_count == position_count
+    assert loaded.manifest.attributes["requested_position_count"] == position_count
+
 
 def test_funnel_records_all_failures_and_holds_cash_when_candidates_are_unsafe(
     tmp_path,
@@ -597,7 +698,11 @@ def test_funnel_records_all_failures_and_holds_cash_when_candidates_are_unsafe(
     }
     unsafe_risk[("DDD", 10)] = {"return_probability": 0.10}
     prediction, _ = _prediction_artifact(paths, overrides=unsafe_risk)
-    request = PortfolioDecisionRequest(prediction, _holdings(cash=1_000_000.0, positions=()))
+    request = PortfolioDecisionRequest(
+        prediction,
+        _holdings(cash=1_000_000.0, positions=()),
+        position_count=3,
+    )
     tradability = _tradability(
         unsafe={
             "EEE": {"tradable": False},
@@ -647,13 +752,30 @@ def test_funnel_records_all_failures_and_holds_cash_when_candidates_are_unsafe(
     assert loaded.optimization.allocations == ()
     assert loaded.optimization.target_cash == request.holdings.cash
 
+    audit = _audit(
+        paths,
+        config,
+        request,
+        tradability,
+        probe,
+        result.generation_reference,
+    )
+    symbol_by_name = {value.symbol: value for value in audit.symbol_records}
+    assert symbol_by_name["CCC"].status is SymbolDecisionStatus.RISK_REJECTED
+    assert set(symbol_by_name["CCC"].reason_codes).issuperset(
+        expected_risk_reasons
+    )
+    assert symbol_by_name["DDD"].status is SymbolDecisionStatus.RISK_REJECTED
+    assert symbol_by_name["EEE"].status is SymbolDecisionStatus.CONSTRAINT_REJECTED
+    assert symbol_by_name["FFF"].status is SymbolDecisionStatus.CONSTRAINT_REJECTED
+
 
 def test_missing_prediction_horizon_is_rejected_before_portfolio_construction(
     tmp_path,
 ) -> None:
     paths = Paths(project_root=tmp_path)
     prediction, _ = _prediction_artifact(paths, horizons=(5,))
-    request = PortfolioDecisionRequest(prediction, _holdings())
+    request = PortfolioDecisionRequest(prediction, _holdings(), position_count=3)
 
     with pytest.raises(ArtifactContractError, match="horizon coverage"):
         _coordinator(paths, _config()).run(
@@ -674,6 +796,7 @@ def test_stale_holdings_are_rejected_using_explicit_trading_sessions(tmp_path) -
     request = PortfolioDecisionRequest(
         prediction,
         _holdings(date=stale_date, cash=1_000_000.0, positions=()),
+        position_count=3,
     )
 
     with pytest.raises(ArtifactContractError, match="2 trading sessions old"):
@@ -727,7 +850,7 @@ def test_cost_and_turnover_penalties_reduce_end_to_end_rebalancing(tmp_path) -> 
         prediction, _ = _prediction_artifact(paths)
         holdings = _holdings(cash=400_000.0, positions=positions)
         result = _coordinator(paths, config).run(
-            PortfolioDecisionRequest(prediction, holdings),
+            PortfolioDecisionRequest(prediction, holdings, position_count=3),
             tradability=_tradability(),
             covariance=_covariance(("AAA", "BBB", "CCC"), (0.01, 0.01, 0.01)),
             code_version="portfolio-e2e-v1",
@@ -750,7 +873,7 @@ def test_interrupted_atomic_publication_exposes_no_portfolio_generation(
 
     paths = Paths(project_root=tmp_path)
     prediction, _ = _prediction_artifact(paths)
-    request = PortfolioDecisionRequest(prediction, _holdings())
+    request = PortfolioDecisionRequest(prediction, _holdings(), position_count=3)
 
     def interrupt(*_args, **_kwargs):
         raise OSError("simulated interrupted atomic publication")

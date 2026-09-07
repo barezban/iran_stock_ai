@@ -52,6 +52,7 @@ def _inputs(config: PortfolioConfig):
     request = PortfolioDecisionRequest(
         prediction_reference=_reference(ArtifactStage.PREDICTIONS, "prediction"),
         holdings=holdings,
+        position_count=3,
     )
     lineage = PortfolioLineage(
         trading_date=DATE,
@@ -66,6 +67,7 @@ def _inputs(config: PortfolioConfig):
         holdings_data_fingerprint=holdings.data_fingerprint,
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
+        requested_position_count=request.position_count,
     )
     tradability = TradabilitySnapshot(
         trading_date=DATE,

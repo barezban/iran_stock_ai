@@ -405,6 +405,7 @@ class PortfolioDecisionRequest:
 
     prediction_reference: ArtifactReference
     holdings: HoldingsSnapshot
+    position_count: int
     approved_symbols: tuple[str, ...] | None = None
     data_fingerprint: str = field(init=False)
 
@@ -418,6 +419,7 @@ class PortfolioDecisionRequest:
             )
         if not isinstance(self.holdings, HoldingsSnapshot):
             raise TypeError("holdings must be HoldingsSnapshot.")
+        position_count = _positive_integer(self.position_count, "position_count")
         approved = self.approved_symbols
         if approved is not None:
             approved = _names(
@@ -426,6 +428,7 @@ class PortfolioDecisionRequest:
                 sort=True,
             )
         object.__setattr__(self, "approved_symbols", approved)
+        object.__setattr__(self, "position_count", position_count)
         object.__setattr__(
             self,
             "data_fingerprint",
@@ -433,6 +436,7 @@ class PortfolioDecisionRequest:
                 {
                     "prediction": self.prediction_reference.artifact_id,
                     "holdings": self.holdings.data_fingerprint,
+                    "position_count": position_count,
                     "approved_symbols": approved,
                 }
             ),
@@ -455,6 +459,7 @@ class PortfolioLineage:
     holdings_data_fingerprint: str
     configuration_fingerprint: str
     output_schema_fingerprint: str
+    requested_position_count: int
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -492,10 +497,15 @@ class PortfolioLineage:
             self.champion_generation,
             "champion_generation",
         )
+        position_count = _positive_integer(
+            self.requested_position_count,
+            "requested_position_count",
+        )
         for name, value in normalized.items():
             object.__setattr__(self, name, value)
         object.__setattr__(self, "trading_date", date)
         object.__setattr__(self, "champion_generation", generation)
+        object.__setattr__(self, "requested_position_count", position_count)
         object.__setattr__(
             self,
             "data_fingerprint",
@@ -513,6 +523,7 @@ class PortfolioLineage:
                     "holdings_data": normalized["holdings_data_fingerprint"],
                     "configuration": normalized["configuration_fingerprint"],
                     "output_schema": normalized["output_schema_fingerprint"],
+                    "requested_position_count": position_count,
                 }
             ),
         )

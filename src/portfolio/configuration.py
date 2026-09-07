@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from config.constants import BUY_K, FORECAST_HORIZONS, RANDOM_STATE, TOP_K
+from config.constants import FORECAST_HORIZONS, RANDOM_STATE, TOP_K
 from src.core.cache import fingerprint
 
 
@@ -86,19 +86,15 @@ def _columns(name: str, values: tuple[str, ...]) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class CandidateSelectionConfig:
-    """Stage-B candidate funnel and final portfolio cardinality."""
+    """Stage-B candidate funnel and its maximum selectable universe."""
 
     top_k: int = TOP_K
-    final_position_count: int = BUY_K
     rank_column: str = "DailyRank"
     score_column: str = "RankingScore"
     tie_break_columns: tuple[str, ...] = ("RankingScore", "Symbol")
 
     def __post_init__(self) -> None:
         top_k = _integer("top_k", self.top_k)
-        final_count = _integer("final_position_count", self.final_position_count)
-        if final_count > top_k:
-            raise ValueError("final_position_count cannot exceed top_k.")
         rank = self.rank_column.strip() if isinstance(self.rank_column, str) else ""
         score = self.score_column.strip() if isinstance(self.score_column, str) else ""
         if rank != "DailyRank" or score != "RankingScore":
@@ -111,7 +107,6 @@ class CandidateSelectionConfig:
                 "tie_break_columns must be RankingScore descending then Symbol ascending."
             )
         object.__setattr__(self, "top_k", top_k)
-        object.__setattr__(self, "final_position_count", final_count)
         object.__setattr__(self, "rank_column", rank)
         object.__setattr__(self, "score_column", score)
         object.__setattr__(self, "tie_break_columns", ties)
@@ -430,6 +425,7 @@ class PortfolioOutputSchema:
         "FeatureDataFingerprint",
         "HoldingsSnapshotId",
         "HoldingsDataFingerprint",
+        "RequestedPositionCount",
         "PortfolioConfigurationFingerprint",
         "PortfolioOutputSchemaFingerprint",
         "TradabilityArtifactId",
@@ -462,6 +458,7 @@ class PortfolioOutputSchema:
         "FeatureDataFingerprint",
         "HoldingsSnapshotId",
         "HoldingsDataFingerprint",
+        "RequestedPositionCount",
         "PortfolioConfigurationFingerprint",
         "PortfolioOutputSchemaFingerprint",
         "TradabilityArtifactId",
@@ -491,6 +488,7 @@ class PortfolioOutputSchema:
             "FeatureDataFingerprint",
             "HoldingsSnapshotId",
             "HoldingsDataFingerprint",
+            "RequestedPositionCount",
             "PortfolioConfigurationFingerprint",
             "PortfolioOutputSchemaFingerprint",
             "TradabilityArtifactId",
@@ -550,15 +548,6 @@ class PortfolioConfig:
                 raise TypeError(f"{name} must be {expected.__name__}.")
         if len(self.horizon_combination.weights) != len(horizons):
             raise ValueError("One horizon weight is required for every horizon.")
-        if (
-            self.candidate_selection.final_position_count
-            * self.constraints.maximum_position_weight
-            < 1.0 - self.constraints.minimum_cash_reserve - 1e-12
-        ):
-            raise ValueError(
-                "Final position count and maximum_position_weight cannot deploy "
-                "the capital permitted by minimum_cash_reserve."
-            )
         object.__setattr__(self, "horizons", horizons)
 
     @property

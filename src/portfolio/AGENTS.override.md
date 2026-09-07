@@ -45,6 +45,7 @@ src/portfolio/
 ├── holdings.py
 ├── optimizer.py
 ├── order_intents.py
+├── decision_audit.py
 └── coordinator.py
 
 ### `configuration.py`
@@ -55,7 +56,7 @@ It should contain:
 
 - Required horizons: `(5, 10)`.
 - Candidate `top_k`.
-- Final position count: `3`.
+- Maximum candidate funnel size; final position count is request-owned.
 - Horizon weights.
 - Minimum calibrated return probability.
 - Maximum adverse drawdown probability.
@@ -187,9 +188,10 @@ Optimization constraints:
 - Maximum order size relative to liquidity.
 - No sale above available holdings.
 - Locked or non-tradable holdings remain fixed.
-- Final portfolio contains exactly three eligible positions.
+- Final portfolio cardinality comes explicitly from the user request.
 
-If fewer than three safe candidates exist, fail closed or retain additional cash—never force an unsafe selection.
+If fewer safe candidates exist than the requested count, fail closed or retain
+additional cash—never force an unsafe selection.
 
 ### `holdings.py`
 
@@ -242,12 +244,13 @@ Subject to:
 sector exposure ≤ maximum_sector_weight
 turnover ≤ maximum_turnover
 trade valueᵢ ≤ estimated_capacityᵢ
-number of selected positions = 3
+  number of selected positions = requested_position_count
 
 A practical implementation is two-pass:
 
 1. Optimize across all eligible candidates.
-2. Keep the three strongest positive target positions and re-optimize over those three.
+2. Keep the requested number of strongest positive target positions and re-optimize
+   over that set.
 
 This avoids requiring a mixed-integer solver initially. A later version can use exact cardinality-constrained optimization.
 
@@ -280,6 +283,13 @@ Each intent should include:
 - Deterministic idempotency key.
 
 These are order intents only. Broker-specific validation, approval and submission should remain a separate execution layer.
+
+### `decision_audit.py`
+
+Assemble immutable horizon-level Stage-A/Stage-B evidence and symbol-level
+decision evidence. Preserve deterministic statuses, all rejection reasons,
+market constraints, allocations, intent identifiers and exact stage fingerprints
+without retaining the source prediction DataFrame.
 
 ### `coordinator.py`
 
@@ -343,7 +353,7 @@ Constraint evaluation
 Portfolio optimization
    │
    ▼
-Final three target positions
+User-requested target positions
    │
    ▼
 Order intents
@@ -395,7 +405,7 @@ This is a DAG. `portfolio` depends downstream on immutable inference artifacts a
 9. **Deterministic baseline optimizer**
    - Start with score-weighted or equal-risk weights.
    - Enforce position, sector, cash and capacity limits.
-   - Select and reweight the final three.
+   - Select and reweight the user-requested number of final positions.
 
 10. **Cost- and covariance-aware optimizer**
     - Add covariance risk, turnover and transaction-cost penalties.
@@ -431,7 +441,7 @@ This is a DAG. `portfolio` depends downstream on immutable inference artifacts a
     - Cash reserve and capacity.
     - Correlation-aware allocation.
     - Turnover and transaction costs.
-    - Exactly three final positions.
+    - User-selected final position counts.
     - Insufficient safe candidates.
     - Interrupted atomic publication.
     - Prediction/champion lineage preservation.

@@ -5,6 +5,7 @@ Run from the repository root with explicit immutable inputs::
     python -m scripts.build_portfolio \
         --prediction-reference prediction-reference.json \
         --holdings-reference holdings.json \
+        --position-count 3 \
         --tradability-snapshot tradability.json
 
 The command emits one JSON object and never discovers a latest prediction or
@@ -62,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         required=True,
         help="Explicit immutable HoldingsSnapshot JSON file.",
+    )
+    parser.add_argument(
+        "--position-count",
+        type=int,
+        required=True,
+        help="User-selected number of final portfolio positions.",
     )
     parser.add_argument(
         "--tradability-snapshot",
@@ -378,6 +385,7 @@ def result_payload(result: PortfolioDecisionResult) -> dict[str, object]:
         "prediction_artifact_id": lineage.prediction_reference.artifact_id,
         "rejected_count": result.rejected_count,
         "request_fingerprint": result.request_fingerprint,
+        "requested_position_count": lineage.requested_position_count,
         "selected_symbols": list(result.selected_symbols),
         "trading_date": lineage.trading_date.date().isoformat(),
     }
@@ -399,6 +407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.prediction_reference
             ),
             holdings=read_holdings_snapshot(args.holdings_reference),
+            position_count=args.position_count,
             approved_symbols=(
                 None if args.symbols is None else tuple(args.symbols)
             ),
