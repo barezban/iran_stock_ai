@@ -135,6 +135,7 @@ def test_removed_workflow_names_are_absent_from_public_packages() -> None:
 
 
 def test_canonical_workflow_names_remain_public() -> None:
+    assert execution.DailyPreparationCoordinator
     assert execution.ProductionExecutionCoordinator
     assert execution.ProductionModelRefitCoordinator
     assert preprocessing.UniversePreprocessingCoordinator
