@@ -40,7 +40,13 @@ from .supervised import (
     SupervisedFeatureSelectionPipeline,
     SupervisedFeatureSelectorConfig,
 )
+from .sampling import (
+    DeterministicTrainingSampler,
+    SelectionSamplingConfig,
+    SelectionSamplingResult,
+)
 from .supervised_coordinator import (
+    PreparedFoldSelectionData,
     SupervisedFeatureSelectionCoordinator,
     SupervisedSelectionCoordinatorConfig,
     SupervisedSelectionReport,
@@ -71,6 +77,7 @@ __all__ = [
     "ConstantFeatureSelector",
     "CorrelationSelector",
     "DuplicateFeatureSelector",
+    "DeterministicTrainingSampler",
     "EnsembleFeatureSelector",
     "FeatureSelectionPipeline",
     "FeatureSelectorConfig",
@@ -79,11 +86,14 @@ __all__ = [
     "MutualInformationSelector",
     "Partition",
     "PredictionTask",
+    "PreparedFoldSelectionData",
     "RankingSelectionTarget",
     "SelectionKey",
     "SelectionDecision",
     "SelectionFitContext",
     "SelectionResult",
+    "SelectionSamplingConfig",
+    "SelectionSamplingResult",
     "SHAPSelector",
     "SupervisedFeatureSelectionCoordinator",
     "SupervisedFeatureSelectionPipeline",

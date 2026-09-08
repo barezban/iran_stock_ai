@@ -72,6 +72,22 @@ def test_walk_forward_fold_records_normalized_disjoint_boundaries() -> None:
     assert len(fold.data_fingerprint) == 64
 
 
+def test_walk_forward_fold_fingerprint_survives_iso_serialization() -> None:
+    fold = _fold()
+    restored = WalkForwardFold(
+        fold_id=fold.fold_id,
+        horizon=fold.horizon,
+        train_dates=pd.DatetimeIndex([value.isoformat() for value in fold.train_dates]),
+        validation_dates=pd.DatetimeIndex(
+            [value.isoformat() for value in fold.validation_dates]
+        ),
+        test_dates=pd.DatetimeIndex([value.isoformat() for value in fold.test_dates]),
+        embargo_sessions=fold.embargo_sessions,
+    )
+
+    assert restored.data_fingerprint == fold.data_fingerprint
+
+
 @pytest.mark.parametrize(
     "replacement",
     [

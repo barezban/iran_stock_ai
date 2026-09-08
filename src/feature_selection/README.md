@@ -10,9 +10,15 @@ direction: feature generation does not know about targets or walk-forward folds.
   unsuitable columns without labels.
 - `supervised.py` composes label-aware selectors within training boundaries.
 - `feature_selector.py` provides common selectors, fit context, and selection
-  results.
+  results. In the standard supervised pipeline, SHAP explanations reuse the
+  already-fitted XGBoost importance model instead of fitting a second model.
+- `sampling.py` bounds selector training data deterministically: regression is
+  balanced across time bins, classification across class/time strata, and
+  ranking retains complete daily groups.
 - `unsupervised_coordinator.py` and `supervised_coordinator.py` execute each
-  phase with reports.
+  phase with reports. The supervised coordinator prepares a joined, purged
+  training frame once per fold and reuses it across bounded parallel
+  target-specific fits.
 - `coordinator.py` composes the two-stage selection graph.
 - `artifacts.py` persists immutable selection schemas.
 
@@ -20,7 +26,8 @@ direction: feature generation does not know about targets or walk-forward folds.
 
 ```text
 feature schema -> unsupervised filtering
-               -> fold-local supervised selection
+               -> prepare fold data once
+               -> fold-local supervised selection for every target
                -> selected schema artifact per model dataset
 ```
 
@@ -34,6 +41,27 @@ matrices are built later by `src.dataset_builder`.
 Use `TwoStageFeatureSelectionCoordinator` for the complete flow, or the
 specialized coordinators/pipelines independently. Persisted schemas should be
 read through the exported artifact readers.
+
+For multiple targets in one fold, call
+`SupervisedFeatureSelectionCoordinator.prepare(...)` once and pass the returned
+`PreparedFoldSelectionData` to `run_prepared(...)` for each target. The ordinary
+`run(...)` method remains available for a single isolated target and performs
+its own preparation.
+
+The default selection-only tree profile uses 120 estimators with maximum depth
+4. SHAP is evaluated on at most 2,000 deterministically selected observations.
+These deliberately lighter defaults affect feature screening only; they do not
+change the hyperparameters used to train final forecasting or ranking models.
+
+Supervised selection uses at most 25,000 rows by default. Sampling never draws
+from validation or test dates because it operates only on the already-purged
+fold preparation. Set `SelectionSamplingConfig(maximum_rows=None)` to use every
+eligible training row.
+
+Target fits use a shared-memory thread pool with three workers by default, while
+each selection XGBoost model is limited to two threads. Folds remain sequential
+to bound peak memory. Configure `max_parallel_target_fits=1` for serial execution;
+unbounded `xgb_n_jobs=-1` is rejected whenever target-level parallelism is enabled.
 
 Supervised selectors must never fit on validation/test observations. Selection
 is deterministic for the same inputs and retains source lineage and ordering.

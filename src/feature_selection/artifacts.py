@@ -412,6 +412,7 @@ class SupervisedSelectionArtifactWriter:
         prediction_task: str,
         selection_name: str,
         code_version: str,
+        configuration_identity: object | None = None,
     ) -> SupervisedSelectionWriteResult:
         if not isinstance(pipeline, SupervisedFeatureSelectionPipeline):
             raise TypeError("pipeline must be SupervisedFeatureSelectionPipeline.")
@@ -443,6 +444,7 @@ class SupervisedSelectionArtifactWriter:
             raise ArtifactContractError(
                 "Selection provenance must identify the exact persisted fold."
             )
+        self._validate_sampling_provenance(provenance)
         self._validate_ranking_provenance(provenance, prediction_task)
         name = _validated_name(selection_name)
         payload: dict[str, object] = {
@@ -463,7 +465,11 @@ class SupervisedSelectionArtifactWriter:
             payload=payload,
             schema_version=SUPERVISED_SELECTION_SCHEMA_VERSION,
             producer=type(self).__name__,
-            configuration_fingerprint_value=configuration_fingerprint(pipeline.config),
+            configuration_fingerprint_value=configuration_fingerprint(
+                pipeline.config
+                if configuration_identity is None
+                else configuration_identity
+            ),
             code_version=code_version,
             source_artifacts=(candidate.source_feature_reference, candidate_reference),
             attributes={
@@ -477,6 +483,10 @@ class SupervisedSelectionArtifactWriter:
                 "selected_feature_count": len(result.selected_features),
                 "candidate_artifact_id": candidate_reference.artifact_id,
                 "target_dataset_id": target_reference.dataset_id,
+                "selection_sampling_strategy": provenance.metadata.get(
+                    "selection_sampling_strategy", "unrecorded"
+                ),
+                "selection_training_rows": provenance.rows,
             },
         )
         artifact_dir, manifest_path, manifest, reference, reused = values
@@ -484,6 +494,66 @@ class SupervisedSelectionArtifactWriter:
         return SupervisedSelectionWriteResult(
             artifact_dir, manifest_path, manifest, schema, reused
         )
+
+    @staticmethod
+    def _validate_sampling_provenance(provenance: TrainingProvenance) -> None:
+        metadata = provenance.metadata
+        fields = (
+            "selection_sampling_strategy",
+            "selection_sampling_input_rows",
+            "selection_sampling_rows",
+            "selection_sampling_dates",
+            "selection_sampling_applied",
+            "selection_sampling_fingerprint",
+            "selection_sampling_class_counts",
+            "selection_sampling_configuration_fingerprint",
+        )
+        present = tuple(name in metadata for name in fields)
+        if not any(present):
+            return
+        if not all(present):
+            raise ArtifactContractError("Selection sampling provenance is incomplete.")
+        strategy = metadata["selection_sampling_strategy"]
+        input_rows = metadata["selection_sampling_input_rows"]
+        sampled_rows = metadata["selection_sampling_rows"]
+        sampled_dates = metadata["selection_sampling_dates"]
+        applied = metadata["selection_sampling_applied"]
+        sample_fingerprint = metadata["selection_sampling_fingerprint"]
+        config_fingerprint = metadata[
+            "selection_sampling_configuration_fingerprint"
+        ]
+        class_counts = metadata["selection_sampling_class_counts"]
+        if strategy not in {
+            "all_rows",
+            "date_balanced",
+            "class_and_date_balanced",
+            "complete_date_groups",
+        }:
+            raise ArtifactContractError("Selection sampling strategy is invalid.")
+        if (
+            not isinstance(input_rows, int)
+            or isinstance(input_rows, bool)
+            or not isinstance(sampled_rows, int)
+            or isinstance(sampled_rows, bool)
+            or input_rows < sampled_rows
+            or sampled_rows != provenance.rows
+            or not isinstance(sampled_dates, int)
+            or isinstance(sampled_dates, bool)
+            or sampled_dates <= 0
+            or not isinstance(applied, bool)
+            or applied != (sampled_rows < input_rows)
+            or not isinstance(class_counts, dict)
+        ):
+            raise ArtifactContractError("Selection sampling counts are invalid.")
+        for value in (sample_fingerprint, config_fingerprint):
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ArtifactContractError(
+                    "Selection sampling fingerprints must be SHA-256 digests."
+                )
 
     @staticmethod
     def _validate_ranking_provenance(
@@ -591,6 +661,15 @@ class SupervisedSelectionArtifactReader:
         SupervisedSelectionArtifactWriter._validate_ranking_provenance(
             provenance, task
         )
+        SupervisedSelectionArtifactWriter._validate_sampling_provenance(provenance)
+        if "selection_sampling_strategy" in provenance.metadata and (
+            manifest.attributes.get("selection_sampling_strategy")
+            != provenance.metadata["selection_sampling_strategy"]
+            or manifest.attributes.get("selection_training_rows") != provenance.rows
+        ):
+            raise ArtifactContractError(
+                "Selection sampling manifest attributes do not match provenance."
+            )
         candidate_schema = UnsupervisedSelectionArtifactReader(self.paths).read(candidate)
         if candidate_schema.source_feature_reference != source:
             raise ArtifactContractError("Candidate and feature lineage do not match.")

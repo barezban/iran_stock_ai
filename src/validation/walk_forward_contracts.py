@@ -270,9 +270,13 @@ class WalkForwardFold:
             {
                 "fold_id": self.fold_id,
                 "horizon": self.horizon,
-                "train_dates": self.train_dates.astype("int64").to_numpy(),
-                "validation_dates": self.validation_dates.astype("int64").to_numpy(),
-                "test_dates": self.test_dates.astype("int64").to_numpy(),
+                # Keep nested fingerprint values JSON-canonical. Passing NumPy
+                # arrays here makes the enclosing mapping fall back to pickle,
+                # whose bytes are not stable after an artifact is reloaded in a
+                # different Python process.
+                "train_dates": self.train_dates.astype("int64").tolist(),
+                "validation_dates": self.validation_dates.astype("int64").tolist(),
+                "test_dates": self.test_dates.astype("int64").tolist(),
                 "embargo_sessions": self.embargo_sessions,
             }
         )

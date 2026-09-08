@@ -116,14 +116,20 @@ class TwoStageFeatureSelectionCoordinator:
                 candidate_reference = candidate_results[
                     training_key
                 ].write_result.schema.reference
+                prepared = self.supervised.prepare(
+                    fold=fold,
+                    candidate_reference=candidate_reference,
+                    target_reference=resolved_target,
+                    target_set=target_set,
+                )
+                fold_results = self.supervised.run_prepared_many(
+                    prepared,
+                    target_names=names,
+                )
                 for target_name in names:
                     key = (target_name, fold.horizon, fold.fold_id)
-                    supervised_results[key] = self.supervised.run(
-                        fold=fold,
-                        target_name=target_name,
-                        candidate_reference=candidate_reference,
-                        target_reference=resolved_target,
-                    )
+                    supervised_results[key] = fold_results[target_name]
+                del prepared
         return TwoStageSelectionRunResult(
             candidate_results,
             supervised_results,

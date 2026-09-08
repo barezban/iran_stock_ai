@@ -293,6 +293,57 @@ def test_shap_importance_uses_the_fitted_ranker() -> None:
     assert isinstance(selector.model_, xgboost.XGBRanker)
     assert selector.statistics["task"] == "ranking"
     assert selector.statistics["ranking_groups"] == 5
+    assert selector.statistics["model_reused"] is False
+
+
+def test_pipeline_reuses_xgboost_model_for_shap(monkeypatch) -> None:
+    pytest.importorskip("xgboost")
+    pytest.importorskip("shap")
+    frame, target = _training_data(80)
+    frame = frame.loc[:, ["signal", "trend"]]
+    estimator_calls: list[str] = []
+    original_factory = selector_module._xgboost_estimator
+
+    def tracked_factory(task, **parameters):
+        estimator_calls.append(task)
+        return original_factory(task, **parameters)
+
+    monkeypatch.setattr(selector_module, "_xgboost_estimator", tracked_factory)
+    pipeline = FeatureSelectionPipeline(
+        config=FeatureSelectorConfig(
+            verbose=False,
+            selector_order=(
+                "mutual_information",
+                "xgboost",
+                "shap",
+                "ensemble",
+            ),
+            mutual_information_top_k=2,
+            xgb_importance_top_k=2,
+            shap_top_k=2,
+            ensemble_top_k=1,
+            ensemble_min_score=0.0,
+            xgb_n_estimators=3,
+            xgb_max_depth=1,
+            xgb_n_jobs=1,
+            shap_sample_size=40,
+        )
+    ).fit(frame, target, fit_context=SelectionFitContext("shared-tree"))
+
+    xgboost_selector = next(
+        selector
+        for selector in pipeline.selectors
+        if type(selector) is XGBoostImportanceSelector
+    )
+    shap_selector = next(
+        selector for selector in pipeline.selectors if isinstance(selector, SHAPSelector)
+    )
+
+    assert estimator_calls == ["regression"]
+    assert shap_selector.model_ is xgboost_selector.model_
+    assert shap_selector.statistics["model_reused"] is True
+    assert shap_selector.statistics["model_training_rows"] == len(frame)
+    assert shap_selector.statistics["sample_size"] == 40
 
 
 def test_correlation_selector_deterministically_keeps_higher_quality_feature() -> None:

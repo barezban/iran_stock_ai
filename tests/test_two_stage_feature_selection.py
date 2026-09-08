@@ -7,10 +7,13 @@ import pandas as pd
 import pytest
 
 from src.feature_selection import (
+    FeatureSelectorConfig,
     SelectionFitContext,
+    SHAPSelector,
     SupervisedFeatureSelectorConfig,
     UnsupervisedFeatureSelectionConfig,
     UnsupervisedFeatureSelectionPipeline,
+    XGBoostImportanceSelector,
 )
 
 
@@ -58,3 +61,20 @@ def test_stage_configs_reject_selectors_owned_by_the_other_stage() -> None:
         SupervisedFeatureSelectorConfig(
             selector_order=("constant", "mutual_information", "xgboost", "shap")
         )
+
+
+def test_selection_model_defaults_use_the_lightweight_profile() -> None:
+    legacy = FeatureSelectorConfig()
+    supervised = SupervisedFeatureSelectorConfig()
+    xgboost = XGBoostImportanceSelector()
+    shap = SHAPSelector()
+
+    for config in (legacy, supervised):
+        assert config.xgb_n_estimators == 120
+        assert config.xgb_max_depth == 4
+        assert config.shap_sample_size == 2_000
+    assert xgboost.n_estimators == 120
+    assert xgboost.max_depth == 4
+    assert shap.n_estimators == 120
+    assert shap.max_depth == 4
+    assert shap.sample_size == 2_000

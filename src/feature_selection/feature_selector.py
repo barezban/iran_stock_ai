@@ -89,15 +89,15 @@ class FeatureSelectorConfig:
     xgb_importance_min_score: float = 0.0
     xgb_importance_type: str = "gain"
     xgb_random_state: int = 42
-    xgb_n_estimators: int = 300
-    xgb_max_depth: int = 6
+    xgb_n_estimators: int = 120
+    xgb_max_depth: int = 4
     xgb_learning_rate: float = 0.05
     xgb_subsample: float = 0.8
     xgb_colsample_bytree: float = 0.8
-    xgb_n_jobs: int = -1
+    xgb_n_jobs: int = 2
     shap_top_k: int | None = None
     shap_min_score: float = 0.0
-    shap_sample_size: int = 10_000
+    shap_sample_size: int = 2_000
     shap_random_state: int = 42
     ensemble_weights: Mapping[str, float] = field(
         default_factory=lambda: {
@@ -653,7 +653,20 @@ class FeatureSelectionPipeline:
                 selector, XGBoostImportanceSelector
             ):
                 selector_target = ranking_target
-            selector.fit(candidate_data, selector_target)
+            xgboost_source = selectors_by_key.get("xgboost")
+            if (
+                isinstance(selector, SHAPSelector)
+                and isinstance(xgboost_source, XGBoostImportanceSelector)
+                and xgboost_source.model_ is not None
+                and xgboost_source.feature_names_in_ == tuple(candidate_columns)
+            ):
+                selector.fit_from_model(
+                    candidate_data,
+                    selector_target,
+                    source=xgboost_source,
+                )
+            else:
+                selector.fit(candidate_data, selector_target)
             candidate_mask = selector.get_support()
             if not candidate_mask.index.equals(candidate_columns):
                 raise ValueError(
@@ -1099,12 +1112,12 @@ class XGBoostImportanceSelector(BaseFeatureSelector):
         min_score: float = 0.0,
         top_k: int | None = None,
         random_state: int = 42,
-        n_estimators: int = 300,
-        max_depth: int = 6,
+        n_estimators: int = 120,
+        max_depth: int = 4,
         learning_rate: float = 0.05,
         subsample: float = 0.8,
         colsample_bytree: float = 0.8,
-        n_jobs: int = -1,
+        n_jobs: int = 2,
     ) -> None:
         super().__init__()
         self.task = _validate_task(task)
@@ -1206,14 +1219,14 @@ class SHAPSelector(XGBoostImportanceSelector):
         task: PredictionTask = "regression",
         min_score: float = 0.0,
         top_k: int | None = None,
-        sample_size: int = 10_000,
+        sample_size: int = 2_000,
         random_state: int = 42,
-        n_estimators: int = 300,
-        max_depth: int = 6,
+        n_estimators: int = 120,
+        max_depth: int = 4,
         learning_rate: float = 0.05,
         subsample: float = 0.8,
         colsample_bytree: float = 0.8,
-        n_jobs: int = -1,
+        n_jobs: int = 2,
     ) -> None:
         super().__init__(
             task=task,
@@ -1251,15 +1264,18 @@ class SHAPSelector(XGBoostImportanceSelector):
         array = np.moveaxis(array, feature_axis, -1)
         return np.mean(np.abs(array), axis=tuple(range(array.ndim - 1)))
 
-    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
-        self._start_fit(X)
-        self.model_ = None
+    @staticmethod
+    def _load_shap() -> Any:
         try:
-            shap_module = importlib.import_module("shap")
+            return importlib.import_module("shap")
         except ImportError as cause:
             raise ImportError(
                 "SHAPSelector requires the optional 'shap' package."
             ) from cause
+
+    def _explanation_data(
+        self, X: pd.DataFrame, y: Any
+    ) -> tuple[pd.DataFrame, pd.Series, pd.Series | None]:
         if self.task == "ranking":
             numeric, target, qid = _ranking_training_data(X, y)
             if len(numeric) > self.sample_size:
@@ -1288,13 +1304,19 @@ class SHAPSelector(XGBoostImportanceSelector):
                     self.sample_size, random_state=self.random_state
                 )
                 target = target.loc[numeric.index]
-        parameters = self._model_parameters()
-        parameters.pop("importance_type", None)
-        model = _xgboost_estimator(self.task, **parameters)
-        if qid is None:
-            model.fit(numeric, target)
-        else:
-            model.fit(numeric, target, qid=qid)
+        return numeric, target, qid
+
+    def _finish_from_model(
+        self,
+        X: pd.DataFrame,
+        *,
+        numeric: pd.DataFrame,
+        qid: pd.Series | None,
+        model: Any,
+        shap_module: Any,
+        model_reused: bool,
+        model_training_rows: int,
+    ) -> Self:
         self.model_ = model
         explainer = shap_module.TreeExplainer(model)
         shap_values = explainer.shap_values(numeric)
@@ -1317,6 +1339,8 @@ class SHAPSelector(XGBoostImportanceSelector):
                 "sample_size": len(numeric),
                 "numeric_features": numeric.shape[1],
                 "ranking_groups": (int(qid.nunique()) if qid is not None else None),
+                "model_reused": model_reused,
+                "model_training_rows": model_training_rows,
                 "selected_features": int(support.sum()),
                 "removed_features": int((~support).sum()),
                 "minimum_score": self.min_score,
@@ -1326,6 +1350,68 @@ class SHAPSelector(XGBoostImportanceSelector):
             },
         )
         return self
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
+        """Fit a private tree model, then calculate SHAP importance.
+
+        This preserves standalone selector behavior. Pipelines containing an
+        earlier compatible XGBoost selector use :meth:`fit_from_model` instead.
+        """
+        self._start_fit(X)
+        self.model_ = None
+        shap_module = self._load_shap()
+        numeric, target, qid = self._explanation_data(X, y)
+        parameters = self._model_parameters()
+        parameters.pop("importance_type", None)
+        model = _xgboost_estimator(self.task, **parameters)
+        if qid is None:
+            model.fit(numeric, target)
+        else:
+            model.fit(numeric, target, qid=qid)
+        return self._finish_from_model(
+            X,
+            numeric=numeric,
+            qid=qid,
+            model=model,
+            shap_module=shap_module,
+            model_reused=False,
+            model_training_rows=len(numeric),
+        )
+
+    def fit_from_model(
+        self,
+        X: pd.DataFrame,
+        y: Any,
+        *,
+        source: XGBoostImportanceSelector,
+    ) -> Self:
+        """Calculate SHAP importance from an earlier fitted XGBoost selector."""
+        self._start_fit(X)
+        self.model_ = None
+        if not isinstance(source, XGBoostImportanceSelector) or isinstance(
+            source, SHAPSelector
+        ):
+            raise TypeError("source must be a fitted XGBoostImportanceSelector.")
+        if source.model_ is None or source.feature_names_in_ is None:
+            raise ValueError("source XGBoost selector has not been fitted.")
+        if source.task != self.task:
+            raise ValueError("source XGBoost task does not match the SHAP task.")
+        if source.feature_names_in_ != tuple(X.columns):
+            raise ValueError("source XGBoost feature schema does not match SHAP input.")
+        numeric, _, qid = self._explanation_data(X, y)
+        shap_module = self._load_shap()
+        model_training_rows = source.statistics.get("training_rows")
+        if not isinstance(model_training_rows, int) or model_training_rows <= 0:
+            raise ValueError("source XGBoost selector has invalid training statistics.")
+        return self._finish_from_model(
+            X,
+            numeric=numeric,
+            qid=qid,
+            model=source.model_,
+            shap_module=shap_module,
+            model_reused=True,
+            model_training_rows=model_training_rows,
+        )
 
 
 class EnsembleFeatureSelector(BaseFeatureSelector):

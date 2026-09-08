@@ -100,8 +100,8 @@ class InnerTemporalFold:
                 {
                     "fold_id": self.fold_id,
                     "horizon": self.horizon,
-                    "train_dates": train.astype("int64").to_numpy(),
-                    "validation_dates": validation.astype("int64").to_numpy(),
+                    "train_dates": train.astype("int64").tolist(),
+                    "validation_dates": validation.astype("int64").tolist(),
                     "purge_sessions": self.purge_sessions,
                 }
             ),

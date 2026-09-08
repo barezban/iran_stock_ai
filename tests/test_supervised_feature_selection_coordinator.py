@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from threading import Barrier, Lock, get_ident
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -20,7 +23,7 @@ from config.constants import (
     WEEKDAY_COLUMN,
 )
 from config.paths import Paths
-from src.core import StockData
+from src.core import ArtifactReference, ArtifactStage, StockData
 from src.features.artifact_io import FeatureDataWriter
 from src.features.base import FeatureSet
 from src.features.cross_sectional_artifact import CrossSectionalArtifactWriter
@@ -28,6 +31,9 @@ from src.feature_selection import (
     SupervisedFeatureSelectionCoordinator as ExplicitSupervisedCoordinator,
     SupervisedFeatureSelectorConfig,
     SupervisedSelectionCoordinatorConfig,
+    PreparedFoldSelectionData,
+    SelectionSamplingConfig,
+    TwoStageFeatureSelectionCoordinator,
     UnsupervisedFeatureSelectionConfig,
     UnsupervisedFeatureSelectionCoordinator,
     UnsupervisedSelectionCoordinatorConfig,
@@ -37,11 +43,13 @@ from src.targets import (
     PartitionedTargetDatasetWriter,
     PartitionedTargetWriterConfig,
     TargetConfig,
+    TargetDatasetReference,
     TargetGenerator,
+    TargetNameSchema,
     TARGET_RELEVANCE_GRADE,
     UniverseTargetAssembler,
 )
-from src.validation import WalkForwardFold
+from src.validation import FeatureTargetJoinReport, WalkForwardFold, WalkForwardPlan
 
 
 def _stock_frame(dates: pd.DatetimeIndex, offset: float) -> pd.DataFrame:
@@ -133,6 +141,88 @@ def _publish_inputs(paths: Paths, dates: pd.DatetimeIndex):
     return cross, target_written
 
 
+def _prepared_stub() -> PreparedFoldSelectionData:
+    """Build a valid, in-memory fold contract for scheduler-only tests."""
+    dates = pd.date_range("2024-01-01", periods=6, freq="D")
+    fold = WalkForwardFold(
+        fold_id=0,
+        horizon=2,
+        train_dates=dates[:3],
+        validation_dates=dates[3:5],
+        test_dates=dates[5:],
+    )
+    schema = TargetNameSchema(TargetConfig(horizons=(2,)))
+    training = pd.DataFrame(
+        {
+            schema.date: dates[:3],
+            schema.symbol: ("A", "A", "A"),
+            schema.horizon: (2, 2, 2),
+            schema.entry_date: dates[:3],
+            schema.entry_price: (100.0, 101.0, 102.0),
+            schema.label_end_date: dates[:3],
+            schema.label_available: (True, True, True),
+            "Signal": (0.1, 0.2, 0.3),
+            "Target_MaxReturn": (0.1, 0.2, 0.3),
+            "Target_MaxDrawdown": (0.03, 0.02, 0.01),
+            "Target_TimeToPeak": (1.0, 2.0, 1.0),
+            "Target_ReturnAtLeast10Pct": (0, 1, 1),
+            "Target_DrawdownAtMost5Pct": (1, 1, 0),
+            "Target_Relevance": (0.2, 0.3, 0.4),
+            TARGET_RELEVANCE_GRADE: (0, 1, 2),
+        }
+    )
+    feature_reference = ArtifactReference(
+        artifact_id="1" * 64,
+        stage=ArtifactStage.FEATURES,
+        name="features",
+        manifest_path="features/manifest.json",
+        manifest_sha256="2" * 64,
+        schema_version="1",
+    )
+    candidate_reference = ArtifactReference(
+        artifact_id="3" * 64,
+        stage=ArtifactStage.FEATURES,
+        name="candidates",
+        manifest_path="feature_selection/manifest.json",
+        manifest_sha256="4" * 64,
+        schema_version="1",
+    )
+    target_reference = TargetDatasetReference(
+        dataset_id="5" * 64,
+        dataset_name="targets",
+        manifest_path="targets/manifest.json",
+        manifest_sha256="6" * 64,
+        schema_version="1",
+        data_fingerprint="7" * 64,
+    )
+    join_report = FeatureTargetJoinReport(
+        feature_rows=3,
+        target_rows=3,
+        joined_rows=3,
+        feature_count=1,
+        symbols=("A",),
+        horizons=(2,),
+        unmatched_target_keys=0,
+        unused_feature_keys=0,
+        rows_with_missing_features=0,
+        feature_fingerprint="8" * 64,
+        target_fingerprint="9" * 64,
+        data_fingerprint="a" * 64,
+    )
+    return PreparedFoldSelectionData(
+        fold=fold,
+        training=training,
+        candidate_features=("Signal",),
+        feature_reference=feature_reference,
+        candidate_reference=candidate_reference,
+        target_reference=target_reference,
+        target_schema=schema,
+        join_report=join_report,
+        validation_start=dates[3],
+        purged_overlapping_labels=0,
+    )
+
+
 def test_explicit_stages_persist_candidate_and_target_specific_lineage(tmp_path) -> None:
     pytest.importorskip("xgboost")
     pytest.importorskip("shap")
@@ -178,6 +268,7 @@ def test_explicit_stages_persist_candidate_and_target_specific_lineage(tmp_path)
             target_dataset_name="selection_targets",
             selector=selector,
             code_version="supervised-test",
+            sampling=SelectionSamplingConfig(maximum_rows=15, time_bins=5),
         ),
     ).run(
         fold=fold,
@@ -192,6 +283,14 @@ def test_explicit_stages_persist_candidate_and_target_specific_lineage(tmp_path)
     assert final_schema.candidate_reference == candidate_schema.reference
     assert final_schema.source_feature_reference == cross.reference
     assert final_schema.target_reference.dataset_id == target_written.manifest.dataset_id
+    assert final.report.eligible_training_rows > final.report.training_rows
+    assert final.report.training_rows == 15
+    assert final.report.sampling_strategy == "date_balanced"
+    assert len(final.report.sample_fingerprint) == 64
+    assert final_schema.training_provenance.metadata[
+        "selection_sampling_strategy"
+    ] == "date_balanced"
+    assert final_schema.training_provenance.metadata["selection_sampling_rows"] == 15
     assert final.write_result.manifest.source_artifacts == (
         cross.reference,
         candidate_schema.reference,
@@ -265,7 +364,227 @@ def test_relevance_selection_uses_daily_ranker_groups_and_persists_contract(
         "ranking"
     )
     assert result.selection.statistics["SHAPSelector"]["task"] == "ranking"
+    assert result.selection.statistics["SHAPSelector"]["model_reused"] is True
     assert result.selection.statistics["XGBoostImportanceSelector"][
         "ranking_groups"
     ] > 0
     assert TARGET_RELEVANCE_GRADE not in result.selection.selected_features
+
+
+def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
+    tmp_path, monkeypatch
+) -> None:
+    pytest.importorskip("xgboost")
+    pytest.importorskip("shap")
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2024-01-01", periods=40, freq="D")
+    cross, target_written = _publish_inputs(paths, dates)
+    fold = WalkForwardFold(
+        fold_id=0,
+        horizon=2,
+        train_dates=dates[:25],
+        validation_dates=dates[25:30],
+        test_dates=dates[30:35],
+    )
+    unsupervised = UnsupervisedFeatureSelectionCoordinator(
+        paths,
+        config=UnsupervisedSelectionCoordinatorConfig(
+            selector=UnsupervisedFeatureSelectionConfig(
+                selector_order=("missing", "constant"), verbose=False
+            ),
+            code_version="prepared-fold-unsupervised-test",
+        ),
+    )
+    selector = SupervisedFeatureSelectorConfig(
+        mutual_information_top_k=2,
+        xgb_importance_top_k=2,
+        shap_top_k=2,
+        ensemble_top_k=1,
+        ensemble_min_score=0.0,
+        xgb_n_estimators=2,
+        xgb_max_depth=1,
+        xgb_n_jobs=1,
+        shap_sample_size=50,
+        verbose=False,
+    )
+    supervised = ExplicitSupervisedCoordinator(
+        paths,
+        config=SupervisedSelectionCoordinatorConfig(
+            target_dataset_name="selection_targets",
+            selector=selector,
+            code_version="prepared-fold-supervised-test",
+        ),
+    )
+    target_reference = supervised.target_reader.reference(
+        target_written.manifest_path
+    )
+
+    preparation_ids: list[int] = []
+    worker_ids: set[int] = set()
+    worker_barrier = Barrier(3)
+    worker_lock = Lock()
+    prepare_calls = 0
+    feature_reads = 0
+    target_reads = 0
+    original_prepare = supervised.prepare
+    original_fit_prepared = supervised._fit_prepared
+    original_feature_read = supervised.feature_reader.read
+    original_target_read = supervised.target_reader.read_reference
+
+    def tracked_prepare(*args, **kwargs):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return original_prepare(*args, **kwargs)
+
+    def tracked_fit_prepared(prepared, *args, **kwargs):
+        with worker_lock:
+            preparation_ids.append(id(prepared))
+            worker_ids.add(get_ident())
+        worker_barrier.wait(timeout=10)
+        return original_fit_prepared(prepared, *args, **kwargs)
+
+    def tracked_feature_read(*args, **kwargs):
+        nonlocal feature_reads
+        feature_reads += 1
+        return original_feature_read(*args, **kwargs)
+
+    def tracked_target_read(*args, **kwargs):
+        nonlocal target_reads
+        target_reads += 1
+        return original_target_read(*args, **kwargs)
+
+    monkeypatch.setattr(supervised, "prepare", tracked_prepare)
+    monkeypatch.setattr(supervised, "_fit_prepared", tracked_fit_prepared)
+    monkeypatch.setattr(supervised.feature_reader, "read", tracked_feature_read)
+    monkeypatch.setattr(supervised.target_reader, "read_reference", tracked_target_read)
+
+    result = TwoStageFeatureSelectionCoordinator(
+        paths,
+        unsupervised=unsupervised,
+        supervised=supervised,
+        target_reader=supervised.target_reader,
+    ).run(
+        plans=(WalkForwardPlan(horizon=2, folds=(fold,)),),
+        target_names=(
+            "Target_MaxReturn",
+            "Target_MaxDrawdown",
+            "Target_TimeToPeak",
+        ),
+        feature_reference=cross.reference,
+        target_reference=target_reference,
+    )
+
+    assert len(result.supervised) == 3
+    assert tuple(key[0] for key in result.supervised) == (
+        "Target_MaxReturn",
+        "Target_MaxDrawdown",
+        "Target_TimeToPeak",
+    )
+    assert prepare_calls == 1
+    assert len(set(preparation_ids)) == 1
+    assert len(worker_ids) == 3
+    assert feature_reads == 1
+    assert target_reads == 1
+
+
+def test_controlled_parallelism_defaults_to_three_targets_and_two_tree_threads(
+    tmp_path,
+) -> None:
+    config = SupervisedSelectionCoordinatorConfig()
+
+    assert config.max_parallel_target_fits == 3
+    assert config.selector.xgb_n_jobs == 2
+
+    coordinator = ExplicitSupervisedCoordinator(Paths(project_root=tmp_path), config=config)
+    prepared = _prepared_stub()
+    barrier = Barrier(3)
+    lock = Lock()
+    worker_ids: set[int] = set()
+    prepared_ids: set[int] = set()
+
+    def fake_fit(shared, *, target_name, selection_name=None):
+        del selection_name
+        with lock:
+            worker_ids.add(get_ident())
+            prepared_ids.add(id(shared))
+        barrier.wait(timeout=5)
+        return SimpleNamespace(report=target_name)
+
+    coordinator._fit_prepared = fake_fit
+    names = (
+        "Target_TimeToPeak",
+        "Target_MaxReturn",
+        "Target_MaxDrawdown",
+    )
+
+    results = coordinator.run_prepared_many(prepared, target_names=names)
+
+    assert tuple(results) == names
+    assert tuple(result.report for result in results.values()) == names
+    assert len(worker_ids) == 3
+    assert prepared_ids == {id(prepared)}
+    assert coordinator.last_report == names[-1]
+
+
+def test_controlled_parallelism_can_be_disabled_for_serial_execution(tmp_path) -> None:
+    config = SupervisedSelectionCoordinatorConfig(
+        selector=SupervisedFeatureSelectorConfig(xgb_n_jobs=-1),
+        max_parallel_target_fits=1,
+    )
+    coordinator = ExplicitSupervisedCoordinator(Paths(project_root=tmp_path), config=config)
+    prepared = _prepared_stub()
+    worker_ids: list[int] = []
+
+    def fake_fit(shared, *, target_name, selection_name=None):
+        del shared, selection_name
+        worker_ids.append(get_ident())
+        return SimpleNamespace(report=target_name)
+
+    coordinator._fit_prepared = fake_fit
+    names = ("Target_MaxReturn", "Target_MaxDrawdown")
+
+    results = coordinator.run_prepared_many(prepared, target_names=names)
+
+    assert tuple(results) == names
+    assert worker_ids == [get_ident(), get_ident()]
+
+
+def test_parallel_target_fits_reject_unbounded_tree_threads() -> None:
+    with pytest.raises(ValueError, match="bounded selector xgb_n_jobs"):
+        SupervisedSelectionCoordinatorConfig(
+            selector=SupervisedFeatureSelectorConfig(xgb_n_jobs=-1),
+            max_parallel_target_fits=2,
+        )
+
+
+@pytest.mark.parametrize("workers", (0, -1, True, 1.5))
+def test_parallel_target_fit_count_must_be_a_positive_integer(workers) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        SupervisedSelectionCoordinatorConfig(max_parallel_target_fits=workers)
+
+
+def test_parallel_target_fit_failure_propagates_and_skips_pending_work(tmp_path) -> None:
+    coordinator = ExplicitSupervisedCoordinator(
+        Paths(project_root=tmp_path),
+        config=SupervisedSelectionCoordinatorConfig(max_parallel_target_fits=2),
+    )
+    prepared = _prepared_stub()
+    started: list[str] = []
+    lock = Lock()
+
+    def fake_fit(shared, *, target_name, selection_name=None):
+        del shared, selection_name
+        with lock:
+            started.append(target_name)
+        if target_name == "Target_MaxReturn":
+            raise RuntimeError("selection failed")
+        return SimpleNamespace(report=target_name)
+
+    coordinator._fit_prepared = fake_fit
+    names = tuple(prepared.target_schema.all_target_columns)
+
+    with pytest.raises(RuntimeError, match="selection failed"):
+        coordinator.run_prepared_many(prepared, target_names=names)
+
+    assert "Target_MaxReturn" in started
+    assert len(started) < len(names)
