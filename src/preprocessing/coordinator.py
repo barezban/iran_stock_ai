@@ -15,7 +15,8 @@ from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from config.paths import DEFAULT_PATHS, Paths
-from src.core.artifacts import ArtifactReference
+from src.core.artifacts import ArtifactReference, ArtifactStage
+from src.core.run_manifest import RunManifestStore, RunReference
 from src.core.provenance import configuration_fingerprint
 from src.core.stock_data import StockData
 
@@ -90,6 +91,7 @@ class UniversePreprocessingResult:
     artifacts: Mapping[str, ArtifactReference]
     symbols: tuple[SymbolPreprocessingResult, ...]
     report: UniversePreprocessingReport
+    run_reference: RunReference | None = None
 
     def __post_init__(self) -> None:
         artifacts = dict(self.artifacts)
@@ -170,6 +172,7 @@ class UniversePreprocessingCoordinator:
 
     def run(self, stocks: PreprocessingInput) -> UniversePreprocessingResult:
         """Materialize all inputs before processing; write only after processing ends."""
+        self.last_report = None
         started = perf_counter()
         universe = self._stocks(stocks)
         requested = tuple(stock.symbol for stock in universe)
@@ -228,7 +231,19 @@ class UniversePreprocessingCoordinator:
             output_rows=sum(value.rows_after for value in symbol_results),
             artifacts_reused=sum(value.artifact_reused for value in symbol_results),
         )
-        result = UniversePreprocessingResult(artifacts, tuple(symbol_results), report)
+        run_reference = None
+        if report.success:
+            run_reference = RunManifestStore(
+                Path(self.paths.data_dir), Path(self.paths.processed_data_dir) / "runs"
+            ).publish_collection(
+                "preprocessing", artifacts, expected_symbols=requested,
+                stage=ArtifactStage.PROCESSED,
+                configuration_fingerprint=self.configuration_fingerprint,
+                code_version=self.pipeline_code_version,
+            )
+        result = UniversePreprocessingResult(
+            artifacts, tuple(symbol_results), report, run_reference
+        )
         self.last_report = report
         del universe, outcomes
         return result

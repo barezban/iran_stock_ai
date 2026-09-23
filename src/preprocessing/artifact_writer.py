@@ -24,6 +24,7 @@ from src.core.artifacts import (
     ArtifactStage,
     sha256_file,
 )
+from src.core.run_manifest import RunManifestStore
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.core.stock_data import StockData
@@ -362,23 +363,14 @@ class ProcessedDataReader:
         return reference
 
     def latest_references(self) -> tuple[ArtifactReference, ...]:
-        """Discover latest processed references without loading their frames."""
-        if not self.root.exists():
-            return ()
-        references = tuple(
-            ArtifactReference.from_json(path.read_text(encoding="utf-8"))
-            for path in self.root.glob("*/*/LATEST.json")
-        )
-        if any(value.stage is not ArtifactStage.PROCESSED for value in references):
-            raise ArtifactContractError(
-                "Processed storage contains a latest reference for another stage."
-            )
-        names = tuple(value.name for value in references)
-        if len(names) != len(set(name.casefold() for name in names)):
-            raise ArtifactContractError(
-                "Processed storage contains duplicate normalized symbols."
-            )
-        return tuple(sorted(references, key=lambda value: value.name))
+        """Pin one complete collection; never merge per-symbol LATEST pointers.
+
+        Legacy stores without a completed-run manifest require explicit references
+        or a successful upstream coordinator run before automatic discovery.
+        """
+        return RunManifestStore(
+            Path(self.paths.data_dir), Path(self.paths.processed_data_dir) / "runs"
+        ).collection("preprocessing", ArtifactStage.PROCESSED)
 
     def read(self, reference: ArtifactReference) -> ProcessedDataReadResult:
         """Load one checksum- and schema-validated processed DataFrame."""

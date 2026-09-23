@@ -11,6 +11,8 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
+from hashlib import sha256
+from pathlib import Path
 from threading import Lock
 from time import perf_counter
 from types import MappingProxyType
@@ -20,6 +22,10 @@ from config.paths import DEFAULT_PATHS, Paths
 from config.settings import Settings
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
+from src.core.provenance import configuration_fingerprint
+from src.core.run_manifest import RunManifest, RunManifestStore, RunReference
+
+from .run_manifest import preparation_stages
 from src.core.types import PathLikeValue
 from src.features import (
     DiskBackedCrossSectionalCoordinator,
@@ -45,6 +51,7 @@ from src.preprocessing import (
 
 
 DailyPreparationStageName = Literal[
+    "run_publication",
     "ingestion",
     "preprocessing",
     "per_symbol_features",
@@ -102,6 +109,7 @@ class DailyPreparationResult:
     per_symbol_feature_artifacts: Mapping[str, ArtifactReference]
     cross_sectional_reference: ArtifactReference
     report: DailyPreparationReport
+    run_reference: RunReference | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or len(self.run_id) != 64:
@@ -226,6 +234,9 @@ class DailyPreparationCoordinator:
         )
         self.logger = logger or logging.getLogger(__name__)
         self._validate_dependencies()
+        self.run_store = RunManifestStore(
+            Path(self.paths.data_dir), Path(self.paths.feature_data_dir) / "runs"
+        )
         self._run_lock = Lock()
         self.last_result: DailyPreparationResult | None = None
 
@@ -293,6 +304,17 @@ class DailyPreparationCoordinator:
                     cross_sectional_features=cross_sectional,
                 ),
             )
+            manifest = RunManifest(
+                "daily_preparation", DAILY_PREPARATION_STAGE_ORDER,
+                preparation_stages(result), tuple(result.processed_artifacts),
+                configuration_fingerprint(self.settings),
+                sha256(Path(__file__).read_bytes()).hexdigest(),
+                {"execution_id": result.run_id},
+            )
+            try:
+                result = replace(result, run_reference=self.run_store.publish(manifest))
+            except Exception as error:
+                raise DailyPreparationError("run_publication", tuple(stages), error) from error
             self.last_result = result
             self.logger.info(
                 "Daily preparation %s published features for %d symbols in %.3fs.",

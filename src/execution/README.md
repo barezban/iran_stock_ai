@@ -34,3 +34,9 @@ Use `ProductionExecutionCoordinator`, `DailyPreparationCoordinator`, and
 `ProductionModelRefitCoordinator`. Promotion, daily scoring, and portfolio
 decisions are deliberately invoked through `src.registry`, `src.inference`, and
 `src.portfolio`, respectively.
+
+Every successful fold-training, evaluation/backtest, and daily-preparation
+workflow returns `run_reference` to a complete manifest. Different requested
+scopes have separate completion pointers, so a completed fold-training run does
+not imply evaluation/backtesting completed. Publication failures are reported as
+`run_publication` errors. See [completed runs](../../docs/completed_runs.md).

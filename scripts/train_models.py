@@ -130,6 +130,9 @@ def result_payload(result: FoldModelTrainingResult) -> dict[str, object]:
         raise TypeError("result must be FoldModelTrainingResult.")
     return {
         "run_id": result.run_id,
+        "run_reference": (
+            result.run_reference.to_dict() if result.run_reference is not None else None
+        ),
         "model_training_fingerprint": result.model_training.data_fingerprint,
         "model_count": len(result.model_references),
         "prediction_count": len(result.prediction_references),

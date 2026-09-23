@@ -18,6 +18,7 @@ from config.constants import (
     WEEKDAY_COLUMN,
 )
 from config.paths import Paths
+from src.core.run_manifest import RunManifestStore
 from src.core import ArtifactReference, ArtifactStage, StockData
 from src.preprocessing import ProcessedDataReader, ProcessedDataWriter
 
@@ -119,6 +120,11 @@ def test_reader_discovers_and_loads_latest_processed_frames(tmp_path) -> None:
         )
     reader = ProcessedDataReader(paths)
 
+    RunManifestStore(paths.data_dir, paths.processed_data_dir / "runs").publish_collection(
+        "preprocessing", {s.symbol: reader.latest(s.symbol) for s in stocks},
+        expected_symbols=tuple(s.symbol for s in stocks), stage=ArtifactStage.PROCESSED,
+        configuration_fingerprint="a" * 64, code_version="preprocessing-v1",
+    )
     references = reader.latest_references()
     loaded = reader.read(reader.latest("A"))
 

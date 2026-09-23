@@ -39,3 +39,9 @@ classes are public for focused composition and tests.
 Offline and daily runs share transformations but must receive different
 `Paths`. The package must not select features, generate labels, train models,
 or resolve registry state.
+
+The universe coordinator publishes a completed-run manifest only after every
+requested symbol succeeds. `run_reference` is absent on partial skip-policy
+results. `ProcessedDataReader.latest_references()` pins the last complete
+universe; individual `latest(symbol)` pointers remain inspection conveniences.
+See [completed runs](../../docs/completed_runs.md) for legacy-store migration.

@@ -223,6 +223,24 @@ configuration/data/code fingerprints, and source lineage. Writers stage complete
 payloads, flush and checksum them, write the manifest last, and atomically rename
 the generation so readers never observe partial output.
 
+## Completed-run publication
+
+Preprocessing and per-symbol features publish a completed collection only after
+all requested symbols succeed. Automatic universe discovery pins that collection,
+rather than combining individual symbol `LATEST.json` pointers. Interrupted or
+partial runs leave the previous `LATEST_COMPLETED.json` active.
+
+Fold training, training with evaluation/optional backtesting, and daily preparation
+also publish a complete pipeline-run manifest. It records the required stage order,
+universe, configuration/code identity, and exact checksummed output references.
+Results expose `run_reference`, and the training CLI includes it in its JSON output.
+Completion is distinct from evaluation acceptance and model promotion.
+
+See [completed runs](docs/completed_runs.md) for storage locations, verification,
+retry/concurrency semantics, and migration from existing artifact stores. Legacy
+stores require an upstream coordinator run or explicit references before automatic
+universe discovery can resume; existing immutable artifacts remain usable.
+
 ## Requirements and setup
 
 - Python **3.10 or newer** (3.11+ recommended).

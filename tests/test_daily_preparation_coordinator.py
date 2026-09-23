@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from functools import partial
+from run_manifest_helpers import publish_test_artifact
 from types import SimpleNamespace
 
 import numpy as np
@@ -46,18 +48,6 @@ from src.loaders import (
     StockDirectoryLoaderConfig,
 )
 from src.preprocessing import ProcessedDataWriter
-
-
-def _reference(stage: ArtifactStage, name: str, marker: str) -> ArtifactReference:
-    digest = marker * 64
-    return ArtifactReference(
-        artifact_id=digest,
-        stage=stage,
-        name=name,
-        manifest_path=f"inference/{stage.value}/{name}/manifest.json",
-        manifest_sha256=digest,
-        schema_version="1",
-    )
 
 
 class _Dependency:
@@ -200,6 +190,7 @@ def _coordinator(
 ) -> tuple[DailyPreparationCoordinator, list[object], ArtifactReference]:
     base_paths = Paths(project_root=tmp_path)
     daily_paths = base_paths.for_daily_inference({})
+    _reference = partial(publish_test_artifact, Path(base_paths.data_dir), prefix="inference")
     settings = Settings(paths=base_paths, n_jobs=1)
     calls: list[object] = []
     processed = _reference(ArtifactStage.PROCESSED, "A", "1")
@@ -452,3 +443,29 @@ def test_daily_preparation_isolates_writes_and_preserves_rolling_history(
     assert rolling.iloc[-1] == pytest.approx(
         stocks["AAA"].data[CLOSE].iloc[-5:].mean()
     )
+
+
+def test_daily_run_manifest_is_complete_and_uses_isolated_storage(tmp_path) -> None:
+    coordinator, _, _ = _coordinator(tmp_path)
+    result = coordinator.run()
+    assert result.run_reference is not None
+    assert result.run_reference.manifest_path.startswith("inference/features/runs/")
+    manifest = coordinator.run_store.read(result.run_reference)
+    assert manifest.expected_stages == DAILY_PREPARATION_STAGE_ORDER
+    assert manifest.stages[-1].outputs["universe"].reference == result.cross_sectional_reference.to_dict()
+    assert coordinator.run_store.latest("daily_preparation") == result.run_reference
+    assert not (Path(coordinator.paths.data_dir) / "runs").exists()
+
+
+def test_daily_failure_preserves_previous_complete_run(tmp_path) -> None:
+    coordinator, _, _ = _coordinator(tmp_path)
+    first = coordinator.run()
+
+    def fail(*args):
+        raise OSError("cross section failed")
+
+    coordinator.cross_sectional.run = fail
+    with pytest.raises(DailyPreparationError, match="cross_sectional_features"):
+        coordinator.run()
+    assert coordinator.last_result is None
+    assert coordinator.run_store.latest("daily_preparation") == first.run_reference

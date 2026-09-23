@@ -22,6 +22,7 @@ from config.paths import DEFAULT_PATHS, Paths
 from config.settings import DEFAULT_SETTINGS, Settings
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.provenance import configuration_fingerprint
+from src.core.run_manifest import RunManifestStore, RunReference
 from src.preprocessing import ProcessedDataReader
 
 from .artifact_io import FeatureDataWriteResult, FeatureDataWriter
@@ -102,6 +103,7 @@ class DiskFeatureGenerationResult:
     artifacts: Mapping[str, ArtifactReference]
     symbols: tuple[SymbolFeatureArtifactResult, ...]
     report: DiskFeatureGenerationReport
+    run_reference: RunReference | None = None
 
     def __post_init__(self) -> None:
         artifacts = dict(self.artifacts)
@@ -221,6 +223,7 @@ class DiskBackedFeatureCoordinator:
         references: Iterable[ArtifactReference] | None = None,
     ) -> DiskFeatureGenerationResult:
         """Load the full universe before processing and publish after it completes."""
+        self.last_report = None
         started = perf_counter()
         source_references = tuple(
             self.processed_reader.latest_references()
@@ -311,7 +314,18 @@ class DiskBackedFeatureCoordinator:
             ),
             artifacts_reused=sum(value.artifact_reused for value in typed_successes),
         )
-        result = DiskFeatureGenerationResult(artifacts, typed_successes, report)
+        run_reference = None
+        if report.success:
+            run_reference = RunManifestStore(
+                Path(self.paths.data_dir), Path(self.paths.feature_data_dir) / "runs"
+            ).publish_collection(
+                "per_symbol_features", artifacts, expected_symbols=tuple(requested),
+                stage=ArtifactStage.FEATURES,
+                configuration_fingerprint=configuration_fingerprint(self._base_configuration_identity),
+                code_version=self.code_version,
+                sources={reference.name: reference for reference in source_references},
+            )
+        result = DiskFeatureGenerationResult(artifacts, typed_successes, report, run_reference)
         self.last_report = report
         self.logger.info(
             "Generated and published features for %d/%d processed symbols in %.3fs.",

@@ -17,6 +17,7 @@ from config.constants import (
     WEEKDAY_COLUMN,
 )
 from config.paths import Paths
+from src.core.run_manifest import RunManifestStore
 from src.core import ArtifactStage, StockData
 from src.preprocessing import ProcessedDataWriter
 from src.targets import (
@@ -92,8 +93,13 @@ def test_disk_target_coordinator_reads_processed_and_publishes_lineage_manifest(
 
 def test_disk_target_coordinator_discovers_latest_processed_artifacts(tmp_path) -> None:
     paths = Paths(project_root=tmp_path)
-    _processed_reference(paths, "B", 5.0)
-    _processed_reference(paths, "A", 0.0)
+    artifacts = {"B": _processed_reference(paths, "B", 5.0),
+                 "A": _processed_reference(paths, "A", 0.0)}
+    RunManifestStore(paths.data_dir, paths.processed_data_dir / "runs").publish_collection(
+        "preprocessing", artifacts, expected_symbols=("A", "B"),
+        stage=ArtifactStage.PROCESSED, configuration_fingerprint="a" * 64,
+        code_version="preprocessing-v1",
+    )
 
     result = DiskBackedTargetUniverseCoordinator(
         TargetConfig(horizons=(2,)),

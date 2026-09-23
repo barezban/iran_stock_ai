@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from functools import partial
+from run_manifest_helpers import publish_test_artifact
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +15,7 @@ from config.paths import Paths
 from config.settings import Settings
 from scripts import train_models as train_models_cli
 from src.backtest import BacktestConfig, BacktestRunReference
-from src.core.artifacts import ArtifactReference, ArtifactStage
+from src.core.artifacts import ArtifactStage, sha256_file
 from src.dataset_builder import ModelDatasetKey
 from src.evaluation import (
     AcceptanceStatus,
@@ -40,18 +43,6 @@ from src.targets import TargetConfig, TargetDatasetReference
 from src.validation import DatasetBuilderConfig
 
 
-def _reference(stage: ArtifactStage, name: str, marker: str) -> ArtifactReference:
-    digest = marker * 64
-    return ArtifactReference(
-        artifact_id=digest,
-        stage=stage,
-        name=name,
-        manifest_path=f"{stage.value}/{name}/manifest.json",
-        manifest_sha256=digest,
-        schema_version="1",
-    )
-
-
 class _Dependency:
     def __init__(self, paths: Paths, calls: list[str]) -> None:
         self.paths = paths
@@ -67,6 +58,7 @@ def _coordinator(
     backtesting: bool = False,
 ):
     paths = Paths(project_root=tmp_path)
+    _reference = partial(publish_test_artifact, Path(paths.data_dir))
     settings = Settings(
         forecast_horizons=(5,),
         train_years=1,
@@ -98,6 +90,16 @@ def _coordinator(
         schema_version="1",
         data_fingerprint="8" * 64,
     )
+
+    target_path = target.resolve(Path(paths.data_dir))
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_payload = target_path.parent / "part.joblib"
+    target_payload.write_bytes(b"target-test-data")
+    target_manifest = {key: value for key, value in target.to_dict().items()
+                       if key not in {"manifest_path", "manifest_sha256"}}
+    target_manifest["partitions"] = [{"relative_path": "part.joblib", "sha256": sha256_file(target_payload)}]
+    target_path.write_text(json.dumps(target_manifest), encoding="utf-8")
+    target = replace(target, manifest_sha256=sha256_file(target_path))
 
     loader = _Dependency(paths, calls)
 
@@ -200,7 +202,7 @@ def _coordinator(
         calls.append("split_walk_forward")
         return SimpleNamespace(
             plans={5: SimpleNamespace(horizon=5)},
-            report=SimpleNamespace(total_folds=1),
+            report=SimpleNamespace(total_folds=1, plan_fingerprint="a" * 64),
         )
 
     splitter.split_with_report = split
@@ -216,7 +218,7 @@ def _coordinator(
             write_result=SimpleNamespace(schema=SimpleNamespace(reference=selection)),
             report=SimpleNamespace(target_name="Target_MaxReturn"),
         )
-        return SimpleNamespace(supervised={("Target_MaxReturn", 5, 0): selected})
+        return SimpleNamespace(unsupervised={"A": selected}, supervised={("Target_MaxReturn", 5, 0): selected})
 
     selector.run = select
 
@@ -604,3 +606,64 @@ def test_production_coordinator_requires_explicit_feature_factories(tmp_path) ->
 
     with pytest.raises(ValueError, match="generator_factories are required"):
         ProductionExecutionCoordinator(paths=paths, settings=settings)
+
+
+def test_complete_pipeline_manifest_records_exact_requested_scope(tmp_path) -> None:
+    coordinator, *_ = _coordinator(tmp_path, backtesting=True)
+    result = coordinator.run()
+    assert result.run_reference is not None
+    manifest = coordinator.run_store.read(result.run_reference)
+    assert manifest.workflow == "offline_backtest"
+    assert manifest.expected_stages == PRODUCTION_STAGE_ORDER + PRODUCTION_OPTIONAL_STAGE_ORDER
+    assert manifest.symbols == ("A",)
+    stages = {stage.name: stage for stage in manifest.stages}
+    assert stages["targets"].outputs["universe"].reference == result.target_reference.to_dict()
+    assert len(stages["model_training"].outputs) == 2 * len(result.model_references)
+    assert stages["model_evaluation"].outputs["evaluation"].reference == result.evaluation_reference.reference.to_dict()
+    assert set(stages["portfolio_backtesting"].outputs) == {"5"}
+    assert coordinator.run_store.latest("offline_backtest") == result.run_reference
+    assert coordinator.last_training_result.run_reference is not None
+
+
+def test_evaluation_failure_does_not_replace_previous_completed_pipeline(tmp_path) -> None:
+    coordinator, *_ = _coordinator(tmp_path)
+    first = coordinator.run()
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("evaluation unavailable")
+
+    coordinator.model_evaluation.run = failed
+    with pytest.raises(ProductionExecutionError, match="model_evaluation"):
+        coordinator.run()
+    assert coordinator.last_result is None
+    assert coordinator.run_store.latest("offline_evaluation") == first.run_reference
+    # Fold completion is a separate boundary and remains available for retry.
+    assert coordinator.last_training_result.run_reference is not None
+    assert coordinator.run_store.latest("fold_training") == coordinator.last_training_result.run_reference
+
+
+def test_pipeline_manifest_publication_failure_preserves_previous_pointer(tmp_path, monkeypatch) -> None:
+    coordinator, *_ = _coordinator(tmp_path)
+    first = coordinator.run()
+    activate = coordinator.run_store._activate
+
+    def interrupted(root, reference):
+        if reference.workflow == "offline_evaluation":
+            raise OSError("cannot activate completed evaluation")
+        activate(root, reference)
+
+    monkeypatch.setattr(coordinator.run_store, "_activate", interrupted)
+    with pytest.raises(ProductionExecutionError, match="run_publication"):
+        coordinator.run()
+    assert coordinator.last_result is None
+    assert coordinator.run_store.latest("offline_evaluation") == first.run_reference
+
+
+def test_missing_output_prevents_pipeline_completion(tmp_path) -> None:
+    coordinator, _, _, _, model, *_ = _coordinator(tmp_path)
+    model.resolve(Path(coordinator.paths.data_dir)).unlink()
+    with pytest.raises(ProductionExecutionError, match="run_publication"):
+        coordinator.run_fold_training()
+    from src.core.exceptions import ArtifactContractError
+    with pytest.raises(ArtifactContractError, match="No completed"):
+        coordinator.run_store.latest("fold_training")

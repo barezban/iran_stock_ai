@@ -37,3 +37,7 @@ Scripts must not duplicate validation, training, promotion, inference, or
 portfolio logic. They should return non-zero on contract failures and never
 resolve an implicit “latest” artifact where the underlying coordinator requires
 an explicit reference.
+
+`train_models` emits both its execution `run_id` and a `run_reference` identifying
+the verified completed pipeline manifest. Use the manifest references for
+reproducible downstream work. See [completed runs](../docs/completed_runs.md).

@@ -18,6 +18,8 @@ from config.constants import (
 )
 from config.paths import Paths
 from src.core import StockData
+from src.core.artifacts import ArtifactStage
+from src.core.run_manifest import RunManifestStore
 from src.features import (
     BaseFeatureGenerator,
     DiskBackedFeatureCoordinator,
@@ -74,12 +76,18 @@ class _DiskTestFeature(BaseFeatureGenerator):
 
 def _publish_processed(paths: Paths) -> None:
     writer = ProcessedDataWriter(paths)
+    artifacts = {}
     for index, symbol in enumerate(("A", "B", "C")):
-        writer.write(
+        artifacts[symbol] = writer.write(
             _stock(symbol, float(index)),
             configuration_fingerprint="a" * 64,
             code_version="preprocessing-v1",
-        )
+        ).reference
+    RunManifestStore(paths.data_dir, paths.processed_data_dir / "runs").publish_collection(
+        "preprocessing", artifacts, expected_symbols=tuple(artifacts),
+        stage=ArtifactStage.PROCESSED, configuration_fingerprint="a" * 64,
+        code_version="preprocessing-v1",
+    )
 
 
 def test_coordinator_discovers_processed_data_and_publishes_features(tmp_path) -> None:

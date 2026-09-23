@@ -36,3 +36,9 @@ production runs. Read/write through the exported artifact readers and writers.
 
 The package does not depend on targets, feature selection, validation folds, or
 models. Daily and offline workflows reuse this code with isolated path profiles.
+
+Successful full-universe feature runs return `run_reference` and activate a
+completed collection under the configured feature directory. Partial/failed runs
+do not activate a collection. `latest_references()` reads that collection, never
+a union of individual pointers. Legacy stores require explicit references or an
+upstream coordinator run. See [completed runs](../../docs/completed_runs.md).

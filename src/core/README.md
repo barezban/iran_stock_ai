@@ -35,3 +35,8 @@ instead of defining incompatible artifact or provenance conventions.
 
 New core utilities must remain domain-neutral, deterministic, type annotated,
 and covered by focused unit tests.
+
+`run_manifest.py` provides `RunManifest`, `RunStage`, `RunOutput`, `RunReference`,
+and `RunManifestStore` for checksummed, atomic completed-run publication. The store
+validates output payloads before activating `LATEST_COMPLETED.json`; it does not
+import domain packages. See [completed runs](../../docs/completed_runs.md).

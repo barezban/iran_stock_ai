@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -34,6 +34,9 @@ from src.backtest import (
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
 from src.core.provenance import configuration_fingerprint
+from src.core.run_manifest import RunManifest, RunManifestStore, RunOutput, RunReference, RunStage
+
+from .run_manifest import training_stages
 from src.core.types import PathLikeValue
 from src.dataset_builder import (
     ModelDatasetBuildReport,
@@ -100,6 +103,7 @@ from src.validation import (
 
 
 ProductionStageName = Literal[
+    "run_publication",
     "ingestion",
     "preprocessing",
     "per_symbol_features",
@@ -194,6 +198,7 @@ class FoldModelTrainingResult:
     dataset_artifacts: Mapping[ModelDatasetKey, ArtifactReference]
     model_training: UnifiedModelTrainingRun
     report: FoldModelTrainingReport
+    run_reference: RunReference | None = None
     model_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
     prediction_references: Mapping[ModelKey, ArtifactReference] = field(init=False)
 
@@ -316,6 +321,7 @@ class ProductionExecutionResult:
     model_training: UnifiedModelTrainingRun
     evaluation_reference: EvaluationRunReference
     report: ProductionExecutionReport
+    run_reference: RunReference | None = None
     backtest_references: Mapping[int, BacktestRunReference] = field(
         default_factory=dict
     )
@@ -645,6 +651,7 @@ class ProductionExecutionCoordinator:
         )
         self.logger = logger or logging.getLogger(__name__)
         self._validate_dependencies()
+        self.run_store = RunManifestStore(Path(paths.data_dir), Path(paths.data_dir) / "runs")
         self._run_lock = Lock()
         self.last_training_result: FoldModelTrainingResult | None = None
         self.last_result: ProductionExecutionResult | None = None
@@ -774,6 +781,40 @@ class ProductionExecutionCoordinator:
                     ),
                 ),
             )
+            assert training.run_reference is not None
+            training_manifest = self.run_store.read(training.run_reference)
+            completion_stages = (
+                *training_manifest.stages,
+                RunStage("model_evaluation", {
+                    "evaluation": RunOutput.artifact(evaluation_reference.reference),
+                }, {"acceptance_status": evaluation_reference.acceptance_status.value}),
+            )
+            workflow = "offline_evaluation"
+            expected_stages = PRODUCTION_STAGE_ORDER
+            if self.portfolio_backtesting is not None:
+                workflow = "offline_backtest"
+                expected_stages += PRODUCTION_OPTIONAL_STAGE_ORDER
+                completion_stages += (RunStage("portfolio_backtesting", {
+                    str(horizon): RunOutput.artifact(ref.reference)
+                    for horizon, ref in backtest_references.items()
+                }),)
+            manifest = RunManifest(
+                workflow, expected_stages, completion_stages,
+                tuple(result.processed_artifacts),
+                configuration_fingerprint({
+                    "training": training_manifest.configuration_fingerprint,
+                    "evaluation": self.evaluation_config,
+                    "backtest": self.backtest_config,
+                }),
+                fingerprint({"execution": self._execution_code_version(),
+                             "evaluation": self.evaluation_code_version,
+                             "backtest": self.backtest_code_version}),
+                {"execution_id": result.run_id, "training_run_id": training.run_reference.run_id},
+            )
+            try:
+                result = replace(result, run_reference=self.run_store.publish(manifest))
+            except Exception as error:
+                raise ProductionExecutionError("run_publication", tuple(stage_reports), error) from error
             self.last_result = result
             self.logger.info(
                 "Production execution %s published %d models, predictions, and "
@@ -911,8 +952,38 @@ class ProductionExecutionCoordinator:
                 model_training=trained_models,
             ),
         )
+        manifest = RunManifest(
+            "fold_training", FOLD_MODEL_TRAINING_STAGE_ORDER,
+            training_stages(
+                result,
+                candidate_artifacts={
+                    key: value.write_result.schema.reference
+                    for key, value in selected.unsupervised.items()
+                },
+                planning_details={
+                    "plan_fingerprint": split_result.report.plan_fingerprint,
+                    "total_folds": str(split_result.report.total_folds),
+                    "horizons": ",".join(map(str, self.dataset_config.horizons)),
+                    "joined_rows": str(join_report.joined_rows),
+                },
+            ),
+            tuple(result.processed_artifacts),
+            configuration_fingerprint({"dataset": self.dataset_config, "models": self.model_config}),
+            self._execution_code_version(), {"execution_id": result.run_id},
+        )
+        try:
+            result = replace(result, run_reference=self.run_store.publish(manifest))
+        except Exception as error:
+            raise ProductionExecutionError("run_publication", tuple(stage_reports), error) from error
         del plans, selected, datasets, trained_models
         return result
+
+    def _execution_code_version(self) -> str:
+        """Include application composition as well as the trained model version."""
+        digest = sha256(self.model_code_version.encode("utf-8"))
+        for path in (Path(__file__), Path(__file__).with_name("run_manifest.py")):
+            digest.update(path.read_bytes())
+        return digest.hexdigest()
 
     def _backtest_models(
         self,
