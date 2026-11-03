@@ -274,7 +274,7 @@ class UnsupervisedFeatureSelectionPipeline:
         """Fit local filters on exact full-fold column blocks, then replay filter order.
 
         The reader must project the same ordered training rows on every call.
-        Correlation retains its existing algorithm and reads its survivors together.
+        Capped correlation retains only evenly spaced sample rows from each block.
         """
         if fit_context.partition != "train" or not columns or len(set(columns)) != len(columns):
             raise ValueError("Block fitting requires unique features and training rows.")
@@ -284,6 +284,9 @@ class UnsupervisedFeatureSelectionPipeline:
         signatures: dict[tuple[int, int], list[str]] = {}
         representatives: dict[str, str] = {}
         digests, dtypes = {}, {}
+        correlation = next((s for s in self.selectors if isinstance(s, CorrelationSelector)), None)
+        sample_blocks = []
+        missing, variances = {}, {}
         index = None
         step = self.config.statistics_block_size
         for offset in range(0, len(columns), step):
@@ -293,6 +296,11 @@ class UnsupervisedFeatureSelectionPipeline:
             if tuple(block.columns) != names or (index is not None and not block.index.equals(index)):
                 raise ValueError("Projected statistics blocks must share rows and preserve feature order.")
             index = block.index
+            if correlation is not None and correlation.max_rows is not None:
+                ratios, variance = correlation.quality_metrics(block)
+                missing.update(ratios)
+                variances.update(variance)
+                sample_blocks.append(correlation._sample(block).copy())
             for name in names:
                 digests[name] = fingerprint(block[name])
                 dtypes[name] = str(block[name].dtype)
@@ -321,7 +329,18 @@ class UnsupervisedFeatureSelectionPipeline:
         for selector in self.selectors:
             key = selector.selector_key
             if key == "correlation":
-                selector.fit(read(tuple(active)))
+                if selector.max_rows is None:
+                    selector.fit(read(tuple(active)))
+                else:
+                    survivors = set(active)
+                    sample = pd.concat(
+                        [b.loc[:, keep] for b in sample_blocks
+                         if (keep := [name for name in b if name in survivors])],
+                        axis=1,
+                    )
+                    sample_blocks.clear()
+                    selector.fit_sample(sample, missing, variances, len(index))
+                    del sample
             else:
                 local_scores = {n: scores[key][n] for n in active} if key != "duplicate" else {}
                 removed = {n: reasons[key][n] for n in active if n in reasons[key]}

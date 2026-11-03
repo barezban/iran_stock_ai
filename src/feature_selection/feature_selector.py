@@ -932,36 +932,47 @@ class CorrelationSelector(BaseFeatureSelector):
 
     def fit(self, X: pd.DataFrame, y: Any = None) -> Self:
         del y
-        self._start_fit(X)
-        # Quality metrics promote to float64 so large float32 volume features
-        # cannot overflow during variance-based tie-breaking.
-        numeric = X.select_dtypes(include=np.number).astype(np.float64)
-        support = pd.Series(True, index=X.columns, dtype=bool)
+        self._validate_frame(X)
+        missing, variances = self.quality_metrics(X)
+        return self.fit_sample(self._sample(X), missing, variances, len(X))
+
+    @staticmethod
+    def quality_metrics(frame: pd.DataFrame) -> tuple[dict[str, float], dict[str, float]]:
+        """Accumulate full-fold quality without converting a wide frame to float64."""
+        missing, variances = {}, {}
+        for name in frame.iloc[:0].select_dtypes(include=np.number).columns:
+            values = frame[name].astype(np.float64)
+            missing[name] = float(values.isna().mean())
+            variances[name] = float(values.var(ddof=0))
+        return missing, variances
+
+    def fit_sample(self, sample: pd.DataFrame, missing: dict[str, float],
+                   variances: dict[str, float], available_rows: int) -> Self:
+        """Rank only sampled rows; choose representatives using full-fold statistics."""
+        self._start_fit(sample)
+        columns = [c for c in sample if c in missing]
+        support = pd.Series(True, index=sample.columns, dtype=bool)
         scores: dict[str, float] = {}
         reasons: dict[str, dict[str, Any]] = {}
         removed: set[str] = set()
         evaluated_pairs = 0
-        sampled_rows = len(numeric)
-        if numeric.shape[1] > 1:
-            missing = numeric.isna().mean()
-            columns = [str(column) for column in numeric.columns]
-            variances = numeric.var(ddof=0)
+        sampled_rows = available_rows
+        if len(columns) > 1:
             original_position = {column: index for index, column in enumerate(columns)}
             ordered = sorted(
                 columns,
                 key=lambda column: (
-                    float(missing.loc[column]),
+                    missing[column],
                     -(
-                        float(variances.loc[column])
-                        if pd.notna(variances.loc[column])
+                        variances[column]
+                        if pd.notna(variances[column])
                         else float("-inf")
                     ),
                     original_position[column],
                 ),
             )
-            sample = self._sample(numeric)
             sampled_rows = len(sample)
-            normalized = self._normalized_ranks(sample)
+            normalized = self._normalized_ranks(sample.loc[:, columns].astype(np.float64))
             position = {column: index for index, column in enumerate(columns)}
             kept: list[str] = []
             for candidate in ordered:
@@ -1005,20 +1016,19 @@ class CorrelationSelector(BaseFeatureSelector):
             scores=scores,
             reasons=reasons,
             statistics={
-                "total_features": len(X.columns),
-                "numeric_features": numeric.shape[1],
+                "total_features": len(sample.columns),
+                "numeric_features": len(columns),
                 "selected_features": int(support.sum()),
                 "removed_features": len(removed),
                 "threshold": self.threshold,
-                "available_training_rows": len(numeric),
+                "available_training_rows": available_rows,
                 "correlation_training_rows": sampled_rows,
                 "evaluated_pairs": evaluated_pairs,
                 "high_correlation_pairs": len(removed),
                 "sampling": (
-                    "all_rows" if sampled_rows == len(numeric) else "evenly_spaced"
+                    "all_rows" if sampled_rows == available_rows else "evenly_spaced"
                 ),
-                "approximate": sampled_rows < len(numeric)
-                or bool(numeric.isna().any().any()),
+                "approximate": sampled_rows < available_rows or any(missing[c] > 0 for c in columns),
                 "block_size": self.block_size,
             },
         )

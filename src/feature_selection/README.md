@@ -72,8 +72,11 @@ blocks (`UnsupervisedFeatureSelectionConfig.statistics_block_size`, default 64).
 It accumulates missingness and variance decisions, and verifies duplicate
 hash matches by exact equality even across blocks. Decisions are applied in
 configured filter order. Block-fit provenance hashes ordered per-column
-digests and identifies this layout in the metadata. Correlation still reads
-its surviving columns together. Joblib uses the existing in-memory fit;
+digests and identifies this layout in the metadata. With the default 5,000-row
+correlation cap, each block contributes only its evenly spaced sample rows to
+the wide ranking matrix. Missingness and variance tie-breaks use all training
+rows. Setting the cap to None explicitly requests full-row correlation.
+Joblib uses the existing in-memory fit;
 supervised preparation projects only the candidate columns for those dates.
 The date range limits disk I/O and exact date membership is enforced before
 fitting. Use Parquet format 3 for physical projection; joblib remains readable
