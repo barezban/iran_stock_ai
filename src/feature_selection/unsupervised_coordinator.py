@@ -101,15 +101,9 @@ class UnsupervisedFeatureSelectionCoordinator:
         panel = panel or self.feature_reader.open_verified(resolved)
         if panel.reference != resolved:
             raise DataValidationError("Pinned panel differs from selection input.")
-        feature_set = panel.read_feature_set(dates)
-        feature_columns = tuple(feature_set.feature_columns)
+        feature_columns = panel.feature_columns
         if not feature_columns:
             raise DataValidationError("Cross-sectional artifact registers no features.")
-        frame = feature_set.dataframe
-        training = frame.loc[:, feature_columns]
-        if training.empty:
-            raise DataValidationError("Training dates matched no feature observations.")
-        observed_dates = frame[DATE_COLUMN]
         fit_id = training_id or f"train-{fingerprint(dates.astype('int64').to_numpy())[:16]}"
         if not isinstance(fit_id, str) or not fit_id.strip():
             raise ValueError("training_id must be a non-blank string.")
@@ -127,9 +121,25 @@ class UnsupervisedFeatureSelectionCoordinator:
                 "target_independent": True,
             },
         )
-        pipeline = UnsupervisedFeatureSelectionPipeline(self.config.selector).fit(
-            training, fit_context=context
-        )
+        pipeline = UnsupervisedFeatureSelectionPipeline(self.config.selector)
+        if panel.storage_format == "parquet":
+            keys = panel.read_feature_set(dates, ()).dataframe
+            observed_dates = keys[DATE_COLUMN]
+            if keys.empty:
+                raise DataValidationError("Training dates matched no feature observations.")
+
+            def read_block(names: tuple[str, ...]) -> pd.DataFrame:
+                projected = panel.read_feature_set(dates, names).dataframe
+                if not projected.loc[:, keys.columns].equals(keys):
+                    raise DataValidationError("Feature projection changed training row identities.")
+                return projected.loc[:, names]
+
+            pipeline.fit_blocks(feature_columns, read_block, fit_context=context)
+        else:
+            # Repeated column requests would deserialize the entire legacy payload.
+            frame = panel.read_feature_set(dates).dataframe
+            observed_dates = frame[DATE_COLUMN]
+            pipeline.fit(frame.loc[:, feature_columns], fit_context=context)
         decision = pipeline.get_result()
         name = selection_name or fit_id.strip()
         written = self.selection_writer.write_pipeline(
@@ -140,7 +150,7 @@ class UnsupervisedFeatureSelectionCoordinator:
         )
         report = UnsupervisedSelectionReport(
             training_id=fit_id.strip(),
-            training_rows=len(training),
+            training_rows=len(observed_dates),
             training_start=pd.Timestamp(observed_dates.min()),
             training_end=pd.Timestamp(observed_dates.max()),
             input_features=len(feature_columns),

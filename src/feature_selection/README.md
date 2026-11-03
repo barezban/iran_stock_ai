@@ -67,7 +67,13 @@ Supervised selectors must never fit on validation/test observations. Selection
 is deterministic for the same inputs and retains source lineage and ordering.
 
 The two-stage coordinator pins one verified feature generation for the run.
-Unsupervised fitting projects all registered features for the training dates;
+On Parquet, unsupervised fitting reads all training dates in feature-column
+blocks (`UnsupervisedFeatureSelectionConfig.statistics_block_size`, default 64).
+It accumulates missingness and variance decisions, and verifies duplicate
+hash matches by exact equality even across blocks. Decisions are applied in
+configured filter order. Block-fit provenance hashes ordered per-column
+digests and identifies this layout in the metadata. Correlation still reads
+its surviving columns together. Joblib uses the existing in-memory fit;
 supervised preparation projects only the candidate columns for those dates.
 The date range limits disk I/O and exact date membership is enforced before
 fitting. Use Parquet format 3 for physical projection; joblib remains readable

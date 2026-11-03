@@ -413,6 +413,17 @@ class VerifiedFeaturePanel:
     def reference(self) -> ArtifactReference:
         return self._reference
 
+    @property
+    def storage_format(self) -> str:
+        return self._manifest.storage_format
+
+    @property
+    def feature_columns(self) -> tuple[str, ...]:
+        groups, owners = self._reader.feature_identity(self._manifest)
+        return tuple(dict.fromkeys(n for names in groups.values()
+                                   for owner in dict.fromkeys(owners[n] for n in names)
+                                   for n in names if owners[n] == owner))
+
     def read_feature_set(self, dates: pd.DatetimeIndex, columns: tuple[str, ...] | None = None) -> FeatureSet:
         """Read the fold range, then enforce exact session membership and feature ownership."""
         groups, owners = self._reader.feature_identity(self._manifest)

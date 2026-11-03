@@ -53,6 +53,23 @@ def test_unsupervised_pipeline_filters_without_a_target() -> None:
     assert result.training_provenance is not None
     assert result.training_provenance.target_fingerprint == ""
 
+    for width in (1, 3):
+        calls = []
+        def read(names):
+            calls.append(names)
+            return frame.loc[:, names]
+
+        from dataclasses import replace
+        blocked = UnsupervisedFeatureSelectionPipeline(
+            replace(pipeline.config, statistics_block_size=width)
+        ).fit_blocks(tuple(frame), read, fit_context=SelectionFitContext(fold_id="training-window-0")).get_result()
+        assert blocked.selected_features == result.selected_features
+        assert blocked.removal_reasons == result.removal_reasons
+        assert blocked.selector_scores == result.selector_scores
+        assert blocked.statistics == result.statistics
+        assert all(len(names) <= width for names in calls[:-1])
+        assert calls[-1] == ("Signal", "Correlated", "Noise")
+
 
 def test_stage_configs_reject_selectors_owned_by_the_other_stage() -> None:
     with pytest.raises(ValueError, match="Unsupported unsupervised"):

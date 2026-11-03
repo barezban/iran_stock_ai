@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Self
 
 import numpy as np
 import pandas as pd
+from src.core.cache import fingerprint
 
 from .feature_selector import (
     BaseFeatureSelector,
@@ -17,6 +20,7 @@ from .feature_selector import (
     SelectionFitContext,
     SelectionResult,
     FeatureSelectionPipeline,
+    TrainingProvenance,
 )
 
 
@@ -53,8 +57,11 @@ class UnsupervisedFeatureSelectionConfig:
     correlation_threshold: float = 0.95
     correlation_max_rows: int | None = 5_000
     correlation_block_size: int = 128
+    statistics_block_size: int = 64
 
     def __post_init__(self) -> None:
+        if type(self.statistics_block_size) is not int or self.statistics_block_size < 1:
+            raise ValueError("statistics_block_size must be a positive integer.")
         if not isinstance(self.copy, bool) or not isinstance(self.verbose, bool):
             raise TypeError("copy and verbose must be boolean.")
         order = tuple(str(value).strip().lower() for value in self.selector_order)
@@ -258,6 +265,101 @@ class UnsupervisedFeatureSelectionPipeline:
         self.result = result
         self._training_columns = tuple(data.columns)
         self._is_fitted = True
+        return self
+
+    def fit_blocks(
+        self, columns: tuple[str, ...], read: Callable[[tuple[str, ...]], pd.DataFrame],
+        *, fit_context: SelectionFitContext,
+    ) -> Self:
+        """Fit local filters on exact full-fold column blocks, then replay filter order.
+
+        The reader must project the same ordered training rows on every call.
+        Correlation retains its existing algorithm and reads its survivors together.
+        """
+        if fit_context.partition != "train" or not columns or len(set(columns)) != len(columns):
+            raise ValueError("Block fitting requires unique features and training rows.")
+        self._is_fitted = False
+        scores = {s.selector_key: {} for s in self.selectors}
+        reasons = {s.selector_key: {} for s in self.selectors}
+        signatures: dict[tuple[int, int], list[str]] = {}
+        representatives: dict[str, str] = {}
+        digests, dtypes = {}, {}
+        index = None
+        step = self.config.statistics_block_size
+        for offset in range(0, len(columns), step):
+            names = columns[offset:offset + step]
+            block = read(names)
+            BaseFeatureSelector._validate_frame(block)
+            if tuple(block.columns) != names or (index is not None and not block.index.equals(index)):
+                raise ValueError("Projected statistics blocks must share rows and preserve feature order.")
+            index = block.index
+            for name in names:
+                digests[name] = fingerprint(block[name])
+                dtypes[name] = str(block[name].dtype)
+                if "duplicate" in scores:
+                    signature = (len(block), int(pd.util.hash_pandas_object(block[name], index=False).sum()))
+                    candidates = signatures.setdefault(signature, [])
+                    for other in candidates:
+                        previous = block[other] if other in block else read((other,))[other]
+                        equal = block[name].equals(previous)
+                        del previous
+                        if equal:
+                            representatives[name] = other
+                            break
+                    else:
+                        candidates.append(name)
+                        representatives[name] = name
+            for selector in self.selectors:
+                if selector.selector_key not in ("duplicate", "correlation"):
+                    selector.fit(block)
+                    scores[selector.selector_key].update(selector.feature_scores)
+                    reasons[selector.selector_key].update(selector.removal_reasons)
+            del block
+
+        result = SelectionResult()
+        active = list(columns)
+        for selector in self.selectors:
+            key = selector.selector_key
+            if key == "correlation":
+                selector.fit(read(tuple(active)))
+            else:
+                local_scores = {n: scores[key][n] for n in active} if key != "duplicate" else {}
+                removed = {n: reasons[key][n] for n in active if n in reasons[key]}
+                if key == "duplicate":
+                    first = {}
+                    for n in active:
+                        original = first.setdefault(representatives[n], n)
+                        local_scores[n] = float(original == n)
+                        if original != n:
+                            removed[n] = {"selector": type(selector).__name__,
+                                          "reason": f"Exact duplicate of {original!r}", "duplicate_of": original}
+                stats = dict(selector.statistics)
+                stats.update(total_features=len(active), selected_features=len(active)-len(removed),
+                             removed_features=len(removed))
+                if key == "missing":
+                    ratios = pd.Series(local_scores, dtype="float32")
+                    stats.update(average_missing_ratio=float(ratios.mean()), maximum_missing_ratio=float(ratios.max()))
+                selector.feature_names_in_ = tuple(active)
+                selector._finish_fit(pd.Series([n not in removed for n in active], index=active),
+                                     scores=local_scores, reasons=removed, statistics=stats)
+            result.selector_scores[key] = selector.get_feature_scores()
+            result.feature_scores.update(selector.feature_scores)
+            result.removal_reasons.update(selector.removal_reasons)
+            result.statistics[type(selector).__name__] = selector.get_statistics()
+            result.selection_history.append(type(selector).__name__)
+            active = [n for n in active if selector.support_mask[n]]
+            if not active:
+                raise ValueError("Unsupervised selection removed every feature.")
+        result.support_mask = pd.Series(pd.Index(columns).isin(active), index=columns)
+        result.selected_features = active
+        result.removed_features = list(result.support_mask.index[~result.support_mask])
+        result.training_provenance = TrainingProvenance(
+            fit_context.fold_id, "train", fit_context.split_strategy, len(index), columns,
+            repr(index[0]), repr(index[-1]), fingerprint(tuple(digests.items())), "",
+            datetime.now(UTC).isoformat(), {**fit_context.metadata, "feature_dtypes": dtypes,
+                                            "fingerprint_layout": "ordered-column-digests-v1"},
+        )
+        self.result, self._training_columns, self._is_fitted = result, columns, True
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
