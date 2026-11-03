@@ -550,6 +550,8 @@ class DailyDecisionArtifactWriter:
         if (
             prediction.manifest.attributes.get("champion_bundle_id") != bundle_id
             or prediction.manifest.attributes.get("champion_generation") != generation
+            or prediction.manifest.attributes.get("champion_event_id")
+            != champion.champion.event_reference.artifact_id
         ):
             raise ArtifactContractError(
                 "Decision champion differs from its source prediction run."

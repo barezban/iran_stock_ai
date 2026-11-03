@@ -60,6 +60,8 @@ class _SelectiveFailureStage(StockDataPreprocessor):
     ) -> pd.DataFrame:
         if stock.symbol == "BAD":
             raise ValueError("intentional BAD symbol")
+        if stock.symbol == "SHORT":
+            return frame.iloc[:-1]
         return frame
 
 
@@ -75,7 +77,7 @@ def test_coordinator_materializes_all_stocks_then_persists_outputs(tmp_path) -> 
     stocks = (_stock(f"S{index}", float(index)) for index in range(3))
     coordinator = UniversePreprocessingCoordinator(
         paths,
-        config=UniversePreprocessingConfig(max_workers=2),
+        config=UniversePreprocessingConfig(max_workers=2, min_processed_rows=3),
     )
 
     result = coordinator.run(stocks)
@@ -97,6 +99,7 @@ def test_coordinator_isolates_failures_under_skip_policy(tmp_path) -> None:
         config=UniversePreprocessingConfig(
             max_workers=2,
             error_policy="skip",
+            min_processed_rows=3,
         ),
         pipeline_factory=_custom_factory(paths),
         pipeline_identity={"stages": ("selective_failure",)},
@@ -132,9 +135,26 @@ def test_coordinator_raises_after_batch_with_result_attached(tmp_path) -> None:
     "kwargs",
     (
         {"max_workers": 0},
+        {"min_processed_rows": False},
+        {"min_processed_rows": 0},
         {"error_policy": "invalid"},
     ),
 )
 def test_universe_configuration_rejects_invalid_values(kwargs) -> None:
     with pytest.raises((TypeError, ValueError)):
         UniversePreprocessingConfig(**kwargs)
+
+
+def test_history_gate_counts_rows_after_cleaning(tmp_path):
+    paths = Paths(project_root=tmp_path)
+    coordinator = UniversePreprocessingCoordinator(
+        paths, config=UniversePreprocessingConfig(min_processed_rows=3),
+        pipeline_factory=_custom_factory(paths), pipeline_identity="trim",
+        pipeline_code_version="test",
+    )
+    result = coordinator.run([_stock("SHORT"), _stock("GOOD")])
+    assert result.report.excluded_symbols == ("SHORT",)
+    assert tuple(result.artifacts) == ("GOOD",)
+    assert result.run_reference is not None
+    with pytest.raises(ValueError, match="no processed collection"):
+        coordinator.run([_stock("SHORT")])

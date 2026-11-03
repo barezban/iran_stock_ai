@@ -83,6 +83,7 @@ class _PersistingPreprocessor:
                 success=True,
                 failures=(),
                 requested_symbols=tuple(artifacts),
+                eligible_symbols=tuple(artifacts),
             ),
         )
 
@@ -221,6 +222,7 @@ def _coordinator(
                 success=True,
                 failures=(),
                 requested_symbols=("A",),
+                eligible_symbols=("A",),
             ),
         )
 

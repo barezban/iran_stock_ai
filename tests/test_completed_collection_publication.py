@@ -14,6 +14,7 @@ from src.features import (
 )
 from src.preprocessing import (
     ProcessedDataReader,
+    UniversePreprocessingConfig,
     ProcessedDataWriter,
     UniversePreprocessingCoordinator,
 )
@@ -24,7 +25,7 @@ def test_failed_preprocessing_publication_preserves_complete_collection(
     tmp_path, monkeypatch
 ):
     paths = Paths(project_root=tmp_path)
-    coordinator = UniversePreprocessingCoordinator(paths)
+    coordinator = UniversePreprocessingCoordinator(paths, config=UniversePreprocessingConfig(min_processed_rows=1))
     first = coordinator.run([_stock("A"), _stock("B", 5.0)])
     reader = ProcessedDataReader(paths)
     assert first.run_reference is not None
@@ -54,7 +55,7 @@ def test_failed_feature_publication_preserves_universe_and_retry_reuses(
     tmp_path, monkeypatch
 ):
     paths = Paths(project_root=tmp_path)
-    preprocessing = UniversePreprocessingCoordinator(paths)
+    preprocessing = UniversePreprocessingCoordinator(paths, config=UniversePreprocessingConfig(min_processed_rows=1))
     preprocessing.run([_stock("A"), _stock("B", 5.0)])
     coordinator = DiskBackedFeatureCoordinator((_DiskTestFeature,), paths=paths)
     first = coordinator.run()
@@ -85,7 +86,7 @@ def test_skip_failure_does_not_activate_a_smaller_feature_universe(
     tmp_path, monkeypatch
 ):
     paths = Paths(project_root=tmp_path)
-    UniversePreprocessingCoordinator(paths).run([_stock("A"), _stock("B", 5.0)])
+    UniversePreprocessingCoordinator(paths, config=UniversePreprocessingConfig(min_processed_rows=1)).run([_stock("A"), _stock("B", 5.0)])
     coordinator = DiskBackedFeatureCoordinator(
         (_DiskTestFeature,),
         paths=paths,
@@ -130,7 +131,7 @@ def test_legacy_artifacts_require_explicit_inputs(tmp_path):
 
 def test_intentionally_smaller_complete_universe_drops_old_symbols(tmp_path):
     paths = Paths(project_root=tmp_path)
-    coordinator = UniversePreprocessingCoordinator(paths)
+    coordinator = UniversePreprocessingCoordinator(paths, config=UniversePreprocessingConfig(min_processed_rows=1))
     coordinator.run([_stock("A"), _stock("B", 5.0)])
     smaller = coordinator.run([_stock("A", 10.0)])
     assert ProcessedDataReader(paths).latest_references() == (smaller.artifacts["A"],)

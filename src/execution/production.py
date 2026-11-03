@@ -1128,9 +1128,9 @@ class ProductionExecutionCoordinator:
             raise RuntimeError(
                 f"Preprocessing reported {len(result.report.failures)} symbol failures."
             )
-        if tuple(result.artifacts) != result.report.requested_symbols:
+        if tuple(result.artifacts) != result.report.eligible_symbols:
             raise RuntimeError(
-                "Preprocessing did not publish the complete ingested universe."
+                "Preprocessing did not publish the complete eligible universe."
             )
         return result
 

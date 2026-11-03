@@ -119,6 +119,7 @@ def _coordinator(
             success=True,
             failures=(),
             requested_symbols=("A",),
+            eligible_symbols=("A",),
         )
         return SimpleNamespace(artifacts={"A": processed}, report=report)
 

@@ -1386,6 +1386,27 @@ def test_pointer_replace_failure_leaves_no_partial_champion_file(tmp_path) -> No
     assert not list((paths.model_data_dir / "registry").glob(".CHAMPION-*.tmp"))
 
 
+def test_interrupted_replacement_preserves_active_champion(tmp_path) -> None:
+    paths, first_bundle, _, first_ref, _, reader, current = _promoted_pair(tmp_path)
+    pointer = paths.model_data_dir / "registry" / "CHAMPION.json"
+    original = pointer.read_bytes()
+
+    def interrupt(source, destination):
+        assert source.is_file() and destination == pointer
+        raise InterruptedError("before champion replacement")
+
+    promoter = _promoter(paths, first_bundle, reader, replace_file=interrupt)
+    with pytest.raises(InterruptedError, match="before champion replacement"):
+        promoter.promote(
+            first_ref, expected_champion=current, operator="model-ops",
+            reason="exercise interrupted replacement", code_version="test",
+        )
+
+    assert pointer.read_bytes() == original
+    assert promoter.read_current() == current
+    assert not list(pointer.parent.glob(".CHAMPION-*.tmp"))
+
+
 def _promoted_pair(
     tmp_path,
     *,

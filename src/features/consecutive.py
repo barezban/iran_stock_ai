@@ -1533,7 +1533,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         bullish_to_bearish_reversal = (
             bearish
             &
-            bullish.shift(1).fillna(False)
+            bullish.shift(1, fill_value=False)
         )
 
         self._add_feature(
@@ -1546,7 +1546,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         bearish_to_bullish_reversal = (
             bullish
             &
-            bearish.shift(1).fillna(False)
+            bearish.shift(1, fill_value=False)
         )
 
         self._add_feature(

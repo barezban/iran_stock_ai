@@ -619,6 +619,12 @@ def test_prediction_and_decision_artifacts_preserve_champion_lineage(tmp_path):
             code_version="test",
         )
 
+    champion.champion.event_reference = _reference(ArtifactStage.MODELS, "4")
+    with pytest.raises(ArtifactContractError, match="Decision champion differs"):
+        DailyDecisionArtifactWriter(paths).write(
+            decisions, prediction_reference, champion, code_version="test"
+        )
+
 
 def test_daily_prediction_manifest_contains_complete_lineage(tmp_path):
     config, champion, models, _ = _runtime()

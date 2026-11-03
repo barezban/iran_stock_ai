@@ -698,7 +698,9 @@ def linear_regression(
         # R²
         ss_res_valid = np.sum(residual_valid ** 2, axis=1)  # (M,)
         ss_tot_valid = np.sum(y_centered_valid ** 2, axis=1)  # (M,)
-        r2_valid = np.where(ss_tot_valid > 0, 1.0 - ss_res_valid / ss_tot_valid, 0.0)
+        varying = ss_tot_valid > 0
+        r2_valid = np.zeros_like(ss_tot_valid)
+        r2_valid[varying] = 1.0 - ss_res_valid[varying] / ss_tot_valid[varying]
         r2_valid = np.clip(r2_valid, 0.0, 1.0)
 
         # RMSE

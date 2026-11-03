@@ -39,8 +39,11 @@ class UniversePreprocessingConfig:
 
     max_workers: int = 1
     error_policy: ErrorPolicy = "raise"
+    min_processed_rows: int = 1000
 
     def __post_init__(self) -> None:
+        if type(self.min_processed_rows) is not int or self.min_processed_rows < 1:
+            raise ValueError("min_processed_rows must be a positive integer.")
         if not isinstance(self.max_workers, int) or isinstance(self.max_workers, bool):
             raise TypeError("max_workers must be an integer.")
         if self.max_workers == 0 or self.max_workers < -1:
@@ -80,6 +83,12 @@ class UniversePreprocessingReport:
     input_rows: int
     output_rows: int
     artifacts_reused: int
+    excluded_symbols: tuple[str, ...] = ()
+
+    @property
+    def eligible_symbols(self) -> tuple[str, ...]:
+        excluded = set(self.excluded_symbols)
+        return tuple(symbol for symbol in self.requested_symbols if symbol not in excluded)
 
     @property
     def success(self) -> bool:
@@ -166,7 +175,9 @@ class UniversePreprocessingCoordinator:
         self.pipeline_code_version = str(code_version).strip()
         if not self.pipeline_code_version:
             raise ValueError("pipeline_code_version must be non-blank.")
-        self.configuration_fingerprint = configuration_fingerprint(identity)
+        self.configuration_fingerprint = configuration_fingerprint({
+            "pipeline": identity, "min_processed_rows": self.config.min_processed_rows,
+        })
         self.logger = logger or logging.getLogger(__name__)
         self.last_report: UniversePreprocessingReport | None = None
 
@@ -204,11 +215,15 @@ class UniversePreprocessingCoordinator:
             raise UniversePreprocessingError(result)
 
         symbol_results: list[SymbolPreprocessingResult] = []
+        excluded: list[str] = []
         for symbol in requested:
             outcome = outcomes[symbol]
             if outcome.value is None:
                 continue
             value = outcome.value
+            if value.processed.row_count < self.config.min_processed_rows:
+                excluded.append(symbol)
+                continue
             written = self.writer.write(
                 value.processed,
                 configuration_fingerprint=self.configuration_fingerprint,
@@ -230,13 +245,20 @@ class UniversePreprocessingCoordinator:
             input_rows=sum(stock.row_count for stock in universe),
             output_rows=sum(value.rows_after for value in symbol_results),
             artifacts_reused=sum(value.artifact_reused for value in symbol_results),
+            excluded_symbols=tuple(excluded),
         )
         run_reference = None
         if report.success:
+            if not artifacts:
+                self.last_report = report
+                raise ValueError(
+                    f"No stocks have at least {self.config.min_processed_rows} cleaned rows; "
+                    "no processed collection was published."
+                )
             run_reference = RunManifestStore(
                 Path(self.paths.data_dir), Path(self.paths.processed_data_dir) / "runs"
             ).publish_collection(
-                "preprocessing", artifacts, expected_symbols=requested,
+                "preprocessing", artifacts, expected_symbols=report.eligible_symbols,
                 stage=ArtifactStage.PROCESSED,
                 configuration_fingerprint=self.configuration_fingerprint,
                 code_version=self.pipeline_code_version,

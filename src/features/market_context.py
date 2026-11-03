@@ -10,7 +10,7 @@ make persistent feature-cache reuse safe.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Final, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
