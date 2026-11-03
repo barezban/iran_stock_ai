@@ -33,6 +33,8 @@ CROSS_SECTIONAL_ARTIFACT_SCHEMA_VERSION = "2"
 CROSS_SECTIONAL_ARTIFACT_FORMAT_VERSION = "2"
 CROSS_SECTIONAL_ARTIFACT_NAME = "market_cross_sectional"
 CROSS_SECTIONAL_PAYLOAD_NAME = "cross_sectional.joblib"
+PARQUET_FORMAT_VERSION = "3"
+PARQUET_PAYLOAD_NAME = "cross_sectional.parquet"
 
 
 def _fsync_file(path: Path) -> None:
@@ -61,6 +63,7 @@ class CrossSectionalArtifactWriterConfig:
     schema_version: str = CROSS_SECTIONAL_ARTIFACT_SCHEMA_VERSION
     format_version: str = CROSS_SECTIONAL_ARTIFACT_FORMAT_VERSION
     producer: str = "CrossSectionalArtifactWriter"
+    row_group_size: int = 8192
 
     def __post_init__(self) -> None:
         if not isinstance(self.compression, int) or isinstance(self.compression, bool):
@@ -72,6 +75,10 @@ class CrossSectionalArtifactWriterConfig:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a non-blank string.")
             object.__setattr__(self, name, value.strip())
+        if self.format_version not in ("2", PARQUET_FORMAT_VERSION):
+            raise ValueError("Supported cross-sectional writer formats are 2 (joblib) and 3 (Parquet).")
+        if type(self.row_group_size) is not int or self.row_group_size < 1:
+            raise ValueError("row_group_size must be a positive integer.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +90,48 @@ class CrossSectionalArtifactWriteResult:
     manifest: ArtifactManifest
     reference: ArtifactReference
     reused: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FeatureProjection:
+    """Read from one pinned market panel. Bounds are inclusive trading dates.
+
+    Columns are generated feature names in output order. None means all
+    features in manifest order; () means only the date and symbol keys.
+    Symbols match exactly; a valid filter may match no rows.
+    """
+
+    reference: ArtifactReference
+    columns: tuple[str, ...] | None = None
+    date_start: pd.Timestamp | str | None = None
+    date_end: pd.Timestamp | str | None = None
+    symbols: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reference, ArtifactReference):
+            raise TypeError("An explicit ArtifactReference is required.")
+        if self.reference.stage != ArtifactStage.FEATURES or self.reference.name != CROSS_SECTIONAL_ARTIFACT_NAME:
+            raise ArtifactContractError("Expected a cross-sectional feature reference.")
+        for name in ("columns", "symbols"):
+            values = getattr(self, name)
+            if values is not None and (
+                not isinstance(values, tuple)
+                or any(not isinstance(v, str) or not v.strip() for v in values)
+                or len(set(values)) != len(values)
+                or (name == "symbols" and not values)
+            ):
+                raise ValueError(f"Invalid {name}: expected distinct nonblank names.")
+        for name in ("date_start", "date_end"):
+            value = getattr(self, name)
+            if value is not None:
+                if not isinstance(value, (str, pd.Timestamp)):
+                    raise TypeError(f"{name} must be a date string or Timestamp.")
+                date = pd.Timestamp(value)
+                if pd.isna(date) or date.tz is not None or date != date.normalize():
+                    raise ValueError(f"{name} must be a normalized timezone-naive date.")
+                object.__setattr__(self, name, date)
+        if self.date_start is not None and self.date_end is not None and self.date_start > self.date_end:
+            raise ValueError("date_start cannot follow date_end.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +179,7 @@ class CrossSectionalArtifactWriter:
         sources = self._validate_sources(source_references)
         payload = feature_set.dataframe.sort_values(
             [date_column, symbol_column], kind="stable", ignore_index=True
-        ).copy(deep=True)
+        )
         payload.attrs = {}
         self._validate_frame(payload, date_column=date_column, symbol_column=symbol_column)
         groups = feature_set.feature_groups
@@ -157,8 +206,12 @@ class CrossSectionalArtifactWriter:
         with self._publication_lock():
             temporary = Path(tempfile.mkdtemp(prefix=".tmp-", dir=self.root))
             try:
-                path = temporary / CROSS_SECTIONAL_PAYLOAD_NAME
-                joblib.dump(payload, path, compress=self.config.compression)
+                parquet = self.config.format_version == PARQUET_FORMAT_VERSION
+                path = temporary / (PARQUET_PAYLOAD_NAME if parquet else CROSS_SECTIONAL_PAYLOAD_NAME)
+                if parquet:
+                    self._write_parquet(payload, path)
+                else:
+                    joblib.dump(payload, path, compress=self.config.compression)
                 _fsync_file(path)
                 partition = ArtifactPartition(
                     relative_path=path.name,
@@ -170,7 +223,7 @@ class CrossSectionalArtifactWriter:
                     stage=ArtifactStage.FEATURES,
                     name=CROSS_SECTIONAL_ARTIFACT_NAME,
                     schema_version=self.config.schema_version,
-                    storage_format="joblib",
+                    storage_format="parquet" if parquet else "joblib",
                     format_version=self.config.format_version,
                     producer=self.config.producer,
                     configuration_fingerprint=configuration_fingerprint,
@@ -184,6 +237,7 @@ class CrossSectionalArtifactWriter:
                     attributes={
                         "artifact_kind": "cross_sectional",
                         "storage_layout": "single_file",
+                        **({"row_group_size": self.config.row_group_size} if parquet else {}),
                         "date_column": date_column,
                         "symbol_column": symbol_column,
                         "start_date": pd.Timestamp(payload[date_column].min()).isoformat(),
@@ -226,6 +280,24 @@ class CrossSectionalArtifactWriter:
                 del payload
                 if temporary.exists():
                     shutil.rmtree(temporary)
+
+    def _write_parquet(self, frame: pd.DataFrame, path: Path) -> None:
+        """Infer a consistent schema, then convert only one row group at a time."""
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError as error:
+            raise ImportError("Parquet format 3 requires a working PyArrow installation.") from error
+        schema = pa.Schema.from_pandas(frame, preserve_index=False)
+        size = self.config.row_group_size
+        options = ({"compression": "zstd", "compression_level": self.config.compression}
+                   if self.config.compression else {"compression": "NONE"})
+        with pq.ParquetWriter(path, schema, write_statistics=True, **options) as writer:
+            for start in range(0, len(frame), size):
+                batch = pa.Table.from_pandas(frame.iloc[start:start + size], schema=schema,
+                                             preserve_index=False, nthreads=1)
+                writer.write_table(batch, row_group_size=size)
+                del batch
 
     @staticmethod
     def _validate_frame(
@@ -307,6 +379,69 @@ class CrossSectionalArtifactWriter:
                 temporary.unlink()
 
 
+class VerifiedFeaturePanel:
+    """Run-scoped projections of one checksum-verified immutable generation."""
+
+    def __init__(self, reader: CrossSectionalArtifactReader, reference: ArtifactReference) -> None:
+        FeatureProjection(reference)  # Validate the reference type and stage.
+        self._reader = reader
+        self._reference = reference
+        root = Path(reader.paths.data_dir)
+        manifest_path = reference.resolve(root)
+        manifest_stamp = self._stamp(manifest_path)
+        self._manifest = reference.load(root)
+        if self._manifest.attributes.get("artifact_kind") != "cross_sectional":
+            raise ArtifactContractError("Expected a cross-sectional manifest.")
+        self._files = (manifest_path, *(p.resolve(manifest_path.parent) for p in self._manifest.partitions))
+        self._stamps = (manifest_stamp, *(self._stamp(p) for p in self._files[1:]))
+        self._manifest.verify_partitions(manifest_path.parent)
+        self._check_files()
+
+    @staticmethod
+    def _stamp(path: Path) -> tuple[int, ...]:
+        try:
+            stat = path.stat()
+        except OSError as error:
+            raise ArtifactContractError(f"Verified artifact file is unavailable: {path}") from error
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _check_files(self) -> None:
+        if tuple(self._stamp(p) for p in self._files) != self._stamps:
+            raise ArtifactContractError("Verified artifact files changed; open and verify a new handle.")
+
+    @property
+    def reference(self) -> ArtifactReference:
+        return self._reference
+
+    def read_feature_set(self, dates: pd.DatetimeIndex, columns: tuple[str, ...] | None = None) -> FeatureSet:
+        """Read the fold range, then enforce exact session membership and feature ownership."""
+        groups, owners = self._reader.feature_identity(self._manifest)
+        ordered = tuple(dict.fromkeys(c for names in groups.values() for c in names))
+        selected = ordered if columns is None else columns
+        frame = self.read(columns=selected, date_start=dates.min(), date_end=dates.max())
+        mask = frame[str(self._manifest.attributes["date_column"])].isin(dates)
+        if not mask.all():
+            frame = frame.loc[mask].reset_index(drop=True)
+        result = FeatureSet(frame, metadata={"artifact_reference": self.reference})
+        wanted = set(selected)
+        for group, names in groups.items():
+            for owner in dict.fromkeys(owners[n] for n in names if n in wanted):
+                result.add_feature_group(group, [n for n in names if n in wanted and owners[n] == owner],
+                                         owner_name=owner)
+        return result
+
+    def read(self, *, columns: tuple[str, ...] | None = None,
+             symbols: tuple[str, ...] | None = None, date_start: pd.Timestamp | str | None = None,
+             date_end: pd.Timestamp | str | None = None) -> pd.DataFrame:
+        request = FeatureProjection(self.reference, columns=columns, symbols=symbols,
+                                    date_start=date_start, date_end=date_end)
+        self._check_files()
+        frame = self._reader._project(request, self._manifest)
+        self._check_files()
+        frame.attrs["feature_projection"] = request
+        return frame
+
+
 class CrossSectionalArtifactReader:
     """Read the complete cross-sectional artifact, optionally filtering rows."""
 
@@ -359,6 +494,43 @@ class CrossSectionalArtifactReader:
                 )
         return feature_set
 
+    def open_verified(self, reference: ArtifactReference) -> VerifiedFeaturePanel:
+        """Verify once; reuse the returned handle only within this run."""
+        return VerifiedFeaturePanel(self, reference)
+
+    def read_projected(self, request: FeatureProjection) -> pd.DataFrame:
+        """Return keys then requested features, ordered by date and symbol.
+
+        Parquet scans only requested fields and matching row groups. Legacy
+        joblib projection still deserializes the payload before filtering.
+        """
+        if not isinstance(request, FeatureProjection):
+            raise TypeError("Expected FeatureProjection.")
+        return self.open_verified(request.reference).read(
+            columns=request.columns, symbols=request.symbols,
+            date_start=request.date_start, date_end=request.date_end,
+        )
+
+    def _project(self, request: FeatureProjection, manifest: ArtifactManifest) -> pd.DataFrame:
+        keys = (str(manifest.attributes["date_column"]), str(manifest.attributes["symbol_column"]))
+        features = tuple(c.name for c in manifest.columns if c.role == "feature" and c.name not in keys)
+        selected = features if request.columns is None else request.columns
+        unknown = set(selected).difference(features)
+        if unknown:
+            raise ArtifactContractError(f"Unknown or non-feature projection columns: {sorted(unknown)}.")
+        columns = (*keys, *selected)
+        frames = [part.dataframe for part in self._iter_verified(
+            request.reference, manifest, columns=columns, symbols=request.symbols,
+            date_start=request.date_start, date_end=request.date_end,
+        )]
+        if not frames:
+            dtypes = {c.name: c.dtype for c in manifest.columns}
+            return pd.DataFrame({c: pd.Series(dtype=dtypes[c]) for c in columns})
+        frame = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+        if not pd.MultiIndex.from_frame(frame[list(keys)]).is_monotonic_increasing:
+            frame = frame.sort_values(list(keys), ignore_index=True)
+        return frame
+
     def iter_partitions(
         self,
         reference: ArtifactReference,
@@ -389,6 +561,14 @@ class CrossSectionalArtifactReader:
             raise ValueError("date_start cannot follow date_end.")
         data_root = Path(self.paths.data_dir)
         manifest = reference.load(data_root, verify_partitions=True)
+        yield from self._iter_verified(reference, manifest, columns=columns, symbols=symbols,
+                                       date_start=date_start, date_end=date_end)
+
+    def _iter_verified(self, reference: ArtifactReference, manifest: ArtifactManifest, *,
+                       columns: tuple[str, ...] | None, symbols: tuple[str, ...] | None,
+                       date_start: pd.Timestamp | None, date_end: pd.Timestamp | None,
+                       ) -> Iterator[CrossSectionalPartitionReadResult]:
+        data_root = Path(self.paths.data_dir)
         single_file = manifest.attributes.get("storage_layout") == "single_file"
         if (
             reference.name != CROSS_SECTIONAL_ARTIFACT_NAME
@@ -425,7 +605,41 @@ class CrossSectionalArtifactReader:
                     continue
                 if date_end is not None and partition_start > date_end:
                     continue
-            value = joblib.load(partition.resolve(reference.resolve(data_root).parent))
+            path = partition.resolve(reference.resolve(data_root).parent)
+            if manifest.storage_format == "parquet" and manifest.format_version == PARQUET_FORMAT_VERSION:
+                if columns is not None or any(v is not None for v in (symbols, date_start, date_end)):
+                    import pyarrow.dataset as ds
+
+                    dataset = ds.dataset(path, format="parquet")
+                    fragment, = dataset.get_fragments()
+                    if (dataset.schema.names != [name for name, _ in expected_schema]
+                            or fragment.metadata.num_rows != partition.rows):
+                        raise ArtifactContractError("Parquet footer differs from manifest.")
+                    predicates = []
+                    if date_start is not None:
+                        predicates.append(ds.field(date_column) >= date_start)
+                    if date_end is not None:
+                        predicates.append(ds.field(date_column) <= date_end)
+                    if symbols is not None:
+                        predicates.append(ds.field(symbol_column).isin(symbols))
+                    predicate = None
+                    for term in predicates:
+                        predicate = term if predicate is None else predicate & term
+                    total_rows += partition.rows
+                    matching = fragment if predicate is None else fragment.subset(filter=predicate)
+                    if matching.num_row_groups:
+                        projected = self._read_parquet_fragment(matching, requested, predicate)
+                        dtypes = dict(expected_schema)
+                        if tuple(map(str, projected.dtypes)) != tuple(dtypes[c] for c in requested):
+                            raise ArtifactContractError("Projected Parquet dtypes differ from manifest.")
+                        if not projected.empty:
+                            yield CrossSectionalPartitionReadResult(projected, partition, manifest, reference)
+                    continue
+                value = pd.read_parquet(path, engine="pyarrow")
+            elif manifest.storage_format == "joblib" and manifest.format_version in ("1", "2"):
+                value = joblib.load(path)
+            else:
+                raise ArtifactContractError("Unsupported cross-sectional storage format/version.")
             if not isinstance(value, pd.DataFrame):
                 raise ArtifactContractError("Cross-sectional payload is not a DataFrame.")
             observed_schema = tuple((str(column), str(value[column].dtype)) for column in value)
@@ -448,6 +662,12 @@ class CrossSectionalArtifactReader:
                 )
         if single_file and total_rows != manifest.rows:
             raise ArtifactContractError("Cross-sectional row count is invalid.")
+
+    @staticmethod
+    def _read_parquet_fragment(fragment, columns: Sequence[str], predicate) -> pd.DataFrame:
+        """Materialize only the selected row groups, columns, and matching rows."""
+        table = fragment.to_table(columns=list(columns), filter=predicate)
+        return table.to_pandas().reset_index(drop=True)
 
     @staticmethod
     def feature_identity(

@@ -428,7 +428,8 @@ def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
     target_reads = 0
     original_prepare = supervised.prepare
     original_fit_prepared = supervised._fit_prepared
-    original_feature_read = supervised.feature_reader.read
+    from src.features import VerifiedFeaturePanel
+    original_feature_read = VerifiedFeaturePanel.read_feature_set
     original_target_read = supervised.target_reader.read_reference
 
     def tracked_prepare(*args, **kwargs):
@@ -443,10 +444,12 @@ def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
         worker_barrier.wait(timeout=10)
         return original_fit_prepared(prepared, *args, **kwargs)
 
-    def tracked_feature_read(*args, **kwargs):
+    def tracked_feature_read(panel, dates, columns=None):
         nonlocal feature_reads
-        feature_reads += 1
-        return original_feature_read(*args, **kwargs)
+        assert dates.equals(fold.train_dates)
+        if columns is not None:
+            feature_reads += 1
+        return original_feature_read(panel, dates, columns)
 
     def tracked_target_read(*args, **kwargs):
         nonlocal target_reads
@@ -455,7 +458,7 @@ def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
 
     monkeypatch.setattr(supervised, "prepare", tracked_prepare)
     monkeypatch.setattr(supervised, "_fit_prepared", tracked_fit_prepared)
-    monkeypatch.setattr(supervised.feature_reader, "read", tracked_feature_read)
+    monkeypatch.setattr(VerifiedFeaturePanel, "read_feature_set", tracked_feature_read)
     monkeypatch.setattr(supervised.target_reader, "read_reference", tracked_target_read)
 
     result = TwoStageFeatureSelectionCoordinator(

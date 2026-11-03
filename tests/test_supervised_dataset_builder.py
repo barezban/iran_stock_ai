@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from dataclasses import replace
 
 from config.constants import (
     CLOSE,
@@ -22,6 +23,8 @@ from config.constants import (
 from config.paths import Paths
 from src.core import StockData
 from src.core.cache import fingerprint
+from src.core.provenance import configuration_fingerprint
+from src.feature_selection.sampling import SelectionSamplingConfig, DeterministicTrainingSampler
 from src.core.exceptions import DatasetBuildError
 from src.dataset_builder import (
     DatasetBuilderConfig,
@@ -32,7 +35,7 @@ from src.dataset_builder import (
 )
 from src.features.artifact_io import FeatureDataWriter
 from src.features.base import FeatureSet
-from src.features.cross_sectional_artifact import CrossSectionalArtifactWriter
+from src.features.cross_sectional_artifact import CrossSectionalArtifactWriter, CrossSectionalArtifactWriterConfig
 from src.feature_selection.feature_selector import (
     FeatureSelectionPipeline,
     SelectionFitContext,
@@ -85,7 +88,7 @@ def _stock_frame(dates: pd.DatetimeIndex, offset: float) -> pd.DataFrame:
     )
 
 
-def _publish_market(paths: Paths, dates: pd.DatetimeIndex):
+def _publish_market(paths: Paths, dates: pd.DatetimeIndex, *, version="2"):
     target_config = TargetConfig(horizons=(2,), relevance_grade_count=8)
     processed_writer = ProcessedDataWriter(paths)
     feature_writer = FeatureDataWriter(paths)
@@ -126,7 +129,9 @@ def _publish_market(paths: Paths, dates: pd.DatetimeIndex):
         metadata={"source_columns": (DATE_COLUMN, "Symbol")},
     )
     panel_set.add_feature_group("fixture", ["Signal", "Noise"], owner_name="Fixture")
-    cross = CrossSectionalArtifactWriter(paths).write(
+    cross = CrossSectionalArtifactWriter(paths, config=CrossSectionalArtifactWriterConfig(
+        format_version=version, row_group_size=10,
+    )).write(
         panel_set,
         source_references=tuple(feature_references),
         configuration_fingerprint="c" * 64,
@@ -153,6 +158,7 @@ def _publish_all_selection_schemas(
     cross,
     targets,
     target_reference,
+    sample=False,
 ):
     fold = WalkForwardFold(
         fold_id=0,
@@ -197,6 +203,7 @@ def _publish_all_selection_schemas(
             else "regression"
         )
         training = safe.train
+        sample_metadata = {}
         relevance_grade = None
         qid = None
         if task == "ranking":
@@ -204,6 +211,22 @@ def _publish_all_selection_schemas(
                 "size"
             )
             training = training.loc[sizes >= 2].reset_index(drop=True)
+        if sample and task != "classification":
+            policy = SelectionSamplingConfig(maximum_rows=15, random_state=18, time_bins=4)
+            sampled = DeterministicTrainingSampler(policy).sample(
+                training, task=task, date_column="Date", symbol_column="Symbol", target_column=target_name
+            )
+            training = sampled.frame
+            sample_metadata = {
+                "sampling_maximum_rows": 15, "sampling_random_state": 18, "sampling_time_bins": 4,
+                "selection_sampling_configuration_fingerprint": configuration_fingerprint(policy),
+                **{"selection_sampling_" + name: getattr(sampled, attr) for name, attr in (
+                    ("strategy", "strategy"), ("input_rows", "input_rows"), ("rows", "sampled_rows"),
+                    ("dates", "sampled_dates"), ("applied", "sampled"), ("fingerprint", "sample_fingerprint"),
+                )},
+                "selection_sampling_class_counts": dict(sampled.class_counts),
+            }
+        if task == "ranking":
             relevance_grade = training[TARGET_RELEVANCE_GRADE]
             qid = pd.Series(
                 pd.factorize(training[DATE_COLUMN], sort=False)[0],
@@ -217,6 +240,7 @@ def _publish_all_selection_schemas(
             fold_id="h2-fold0",
             metadata={
                 "fold_fingerprint": fold.data_fingerprint,
+                **sample_metadata,
                 "target_name": target_name,
                 "horizon": 2,
                 "minimum_ranking_group_size": 2 if task == "ranking" else None,
@@ -260,12 +284,15 @@ def _publish_all_selection_schemas(
     return fold, tuple(references)
 
 
-def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path) -> None:
+@pytest.mark.parametrize("version", ("2", "3"))
+def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, version) -> None:
     paths = Paths(project_root=tmp_path)
     dates = pd.date_range("2024-01-01", periods=50, freq="D")
-    cross, targets, target_reference = _publish_market(paths, dates)
+    if version == "3":
+        pytest.importorskip("pyarrow.parquet", exc_type=ImportError)
+    cross, targets, target_reference = _publish_market(paths, dates, version=version)
     fold, references = _publish_all_selection_schemas(
-        paths, dates, cross, targets, target_reference
+        paths, dates, cross, targets, target_reference, sample=(version == "3")
     )
     builder = SupervisedWalkForwardDatasetBuilder(
         paths,
@@ -299,6 +326,22 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path) 
         assert f"target={key.target_name}/horizon=2/fold=0" in reference.manifest_path
         expected_y = TARGET_RELEVANCE_GRADE if key.target_name == TARGET_RELEVANCE else key.target_name
         assert value.model_target_name == expected_y
+        # Compare to the full-panel path, including purged rows and daily rank queries.
+        from src.dataset_builder.model_materializer import TargetFoldDatasetMaterializer
+        full_config = replace(builder.config, horizons=(key.horizon,), feature_columns=selection.selected_features)
+        full = FeatureTargetJoiner(full_config).join(builder.feature_reader.read(cross.reference), targets)
+        safe = LeakageGuard(full_config).apply(full, fold)
+        baseline = TargetFoldDatasetMaterializer(full_config).materialize_with_report(
+            safe, target_name=key.target_name, selected_features=selection.selected_features,
+            selection_reference=selection.reference,
+        ).dataset
+        for part in ("train", "validation", "test"):
+            new, old = getattr(value.dataset, part), getattr(baseline.dataset, part)
+            pd.testing.assert_frame_equal(new.X, old.X)
+            assert new.y.equals(old.y) and new.dates.equals(old.dates) and new.symbols.equals(old.symbols)
+            for attr in ("sample_weight", "ranking_group"):
+                a, b = getattr(new, attr), getattr(old, attr)
+                assert (a is None and b is None) or a.equals(b)
     discovered = builder.build_all()
     assert discovered.artifacts == result.artifacts
     catalog = ModelDatasetInputLoader(paths).inspect_all(result.artifacts)

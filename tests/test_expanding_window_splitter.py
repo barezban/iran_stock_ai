@@ -65,6 +65,18 @@ def _config(**overrides) -> DatasetBuilderConfig:
     )
 
 
+def test_projected_calendar_matches_full_join(observations):
+    splitter = ExpandingWindowSplitter(_config())
+    targets = observations.dataframe[["Date", "Symbol", "Horizon", "LabelAvailable"]]
+    features = targets[["Date", "Symbol"]].drop_duplicates()
+    expected = splitter.split_with_report(observations)
+    actual = splitter.split_projected(features, targets.sample(frac=1, random_state=7))
+    assert actual.report.plan_fingerprint == expected.report.plan_fingerprint
+    assert actual.report.summaries == expected.report.summaries
+    with pytest.raises(DataValidationError, match="coverage"):
+        splitter.split_projected(features.iloc[1:], targets)
+
+
 def test_builds_horizon_specific_expanding_plans_on_observed_sessions(
     observations: JoinedObservationTable,
 ) -> None:

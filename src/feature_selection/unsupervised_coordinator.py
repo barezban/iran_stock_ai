@@ -14,7 +14,7 @@ from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
 from src.core.exceptions import DataValidationError
 
-from src.features.cross_sectional_artifact import CrossSectionalArtifactReader
+from src.features.cross_sectional_artifact import CrossSectionalArtifactReader, VerifiedFeaturePanel
 
 from .feature_selector import SelectionFitContext, SelectionResult
 from .artifacts import (
@@ -94,18 +94,22 @@ class UnsupervisedFeatureSelectionCoordinator:
         feature_reference: ArtifactReference | None = None,
         training_id: str | None = None,
         selection_name: str | None = None,
+        panel: VerifiedFeaturePanel | None = None,
     ) -> UnsupervisedSelectionResult:
         dates = self._validate_training_dates(training_dates)
         resolved = feature_reference or self.feature_reader.latest()
-        feature_set = self.feature_reader.read(resolved)
+        panel = panel or self.feature_reader.open_verified(resolved)
+        if panel.reference != resolved:
+            raise DataValidationError("Pinned panel differs from selection input.")
+        feature_set = panel.read_feature_set(dates)
         feature_columns = tuple(feature_set.feature_columns)
         if not feature_columns:
             raise DataValidationError("Cross-sectional artifact registers no features.")
         frame = feature_set.dataframe
-        training = frame.loc[frame[DATE_COLUMN].isin(dates), feature_columns].copy()
+        training = frame.loc[:, feature_columns]
         if training.empty:
             raise DataValidationError("Training dates matched no feature observations.")
-        observed_dates = frame.loc[frame[DATE_COLUMN].isin(dates), DATE_COLUMN]
+        observed_dates = frame[DATE_COLUMN]
         fit_id = training_id or f"train-{fingerprint(dates.astype('int64').to_numpy())[:16]}"
         if not isinstance(fit_id, str) or not fit_id.strip():
             raise ValueError("training_id must be a non-blank string.")

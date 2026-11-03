@@ -172,11 +172,48 @@ class ExpandingWindowSplitter:
         label_available = TargetNameSchema(
             observations.schema.target_config
         ).label_available
+        return self._plan(observations.dataframe, label_available, observations.data_fingerprint)
+
+    def split_projected(self, feature_keys: pd.DataFrame, target_keys: pd.DataFrame) -> ExpandingWindowSplitResult:
+        """Plan from canonical key projections without expanding feature values across horizons."""
+        keys = ["Date", "Symbol"]
+        available = "LabelAvailable"
+        for frame, identifiers in ((feature_keys, keys), (target_keys, keys + ["Horizon"])):
+            required = identifiers if frame is feature_keys else identifiers + [available]
+            if not frame.columns.is_unique or set(frame.columns) != set(required) or frame.empty:
+                raise DataValidationError(f"Expected a nonempty projection of {required}.")
+            dates = frame["Date"]
+            if (not pd.api.types.is_datetime64_any_dtype(dates) or dates.dt.tz is not None
+                    or not dates.eq(dates.dt.normalize()).all() or frame[identifiers].isna().any().any()
+                    or frame.duplicated(identifiers).any()):
+                raise DataValidationError("Invalid or duplicate fold-planning keys.")
+        if (not pd.api.types.is_integer_dtype(target_keys["Horizon"])
+                or not pd.api.types.is_bool_dtype(target_keys[available])
+                or target_keys[available].isna().any()):
+            raise DataValidationError("Invalid Horizon or LabelAvailable projection.")
+        if self.config.require_all_feature_symbols and set(feature_keys.Symbol) != set(target_keys.Symbol):
+            raise DataValidationError("Feature and target symbol universes differ.")
+        targets = target_keys.loc[target_keys.Horizon.isin(self.config.horizons)]
+        feature_index = pd.MultiIndex.from_frame(feature_keys[keys])
+        target_index = pd.MultiIndex.from_frame(targets[keys])
+        matched = target_index.isin(feature_index)
+        if self.config.require_complete_feature_coverage and (
+            not matched.all() or not feature_index.isin(target_index).all()
+        ):
+            raise DataValidationError("Feature and target Date/Symbol coverage differs.")
+        calendar = targets.loc[matched, ["Horizon", "Date", available]].groupby(
+            ["Horizon", "Date"], as_index=False, sort=True, observed=True
+        )[available].any()
+        if set(calendar.Horizon) != set(self.config.horizons):
+            raise DataValidationError("Configured horizons are absent from matched observations.")
+        return self._plan(calendar, available, fingerprint(calendar))
+
+    def _plan(self, frame: pd.DataFrame, label_available: str, data_fingerprint: str) -> ExpandingWindowSplitResult:
         plans: dict[int, WalkForwardPlan] = {}
         summaries: list[HorizonSplitSummary] = []
         for horizon in self.config.horizons:
-            horizon_frame = observations.dataframe.loc[
-                observations.dataframe["Horizon"] == horizon,
+            horizon_frame = frame.loc[
+                frame["Horizon"] == horizon,
                 ["Date", label_available],
             ]
             availability = horizon_frame.groupby(
@@ -238,7 +275,7 @@ class ExpandingWindowSplitter:
             horizons=tuple(plans),
             summaries=tuple(summaries),
             total_folds=sum(len(plan.folds) for plan in plans.values()),
-            data_fingerprint=observations.data_fingerprint,
+            data_fingerprint=data_fingerprint,
             plan_fingerprint=plan_fingerprint,
         )
         self.last_report = report

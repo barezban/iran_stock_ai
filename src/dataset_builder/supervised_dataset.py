@@ -14,9 +14,10 @@ from config.constants import TARGET_RELEVANCE
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
+from src.core.provenance import configuration_fingerprint
 from src.core.exceptions import DatasetBuildError
-from src.features.cross_sectional_artifact import CrossSectionalArtifactReader
-from src.features.base import FeatureSet
+from src.features.cross_sectional_artifact import CrossSectionalArtifactReader, VerifiedFeaturePanel
+from src.feature_selection.sampling import DeterministicTrainingSampler, SelectionSamplingConfig
 from src.feature_selection import (
     SupervisedSelectionArtifactReader,
     SupervisedSelectionSchema,
@@ -140,8 +141,7 @@ class SupervisedWalkForwardDatasetBuilder:
         feature_reference, target_reference = self._validate_lineage(schemas)
         targets = self.target_reader.read_reference(target_reference)
         self._validate_coverage(schemas, TargetNameSchema(targets.config))
-        feature_set = self.feature_reader.read(feature_reference)
-        available_features = set(feature_set.feature_columns)
+        panel = self.feature_reader.open_verified(feature_reference)
         artifacts: dict[ModelDatasetKey, ArtifactReference] = {}
         reports: list[ModelDatasetBuildReport] = []
         configuration_identity = fingerprint(asdict(self.config))
@@ -152,19 +152,16 @@ class SupervisedWalkForwardDatasetBuilder:
             key=lambda value: (value.target_name, value.horizon, value.fold_id),
         ):
             key = ModelDatasetKey(schema.target_name, schema.horizon, schema.fold_id)
-            missing = set(schema.selected_features).difference(available_features)
-            if missing:
-                raise DatasetBuildError(
-                    f"Selected features are absent from the source artifact: {sorted(missing)}."
-                )
-            self._validate_training_fit(schema, feature_set, targets)
+            self._validate_training_fit(schema, panel, targets)
+            fold = schema.fold
+            dates = fold.train_dates.union(fold.validation_dates).union(fold.test_dates)
             local_config = replace(
                 self.config,
                 horizons=(schema.horizon,),
                 feature_columns=schema.selected_features,
             )
             joined = FeatureTargetJoiner(local_config).join_with_report(
-                feature_set, targets
+                panel.read_feature_set(dates, schema.selected_features), targets, dates=dates
             )
             if schema.fold.data_fingerprint != schema.training_provenance.metadata.get(
                 "fold_fingerprint"
@@ -245,7 +242,7 @@ class SupervisedWalkForwardDatasetBuilder:
     def _validate_training_fit(
         self,
         schema: SupervisedSelectionSchema,
-        feature_set: FeatureSet,
+        panel: VerifiedFeaturePanel,
         targets: UniverseTargetSet,
     ) -> None:
         """Reconstruct and verify the exact X/y used by supervised selection."""
@@ -255,9 +252,12 @@ class SupervisedWalkForwardDatasetBuilder:
             horizons=(schema.horizon,),
             feature_columns=candidate.selected_features,
         )
-        joined = FeatureTargetJoiner(candidate_config).join(feature_set, targets)
-        leakage = LeakageGuard(candidate_config).apply(joined, schema.fold)
-        training = leakage.train
+        dates = schema.fold.train_dates
+        obs = FeatureTargetJoiner(candidate_config).join_with_report(
+            panel.read_feature_set(dates, candidate.selected_features), targets, dates=dates,
+        ).observations.dataframe
+        training = obs.loc[obs["LabelAvailable"] & (obs["LabelEndDate"] < schema.fold.validation_dates[0])].reset_index(drop=True)
+        del obs
         if schema.prediction_task == "ranking":
             minimum_size = schema.training_provenance.metadata.get(
                 "minimum_ranking_group_size"
@@ -275,6 +275,23 @@ class SupervisedWalkForwardDatasetBuilder:
                 raise DatasetBuildError(
                     "Ranking-group filtering removed every reconstructed training row."
                 )
+        metadata = schema.training_provenance.metadata
+        if metadata.get("selection_sampling_applied"):
+            policy = SelectionSamplingConfig(
+                maximum_rows=metadata.get("sampling_maximum_rows", 25_000),
+                random_state=metadata.get("sampling_random_state", 42),
+                time_bins=metadata.get("sampling_time_bins", 20),
+            )
+            if configuration_fingerprint(policy) != metadata["selection_sampling_configuration_fingerprint"]:
+                raise DatasetBuildError("Sampling policy is not reconstructable; rerun supervised selection.")
+            sample = DeterministicTrainingSampler(policy).sample(
+                training, task=schema.prediction_task, date_column="Date",
+                symbol_column="Symbol", target_column=schema.target_name,
+            )
+            if sample.sample_fingerprint != metadata["selection_sampling_fingerprint"]:
+                raise DatasetBuildError("Selection sampling provenance cannot be reproduced.")
+            training = sample.frame
+        if schema.prediction_task == "ranking":
             grade = training[TARGET_RELEVANCE_GRADE]
             qid = pd.Series(
                 pd.factorize(training["Date"], sort=False)[0],

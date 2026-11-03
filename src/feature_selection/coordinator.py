@@ -87,6 +87,7 @@ class TwoStageFeatureSelectionCoordinator:
             self.supervised.config.target_dataset_name
         )
         target_set = self.target_reader.read_reference(resolved_target)
+        panel = self.unsupervised.feature_reader.open_verified(resolved_feature)
         schema = TargetNameSchema(target_set.config)
         names = (
             tuple(schema.all_target_columns)
@@ -109,6 +110,7 @@ class TwoStageFeatureSelectionCoordinator:
                 if training_key not in candidate_results:
                     candidate_results[training_key] = self.unsupervised.run(
                         training_dates=fold.train_dates,
+                        panel=panel,
                         feature_reference=resolved_feature,
                         training_id=f"train-{training_key[:16]}",
                         selection_name=f"train-{training_key[:16]}",
@@ -121,6 +123,7 @@ class TwoStageFeatureSelectionCoordinator:
                     candidate_reference=candidate_reference,
                     target_reference=resolved_target,
                     target_set=target_set,
+                    panel=panel,
                 )
                 fold_results = self.supervised.run_prepared_many(
                     prepared,

@@ -29,7 +29,7 @@ from src.validation import (
     WalkForwardFold,
 )
 
-from src.features.cross_sectional_artifact import CrossSectionalArtifactReader
+from src.features.cross_sectional_artifact import CrossSectionalArtifactReader, VerifiedFeaturePanel
 
 from .feature_selector import (
     FeatureSelectorConfig,
@@ -274,6 +274,7 @@ class SupervisedFeatureSelectionCoordinator:
         candidate_reference: ArtifactReference,
         target_reference: TargetDatasetReference | None = None,
         target_set: UniverseTargetSet | None = None,
+        panel: VerifiedFeaturePanel | None = None,
     ) -> PreparedFoldSelectionData:
         """Load, join, sort, and purge one fold exactly once.
 
@@ -284,7 +285,10 @@ class SupervisedFeatureSelectionCoordinator:
         if not isinstance(fold, WalkForwardFold):
             raise TypeError("fold must be WalkForwardFold.")
         candidate = self.candidate_reader.read(candidate_reference)
-        features = self.feature_reader.read(candidate.source_feature_reference)
+        panel = panel or self.feature_reader.open_verified(candidate.source_feature_reference)
+        if panel.reference != candidate.source_feature_reference:
+            raise DataValidationError("Pinned panel differs from candidate lineage.")
+        features = panel.read_feature_set(fold.train_dates, candidate.selected_features)
         resolved_target = target_reference or self.target_reader.latest_reference(
             self.config.target_dataset_name
         )
@@ -306,10 +310,9 @@ class SupervisedFeatureSelectionCoordinator:
                 horizons=(fold.horizon,),
                 feature_columns=candidate.selected_features,
             )
-        ).join_with_report(features, targets)
+        ).join_with_report(features, targets, dates=fold.train_dates)
         observations = joined.observations.dataframe
-        available = observations.loc[observations[schema.label_available]].copy()
-        training = available.loc[available[schema.date].isin(fold.train_dates)].copy()
+        training = observations.loc[observations[schema.label_available]]
         if training.empty:
             raise DataValidationError("Fold contains no available training labels.")
         validation_start = pd.Timestamp(fold.validation_dates[0])
@@ -480,6 +483,9 @@ class SupervisedFeatureSelectionCoordinator:
                 "validation_start": prepared.validation_start.isoformat(),
                 "purged_overlapping_labels": prepared.purged_overlapping_labels,
                 "selection_sampling_strategy": sampled.strategy,
+                "sampling_maximum_rows": self.config.sampling.maximum_rows,
+                "sampling_random_state": self.config.sampling.random_state,
+                "sampling_time_bins": self.config.sampling.time_bins,
                 "selection_sampling_input_rows": sampled.input_rows,
                 "selection_sampling_rows": sampled.sampled_rows,
                 "selection_sampling_dates": sampled.sampled_dates,

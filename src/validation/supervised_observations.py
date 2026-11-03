@@ -254,6 +254,8 @@ class FeatureTargetJoiner:
         self,
         features: FeatureJoinInput,
         targets: UniverseTargetSet,
+        *,
+        dates: pd.DatetimeIndex | None = None,
     ) -> FeatureTargetJoinResult:
         """Normalize, validate, join, and report feature/target coverage."""
         if not isinstance(targets, UniverseTargetSet):
@@ -270,16 +272,17 @@ class FeatureTargetJoiner:
             feature_sets = self._resolve_features(features)
             feature_symbols = set(feature_sets)
             feature_frame, feature_columns = self._assemble_features(feature_sets)
-        target_symbols = set(targets.symbols)
+        mask = targets.dataframe["Horizon"].isin(self.config.horizons)
+        if dates is not None:
+            mask &= targets.dataframe[DATE_COLUMN].isin(dates)
+        target_frame = targets.dataframe.loc[mask].copy(deep=True)
+        target_symbols = set(targets.symbols) if dates is None else set(target_frame[SYMBOL_COLUMN])
         if self.config.require_all_feature_symbols and feature_symbols != target_symbols:
             raise DataValidationError(
                 "Feature and target symbol universes must match exactly; "
                 f"missing features={sorted(target_symbols - feature_symbols)}, "
                 f"extra features={sorted(feature_symbols - target_symbols)}."
             )
-        target_frame = targets.dataframe.loc[
-            targets.dataframe["Horizon"].isin(self.config.horizons)
-        ].copy(deep=True)
         target_keys = target_frame.loc[:, [DATE_COLUMN, SYMBOL_COLUMN]].drop_duplicates()
         feature_keys = feature_frame.loc[:, [DATE_COLUMN, SYMBOL_COLUMN]]
         key_audit = target_keys.merge(

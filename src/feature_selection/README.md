@@ -65,3 +65,11 @@ unbounded `xgb_n_jobs=-1` is rejected whenever target-level parallelism is enabl
 
 Supervised selectors must never fit on validation/test observations. Selection
 is deterministic for the same inputs and retains source lineage and ordering.
+
+The two-stage coordinator pins one verified feature generation for the run.
+Unsupervised fitting projects all registered features for the training dates;
+supervised preparation projects only the candidate columns for those dates.
+The date range limits disk I/O and exact date membership is enforced before
+fitting. Use Parquet format 3 for physical projection; joblib remains readable
+but deserializes its complete payload. Sampling limits the fit, not the initial
+candidate-frame preparation. Large late folds can still require substantial RAM.

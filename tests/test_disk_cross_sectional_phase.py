@@ -21,10 +21,13 @@ from config.paths import Paths
 from src.core import StockData
 from src.features import (
     CrossSectionalArtifactReader,
+    CrossSectionalArtifactWriter,
+    CrossSectionalArtifactWriterConfig,
     DiskBackedCrossSectionalCoordinator,
     DiskCrossSectionalConfig,
     FeatureDataReader,
     FeatureDataWriter,
+    FeatureProjection,
     FeatureSet,
 )
 from src.features.cross_sectional import CrossSectionalConfig, CrossSectionalFeatures
@@ -122,8 +125,9 @@ def _persist_symbol(
     ).reference
 
 
+@pytest.mark.parametrize("version", ["2", "3"])
 def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lineage(
-    tmp_path,
+    tmp_path, version, monkeypatch,
 ) -> None:
     paths = Paths(project_root=tmp_path)
     dates = pd.date_range("2025-01-01", periods=8, freq="D")
@@ -141,10 +145,17 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
         CrossSectionalFeatures(_config()), paths=paths
     ).transform(universe)
 
+    writer = CrossSectionalArtifactWriter(paths, config=CrossSectionalArtifactWriterConfig(
+        format_version=version, row_group_size=5,
+    ))
+    if version == "3":
+        pq = pytest.importorskip("pyarrow.parquet", exc_type=ImportError)
+
     report = DiskBackedCrossSectionalCoordinator(
         CrossSectionalFeatures(_config()),
         paths=paths,
         config=DiskCrossSectionalConfig(),
+        artifact_writer=writer,
     ).run(references)
 
     artifact_reader = CrossSectionalArtifactReader(paths)
@@ -158,10 +169,61 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
 
     pd.testing.assert_frame_equal(actual, expected_frame)
     manifest = partitions[0].manifest
+    ref = report.output_reference
+    keys = [DATE_COLUMN, "Symbol"]
+    features = [c.name for c in manifest.columns if c.role == "feature"]
+    for cols in (None, (), tuple(reversed(features[:2]))):
+        request = FeatureProjection(ref, columns=cols, date_start=dates[1],
+                                    date_end=dates[3], symbols=("B", "C"))
+        subset = actual.loc[actual.Date.between(dates[1], dates[3]) & actual.Symbol.isin(["B", "C"]),
+                            keys + (features if cols is None else list(cols))]
+        pd.testing.assert_frame_equal(artifact_reader.read_projected(request), subset.reset_index(drop=True))
+    empty = artifact_reader.read_projected(FeatureProjection(ref, symbols=("absent",)))
+    pd.testing.assert_frame_equal(empty, actual[keys + features].iloc[:0].reset_index(drop=True))
+    for options in ({"columns": ("missing",)}, {"columns": ("x", "x")},
+                    {"date_start": dates[1], "date_end": dates[0]}):
+        with pytest.raises(ValueError):
+            artifact_reader.read_projected(FeatureProjection(ref, **options))
     assert report.partitions == 1
     assert report.history_rows == 0
     assert len(manifest.partitions) == 1
-    assert manifest.partitions[0].relative_path == "cross_sectional.joblib"
+    if version == "3":
+        part = manifest.partitions[0]
+        assert manifest.storage_format == "parquet" and part.relative_path == "cross_sectional.parquet"
+        info = pq.ParquetFile(part.resolve(ref.resolve(paths.data_dir).parent)).metadata
+        assert info.num_row_groups == (len(actual) + 4) // 5
+        scans = []
+        scan = artifact_reader._read_parquet_fragment
+
+        def observe(fragment, columns, predicate):
+            scans.append(([g.id for g in fragment.row_groups], tuple(columns)))
+            return scan(fragment, columns, predicate)
+
+        monkeypatch.setattr(artifact_reader, "_read_parquet_fragment", observe)
+        day = dates[0]
+        only_keys = artifact_reader.read_projected(
+            FeatureProjection(ref, columns=(), date_start=day, date_end=day)
+        )
+        pd.testing.assert_frame_equal(only_keys, actual.loc[actual.Date == day, keys].reset_index(drop=True))
+        assert scans == [([0], tuple(keys))]
+        for i in range(info.num_row_groups):
+            group = info.row_group(i)
+            stats = group.column(actual.columns.get_loc("Date")).statistics
+            dates_in_group = actual.Date.iloc[i * 5:i * 5 + group.num_rows]
+            assert (stats.min, stats.max) == (dates_in_group.min(), dates_in_group.max())
+
+        def interrupt(frame, path):
+            path.write_bytes(b"incomplete")
+            raise OSError("interrupted parquet write")
+
+        monkeypatch.setattr(writer, "_write_parquet", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            writer.write(expected, source_references=references, date_column="Date",
+                         symbol_column="Symbol", configuration_fingerprint="a" * 64,
+                         code_version="interrupted")
+        assert not list(writer.root.glob(".tmp-*"))
+    else:
+        assert manifest.partitions[0].relative_path == "cross_sectional.joblib"
     assert manifest.partition_by == ()
     assert manifest.attributes["storage_layout"] == "single_file"
     assert manifest.source_artifacts == tuple(sorted(references, key=lambda x: x.name))
@@ -172,6 +234,33 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
     )
     assert artifact_reader.latest() == report.output_reference
 
+    from src.core import artifacts
+    from src.core.exceptions import ArtifactContractError
+    hashes = []
+    original_hash = artifacts.sha256_file
+
+    def traced_hash(path):
+        hashes.append(path)
+        return original_hash(path)
+
+    monkeypatch.setattr(artifacts, "sha256_file", traced_hash)
+    handle = artifact_reader.open_verified(ref)
+    keys_only = handle.read(columns=())
+    subset = handle.read(columns=(features[0],), symbols=("B",))
+    assert keys_only.attrs["feature_projection"].reference == ref
+    assert subset.attrs["feature_projection"].columns == (features[0],)
+    manifest_path = ref.resolve(paths.data_dir)
+    payload_path = manifest.partitions[0].resolve(manifest_path.parent)
+    assert hashes == [manifest_path, payload_path]
+    with payload_path.open("r+b") as stream:
+        first = stream.read(1)[0]
+        stream.seek(0)
+        stream.write(bytes([first ^ 255]))
+    with pytest.raises(ArtifactContractError, match="changed"):
+        handle.read(columns=())
+    with pytest.raises(ArtifactContractError, match="checksum"):
+        artifact_reader.open_verified(ref)
+
 def test_full_panel_execution_needs_no_partition_overlap_history() -> None:
     generator = CrossSectionalFeatures()
 
@@ -179,6 +268,24 @@ def test_full_panel_execution_needs_no_partition_overlap_history() -> None:
         DiskBackedCrossSectionalCoordinator._required_history_rows(generator)
         == 0
     )
+
+
+def test_migration_preserves_legacy_and_verifies_before_activation(tmp_path):
+    pytest.importorskip("pyarrow.parquet", exc_type=ImportError)
+    from scripts.migrate_cross_sectional import migrate
+
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2025-01-01", periods=4)
+    inputs = [_persist_symbol(paths, name, dates, float(i)) for i, name in enumerate("ABC")]
+    old = DiskBackedCrossSectionalCoordinator(
+        CrossSectionalFeatures(_config()), paths=paths,
+    ).run(inputs).output_reference
+    reader = CrossSectionalArtifactReader(paths)
+    new = migrate(paths)
+    assert old == reader.latest() and new != old
+    assert new.load(paths.data_dir).source_artifacts == old.load(paths.data_dir).source_artifacts
+    assert migrate(paths, activate=True) == new == reader.latest()
+    pd.testing.assert_frame_equal(reader.read(old).dataframe, reader.read(new).dataframe)
 
 
 def test_cross_sectional_config_exposes_no_partition_limits() -> None:

@@ -76,6 +76,8 @@ from .cross_sectional_artifact import (
     CrossSectionalArtifactWriter,
     CrossSectionalArtifactWriterConfig,
     CrossSectionalPartitionReadResult,
+    FeatureProjection,
+    VerifiedFeaturePanel,
 )
 from .disk_cross_sectional import (
     DiskBackedCrossSectionalCoordinator,
@@ -94,6 +96,8 @@ __all__ = [
     "CrossSectionalArtifactWriterConfig",
     "CrossSectionalFeaturePipeline",
     "CrossSectionalPartitionReadResult",
+    "FeatureProjection",
+    "VerifiedFeaturePanel",
     "DiskBackedCrossSectionalCoordinator",
     "DiskBackedFeatureCoordinator",
     "DiskCrossSectionalConfig",
