@@ -62,7 +62,7 @@ class DatasetBuildProgress:
         if self.key is None:
             self._detail(ProgressStatus.COMPLETED, operation="inputs ready")
         self.key = key
-        self.phase("validating selection training provenance")
+        self.phase("checking verified dataset reuse")
 
     def published(self, *, reused: bool) -> None:
         self._detail(ProgressStatus.REUSED if reused else ProgressStatus.COMPLETED,

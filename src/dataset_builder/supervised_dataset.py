@@ -39,8 +39,11 @@ from src.validation import (
 )
 
 from .leakage import LeakageAuditReport, LeakageGuard
-from .model_artifact import ModelDatasetArtifactWriter
+from .model_artifact import ModelDatasetArtifactWriter, ModelDatasetArtifactReader
+from .reuse_reports import restore_build_reports
 from .model_contracts import ModelDatasetKey
+from .feature_provenance import fingerprint_feature_blocks
+from .observation_plans import NarrowObservationPlans
 from .progress import DatasetBuildProgress
 from .model_materializer import (
     TargetFoldDatasetMaterializer,
@@ -110,10 +113,14 @@ class SupervisedWalkForwardDatasetBuilder:
         target_reader: PartitionedTargetDatasetReader | None = None,
         writer: ModelDatasetArtifactWriter | None = None,
         progress: ProgressReporter | None = None,
+        provenance_block_size: int = 32,
     ) -> None:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be Paths.")
         self.paths = paths
+        if type(provenance_block_size) is not int or provenance_block_size < 1:
+            raise ValueError("provenance_block_size must be a positive integer")
+        self.provenance_block_size = provenance_block_size
         self.progress = progress if progress is not None else NullProgressReporter()
         if not isinstance(self.progress, ProgressReporter):
             raise TypeError("progress must implement ProgressReporter.report")
@@ -176,63 +183,83 @@ class SupervisedWalkForwardDatasetBuilder:
         configuration_identity = fingerprint(asdict(self.config))
         code_version = self._implementation_fingerprint()
 
-        for schema in sorted(
-            schemas,
-            key=lambda value: (value.target_name, value.horizon, value.fold_id),
-        ):
-            key = ModelDatasetKey(schema.target_name, schema.horizon, schema.fold_id)
-            progress.start_dataset(key)
-            self._validate_training_fit(schema, panel, targets)
-            fold = schema.fold
-            dates = fold.train_dates.union(fold.validation_dates).union(fold.test_dates)
-            local_config = replace(
-                self.config,
-                horizons=(schema.horizon,),
-                feature_columns=schema.selected_features,
-            )
-            progress.phase("reading selected features for train/validation/test")
-            features = panel.read_feature_set(dates, schema.selected_features)
-            progress.phase("joining selected features and targets")
-            joined = FeatureTargetJoiner(local_config).join_with_report(features, targets, dates=dates)
-            del features
-            if schema.fold.data_fingerprint != schema.training_provenance.metadata.get(
-                "fold_fingerprint"
+        plans = NarrowObservationPlans(panel, targets)
+        try:
+            for schema in sorted(
+                schemas,
+                key=lambda value: (value.horizon, value.fold_id, value.target_name),
             ):
-                raise DatasetBuildError("Selection fold fingerprint is disconnected.")
-            progress.phase("checking leakage and purging overlapping labels")
-            leakage = LeakageGuard(local_config).apply_with_report(
-                joined.observations, schema.fold
-            )
-            progress.phase("materializing train/validation/test matrices and ranking groups")
-            materialized = TargetFoldDatasetMaterializer(
-                local_config
-            ).materialize_with_report(
-                leakage.safe_fold,
-                target_name=schema.target_name,
-                selected_features=schema.selected_features,
-                selection_reference=schema.reference,
-            )
-            progress.phase("publishing dataset artifact")
-            written = self.writer.write(
-                materialized.dataset,
-                selection_schema=schema,
-                configuration_fingerprint=fingerprint(asdict(local_config)),
-                code_version=code_version,
-                observation_fingerprint=joined.observations.data_fingerprint,
-            )
-            artifacts[key] = written.reference
-            reports.append(
-                ModelDatasetBuildReport(
-                    key=key,
-                    selection_reference=schema.reference,
-                    dataset_reference=written.reference,
-                    join=joined.report,
-                    leakage=leakage.report,
-                    materialization=materialized.report,
+                key = ModelDatasetKey(schema.target_name, schema.horizon, schema.fold_id)
+                progress.start_dataset(key)
+                fold = schema.fold
+                dates = fold.train_dates.union(fold.validation_dates).union(fold.test_dates)
+                local_config = replace(
+                    self.config,
+                    horizons=(schema.horizon,),
+                    feature_columns=schema.selected_features,
                 )
-            )
-            del joined, leakage, materialized
-            progress.published(reused=written.reused)
+                reusable = ModelDatasetArtifactReader(self.paths).reusable(
+                    schema, configuration_fingerprint=fingerprint(asdict(local_config)),
+                    code_version=code_version,
+                )
+                if reusable is not None:
+                    reference, manifest = reusable
+                    join_report, leakage_report, materialization_report = restore_build_reports(manifest)
+                    artifacts[key] = reference
+                    reports.append(ModelDatasetBuildReport(
+                        key, schema.reference, reference, join_report,
+                        leakage_report, materialization_report,
+                    ))
+                    progress.published(reused=True)
+                    continue
+                progress.phase("validating selection training provenance")
+                self._validate_training_fit(schema, panel, targets, plans=plans)
+                progress.phase("reading selected features for train/validation/test")
+                features = panel.read_feature_set(dates, schema.selected_features)
+                progress.phase("joining selected features and targets")
+                joined = FeatureTargetJoiner(local_config).join_with_report(features, targets, dates=dates)
+                del features
+                if schema.fold.data_fingerprint != schema.training_provenance.metadata.get(
+                    "fold_fingerprint"
+                ):
+                    raise DatasetBuildError("Selection fold fingerprint is disconnected.")
+                progress.phase("checking leakage and purging overlapping labels")
+                leakage = LeakageGuard(local_config).apply_with_report(
+                    joined.observations, schema.fold
+                )
+                progress.phase("materializing train/validation/test matrices and ranking groups")
+                materialized = TargetFoldDatasetMaterializer(
+                    local_config
+                ).materialize_with_report(
+                    leakage.safe_fold,
+                    target_name=schema.target_name,
+                    selected_features=schema.selected_features,
+                    selection_reference=schema.reference,
+                )
+                progress.phase("publishing dataset artifact")
+                written = self.writer.write(
+                    materialized.dataset,
+                    selection_schema=schema,
+                    configuration_fingerprint=fingerprint(asdict(local_config)),
+                    code_version=code_version,
+                    observation_fingerprint=joined.observations.data_fingerprint,
+                    build_reports=(joined.report, leakage.report, materialized.report),
+                )
+                artifacts[key] = written.reference
+                reports.append(
+                    ModelDatasetBuildReport(
+                        key=key,
+                        selection_reference=schema.reference,
+                        dataset_reference=written.reference,
+                        join=joined.report,
+                        leakage=leakage.report,
+                        materialization=materialized.report,
+                    )
+                )
+                del joined, leakage, materialized
+                progress.published(reused=written.reused)
+        finally:
+            plans.clear()
         progress.finalizing()
         ordered_reports = tuple(sorted(reports, key=lambda value: value.key))
         identity = fingerprint(
@@ -281,6 +308,8 @@ class SupervisedWalkForwardDatasetBuilder:
         schema: SupervisedSelectionSchema,
         panel: VerifiedFeaturePanel,
         targets: UniverseTargetSet,
+        *,
+        plans: NarrowObservationPlans | None = None,
     ) -> None:
         """Reconstruct and verify the exact X/y used by supervised selection."""
         candidate = self.candidate_reader.read(schema.candidate_reference)
@@ -290,11 +319,24 @@ class SupervisedWalkForwardDatasetBuilder:
             feature_columns=candidate.selected_features,
         )
         dates = schema.fold.train_dates
-        obs = FeatureTargetJoiner(candidate_config).join_with_report(
-            panel.read_feature_set(dates, candidate.selected_features), targets, dates=dates,
-        ).observations.dataframe
-        training = obs.loc[obs["LabelAvailable"] & (obs["LabelEndDate"] < schema.fold.validation_dates[0])].reset_index(drop=True)
-        del obs
+        joiner = FeatureTargetJoiner(candidate_config)
+        narrow_plan = not candidate_config.drop_rows_with_missing_features
+        if narrow_plan:
+            # Decide maturity, purging, ranking eligibility and sampling without
+            # carrying candidate values through joins and filtering copies.
+            if plans is not None and (plans.panel is not panel or plans.targets is not targets):
+                raise DatasetBuildError("Observation plans belong to different input generations.")
+            training = (plans or NarrowObservationPlans(panel, targets)).training(
+                candidate_config, schema.fold,
+            )
+        else:
+            # This nondefault policy is value-dependent; preserve its exact
+            # semantics until blockwise missingness planning is implemented.
+            obs = joiner.join_with_report(
+                panel.read_feature_set(dates, candidate.selected_features), targets, dates=dates,
+            ).observations.dataframe
+            training = obs.loc[obs["LabelAvailable"] & (obs["LabelEndDate"] < schema.fold.validation_dates[0])].reset_index(drop=True)
+            del obs
         if schema.prediction_task == "ranking":
             minimum_size = schema.training_provenance.metadata.get(
                 "minimum_ranking_group_size"
@@ -344,16 +386,37 @@ class SupervisedWalkForwardDatasetBuilder:
                 raise DatasetBuildError(
                     "Ranking grade or daily query provenance cannot be reproduced."
                 )
-        X = training.loc[:, candidate.selected_features]
+        if narrow_plan:
+            selected_keys = pd.MultiIndex.from_frame(training.loc[:, ["Date", "Symbol"]])
+            def read_block(names: tuple[str, ...]) -> pd.DataFrame:
+                features = panel.read_feature_set(dates, names).dataframe
+                for symbol, group in features.groupby("Symbol", sort=False, observed=True):
+                    joiner._validate_feature_frame(group, str(symbol), names)
+                keys = pd.MultiIndex.from_frame(features.loc[:, ["Date", "Symbol"]])
+                if not keys.is_unique:
+                    raise DatasetBuildError("Candidate feature keys are not unique.")
+                positions = keys.get_indexer(selected_keys)
+                if (positions < 0).any():
+                    raise DatasetBuildError("Sampled observations are missing from candidate features.")
+                return features.iloc[positions].loc[:, names].reset_index(drop=True)
+            feature_digest = fingerprint_feature_blocks(
+                candidate.selected_features, training.index, read_block,
+                # Legacy serialization cannot project columns physically. Avoid
+                # deserializing its entire panel once per small column block.
+                block_size=(self.provenance_block_size if panel.storage_format == "parquet"
+                            else len(candidate.selected_features)))
+        else:
+            X = training.loc[:, candidate.selected_features]
+            feature_digest = fingerprint(X)
         y = training[schema.target_name]
         provenance = schema.training_provenance
         if (
             tuple(provenance.columns) != candidate.selected_features
-            or provenance.rows != len(X)
-            or provenance.feature_fingerprint != fingerprint(X)
+            or provenance.rows != len(training)
+            or provenance.feature_fingerprint != feature_digest
             or provenance.target_fingerprint != fingerprint(y)
-            or provenance.index_start != repr(X.index[0])
-            or provenance.index_end != repr(X.index[-1])
+            or provenance.index_start != repr(training.index[0])
+            or provenance.index_end != repr(training.index[-1])
         ):
             raise DatasetBuildError(
                 "Supervised selection training provenance cannot be reproduced "
@@ -437,10 +500,23 @@ class SupervisedWalkForwardDatasetBuilder:
         root = Path(__file__).resolve().parent
         for name in (
             "supervised_dataset.py",
+            "observation_plans.py",
+            "feature_provenance.py",
+            "reuse_reports.py",
             "model_contracts.py",
             "model_materializer.py",
             "model_artifact.py",
+            "leakage.py",
+            "ranking_groups.py",
+            "contracts.py",
         ):
             digest.update(name.encode("utf-8"))
             digest.update((root / name).read_bytes())
+        # Reuse must also invalidate when shared join/split/dataset semantics change.
+        for path in sorted((root.parent / "validation").glob("*.py")):
+            digest.update(path.name.encode("utf-8"))
+            digest.update(path.read_bytes())
+        for name in ("core/dataset.py", "core/cache.py", "feature_selection/sampling.py"):
+            digest.update(name.encode("utf-8"))
+            digest.update((root.parent / name).read_bytes())
         return digest.hexdigest()

@@ -19,6 +19,42 @@ from src.features.base import FeatureSet
 from src.targets import TargetConfig, TargetGenerator, UniverseTargetAssembler
 
 
+@pytest.mark.parametrize('task', ['regression', 'classification', 'ranking'])
+def test_keys_first_sampling_matches_full_observation_sampling(task):
+    from src.feature_selection.sampling import DeterministicTrainingSampler, SelectionSamplingConfig
+    from src.targets import TargetNameSchema
+    targets = _targets(TargetConfig(horizons=(2,)))
+    features = {'A': _feature_set('A'), 'B': _feature_set('B')}
+    joiner = FeatureTargetJoiner(DatasetBuilderConfig(horizons=(2,)))
+    wide = joiner.join(features, targets).dataframe
+    keys = wide[['Date','Symbol']].drop_duplicates().reset_index(drop=True)
+    narrow = joiner.join_keys(keys, targets)
+    pd.testing.assert_frame_equal(narrow, wide.drop(columns=['F1','F2']))
+    names = TargetNameSchema(targets.config).for_horizon(2)
+    target = {'regression':names.maximum_return, 'classification':names.return_at_least_threshold,
+              'ranking':names.relevance_score}[task]
+    cutoff = pd.Timestamp('2024-01-07')
+    def mature(frame):
+        return frame.loc[frame.LabelAvailable & (frame.LabelEndDate < cutoff)].reset_index(drop=True)
+    sampler = DeterministicTrainingSampler(SelectionSamplingConfig(maximum_rows=4,time_bins=2))
+    a = sampler.sample(mature(wide),task=task,date_column='Date',symbol_column='Symbol',target_column=target)
+    b = sampler.sample(mature(narrow),task=task,date_column='Date',symbol_column='Symbol',target_column=target)
+    assert a.sample_fingerprint == b.sample_fingerprint
+    pd.testing.assert_frame_equal(a.frame.drop(columns=['F1','F2']), b.frame)
+
+
+def test_keys_join_keeps_coverage_and_missing_policy_checks():
+    targets = _targets(TargetConfig(horizons=(2,)))
+    keys = targets.dataframe[['Date','Symbol']].copy()
+    joiner = FeatureTargetJoiner(DatasetBuilderConfig(horizons=(2,)))
+    with pytest.raises(DataValidationError, match='coverage'):
+        joiner.join_keys(keys.iloc[1:], targets)
+    with pytest.raises(DataValidationError, match='unique'):
+        joiner.join_keys(pd.concat([keys, keys.iloc[:1]],ignore_index=True), targets)
+    with pytest.raises(ValueError, match='missing-feature'):
+        FeatureTargetJoiner(DatasetBuilderConfig(horizons=(2,), drop_rows_with_missing_features=True)).join_keys(keys,targets)
+
+
 def _price_frame(*, boosted: bool = False) -> pd.DataFrame:
     high = [92.0, 102.0, 110.0, 108.0, 112.0, 111.0, 113.0]
     if boosted:

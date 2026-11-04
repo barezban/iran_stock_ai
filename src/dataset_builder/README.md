@@ -66,3 +66,78 @@ keyboard interruption preserve the original exception and produce failed or
 cancelled status; a failed write never increments the completed count. Reporting
 I/O errors cannot interrupt the build. This adds visibility, not resume behavior
 or a change to reading, selection, purging, or training policy.
+
+## Keys-first reconstruction of selection observations
+
+With the default `drop_rows_with_missing_features=False`, training-provenance
+validation first reads only feature Date/Symbol keys. The shared joiner applies
+the same universe and key-coverage checks as the full join, then returns target
+and label-audit columns without candidate feature values. Maturity filtering,
+label-end purging, minimum ranking-group eligibility and deterministic sampling
+operate on this narrow table. Sampling and ranking fingerprints are checked
+before candidate feature values are loaded.
+
+Candidate values are subsequently matched to sampled Date/Symbol identities in
+the exact original order, preserving their dtypes and resetting the sample index.
+The original feature/target/index provenance checks remain mandatory. Final
+training/validation/test datasets are not reduced to the selection sample.
+
+Candidate provenance is verified in column blocks (constructor option
+`provenance_block_size`, default 32). Each Parquet read projects only that block
+over the training dates; values are matched to the selected observation identities
+before hashing. Ordered pandas row hashes are combined incrementally, preserving
+the exact existing DataFrame fingerprint, column order, dtypes and index contract.
+No full-width candidate matrix is assembled, even for the sampled observations.
+Hash compatibility tests must be run when upgrading pandas.
+
+Memory is approximately one training-date column block, its sampled subset and
+row-hash/key vectors, rather than the entire candidate matrix. Reads still cover
+all rows in the training date range; physical sampled-row projection is not yet
+implemented. Legacy joblib artifacts cannot physically project keys or columns;
+they use one full candidate read instead of repeatedly deserializing the panel.
+Parquet is required for the reduced-memory path.
+
+The nondefault `drop_rows_with_missing_features=True` policy retains the existing
+wide reconstruction path because feature missingness cannot be inferred from
+keys. The public `FeatureTargetJoiner.join_keys()` rejects that policy rather
+than silently changing which rows are eligible.
+
+## Run-scoped observation-plan reuse
+
+The builder processes schemas by horizon, fold and target, retaining at most one
+validated narrow training plan. Compatible schemas reuse the keys/target join,
+LabelAvailable filtering and label-end purging. The cache is bound to the run's
+verified feature panel and target set; its key includes the complete fold identity
+and builder configuration except candidate feature names. Different candidate
+schemas may therefore reuse eligibility without reusing feature validation.
+
+Ranking eligibility, deterministic target-specific sampling, sampling-policy and
+sample fingerprints, ranking-query checks, and candidate block fingerprints are
+still evaluated for every schema. No sampled plan or feature matrix is shared.
+Callers receive isolated narrow copies so one schema cannot alter another's plan.
+The previous plan is evicted before a different plan is built; the cache is cleared
+on completion, failure or interruption and is never retained on the builder.
+Result reports remain sorted by their model keys. The value-dependent missingness
+policy continues to bypass narrow-plan reuse.
+
+## Early verified dataset reuse
+
+Before reconstructing each schema's training provenance, the builder checks that
+model key's `LATEST.json`. Reuse requires matching selection lineage, candidate
+and target identities, feature order, fold identity, configuration and implementation
+fingerprints. The manifest and dataset payload checksums are verified, as is the
+candidate artifact. Input selection schemas, target data and the pinned feature
+artifact still undergo the normal run-level validation.
+
+New publications include lightweight join, leakage and materialization audits in
+the checksum-protected manifest. These restore the original result reports without
+deserializing dataset matrices. A valid hit skips candidate reads, provenance
+reconstruction, selected-feature joins, materialization and publication, and emits
+`REUSED` progress. Reading checksums still requires disk I/O; this is not a zero-I/O
+cache. Only the explicit per-key latest generation is considered, not arbitrary
+historical generations.
+
+Missing, incompatible or legacy publications without saved audits use the normal
+build path. Legacy outputs therefore require one rebuild before early reuse is
+available. Corrupt referenced manifests or matching payloads fail closed rather
+than being silently overwritten. No existing immutable artifact is modified.

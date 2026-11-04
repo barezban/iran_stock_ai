@@ -272,6 +272,67 @@ class FeatureTargetJoiner:
             feature_sets = self._resolve_features(features)
             feature_symbols = set(feature_sets)
             feature_frame, feature_columns = self._assemble_features(feature_sets)
+        joined, unmatched_target_keys, unused_feature_keys, target_rows = self._join_on_keys(
+            feature_frame, feature_symbols, targets, dates=dates)
+        schema = ObservationTableSchema(feature_columns, targets.config)
+        joined = joined.loc[:, schema.columns].sort_values(
+            list(schema.identity_columns), kind="stable", ignore_index=True)
+        missing_feature_mask = joined.loc[:, feature_columns].isna().any(axis=1)
+        rows_with_missing_features = int(missing_feature_mask.sum())
+        if self.config.drop_rows_with_missing_features and rows_with_missing_features:
+            joined = joined.loc[~missing_feature_mask].reset_index(drop=True)
+            if joined.empty:
+                raise DataValidationError("Dropping missing feature rows removed every observation.")
+
+        feature_fingerprint = fingerprint(feature_frame)
+        observations = JoinedObservationTable(
+            dataframe=joined, schema=schema, feature_fingerprint=feature_fingerprint,
+            target_fingerprint=targets.data_fingerprint)
+        report = FeatureTargetJoinReport(
+            feature_rows=len(feature_frame), target_rows=target_rows,
+            joined_rows=len(observations), feature_count=len(feature_columns),
+            symbols=observations.symbols, horizons=observations.horizons,
+            unmatched_target_keys=unmatched_target_keys, unused_feature_keys=unused_feature_keys,
+            rows_with_missing_features=rows_with_missing_features,
+            feature_fingerprint=feature_fingerprint, target_fingerprint=targets.data_fingerprint,
+            data_fingerprint=observations.data_fingerprint,
+        )
+        self.last_report = report
+        return FeatureTargetJoinResult(observations, report)
+
+    def join_keys(
+        self, feature_keys: pd.DataFrame, targets: UniverseTargetSet, *,
+        dates: pd.DatetimeIndex | None = None,
+    ) -> pd.DataFrame:
+        """Join only canonical keys and target/audit columns for row planning.
+
+        Missing-feature exclusion cannot be determined from keys. Callers with
+        that policy must use the full join until a value-aware planner exists.
+        This is not a model-ready JoinedObservationTable.
+        """
+        if self.config.drop_rows_with_missing_features:
+            raise ValueError("Keys-only planning cannot apply missing-feature exclusion.")
+        if not isinstance(targets, UniverseTargetSet):
+            raise TypeError("targets must be UniverseTargetSet.")
+        if set(self.config.horizons).difference(targets.horizons):
+            raise DataValidationError("Configured horizons are absent from targets.")
+        keys = feature_keys.loc[:, [DATE_COLUMN, SYMBOL_COLUMN]].copy()
+        if keys.empty or not keys.columns.is_unique or keys[SYMBOL_COLUMN].isna().any():
+            raise DataValidationError("Feature observation keys are invalid.")
+        if not keys[SYMBOL_COLUMN].map(self._normalized_symbol).eq(keys[SYMBOL_COLUMN]).all():
+            raise DataValidationError("Feature symbols must be stripped NFC strings.")
+        if keys.duplicated([DATE_COLUMN, SYMBOL_COLUMN]).any():
+            raise DataValidationError("Feature observation keys must be unique.")
+        for symbol, group in keys.groupby(SYMBOL_COLUMN, sort=False, observed=True):
+            self._validate_feature_frame(group, str(symbol), ())
+        joined, _, _, _ = self._join_on_keys(keys, set(keys[SYMBOL_COLUMN]), targets, dates=dates)
+        return joined.sort_values([DATE_COLUMN, SYMBOL_COLUMN, "Horizon"], kind="stable", ignore_index=True)
+
+    def _join_on_keys(
+        self, feature_frame: pd.DataFrame, feature_symbols: set[str], targets: UniverseTargetSet,
+        *, dates: pd.DatetimeIndex | None,
+    ) -> tuple[pd.DataFrame, int, int, int]:
+        """Shared strict universe/coverage contract for narrow and wide joins."""
         mask = targets.dataframe["Horizon"].isin(self.config.horizons)
         if dates is not None:
             mask &= targets.dataframe[DATE_COLUMN].isin(dates)
@@ -310,44 +371,7 @@ class FeatureTargetJoiner:
             validate="many_to_one",
             sort=False,
         )
-        schema = ObservationTableSchema(feature_columns, targets.config)
-        joined = joined.loc[:, schema.columns].sort_values(
-            list(schema.identity_columns),
-            kind="stable",
-            ignore_index=True,
-        )
-        missing_feature_mask = joined.loc[:, feature_columns].isna().any(axis=1)
-        rows_with_missing_features = int(missing_feature_mask.sum())
-        if self.config.drop_rows_with_missing_features and rows_with_missing_features:
-            joined = joined.loc[~missing_feature_mask].reset_index(drop=True)
-            if joined.empty:
-                raise DataValidationError(
-                    "Dropping missing feature rows removed every observation."
-                )
-
-        feature_fingerprint = fingerprint(feature_frame)
-        observations = JoinedObservationTable(
-            dataframe=joined,
-            schema=schema,
-            feature_fingerprint=feature_fingerprint,
-            target_fingerprint=targets.data_fingerprint,
-        )
-        report = FeatureTargetJoinReport(
-            feature_rows=len(feature_frame),
-            target_rows=len(target_frame),
-            joined_rows=len(observations),
-            feature_count=len(feature_columns),
-            symbols=observations.symbols,
-            horizons=observations.horizons,
-            unmatched_target_keys=unmatched_target_keys,
-            unused_feature_keys=unused_feature_keys,
-            rows_with_missing_features=rows_with_missing_features,
-            feature_fingerprint=feature_fingerprint,
-            target_fingerprint=targets.data_fingerprint,
-            data_fingerprint=observations.data_fingerprint,
-        )
-        self.last_report = report
-        return FeatureTargetJoinResult(observations, report)
+        return joined, unmatched_target_keys, unused_feature_keys, len(target_frame)
 
     def _assemble_panel_features(
         self,

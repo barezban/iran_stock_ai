@@ -8,13 +8,15 @@ import re
 import shutil
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterator
 
 import joblib
 
 from config.paths import DEFAULT_PATHS, Paths
+from config.constants import TARGET_RELEVANCE
+from src.targets import TARGET_RELEVANCE_GRADE
 from src.core.artifacts import (
     ArtifactColumn,
     ArtifactManifest,
@@ -31,6 +33,9 @@ from src.feature_selection import (
 )
 
 from .model_contracts import ModelDatasetKey, TargetFoldDataset
+from .leakage import LeakageAuditReport
+from .model_materializer import TargetFoldMaterializationReport
+from src.validation import FeatureTargetJoinReport
 
 
 MODEL_DATASET_SCHEMA_VERSION = "1"
@@ -87,6 +92,8 @@ class ModelDatasetArtifactWriter:
         configuration_fingerprint: str,
         code_version: str,
         observation_fingerprint: str,
+        build_reports: tuple[FeatureTargetJoinReport, LeakageAuditReport,
+                             TargetFoldMaterializationReport] | None = None,
     ) -> ModelDatasetWriteResult:
         if not isinstance(value, TargetFoldDataset):
             raise TypeError("value must be TargetFoldDataset.")
@@ -161,6 +168,10 @@ class ModelDatasetArtifactWriter:
                         "target_dataset_id": selection_schema.target_reference.dataset_id,
                         "observation_fingerprint": observation_fingerprint,
                         "feature_columns_json": json.dumps(value.selected_features),
+                        **({"build_reports_json": json.dumps(
+                            [asdict(report) for report in build_reports], default=str,
+                            sort_keys=True,
+                        )} if build_reports is not None else {}),
                     },
                 )
                 generation = output / manifest.artifact_id
@@ -284,6 +295,63 @@ class ModelDatasetArtifactReader:
     def __init__(self, paths: Paths = DEFAULT_PATHS) -> None:
         self.paths = paths
         self.selection_reader = SupervisedSelectionArtifactReader(paths)
+
+    def reusable(
+        self, schema: SupervisedSelectionSchema, *,
+        configuration_fingerprint: str, code_version: str,
+    ) -> tuple[ArtifactReference, ArtifactManifest] | None:
+        """Resolve only an exact, checksum-valid publication; never load matrices.
+
+        Missing/incompatible/legacy publications are misses. Corruption is an
+        error, not permission to overwrite an immutable generation.
+        """
+        target = ModelDatasetArtifactWriter._safe_target(schema.target_name)
+        latest = (Path(self.paths.dataset_data_dir) / "model_specific"
+                  / f"target={target}" / f"horizon={schema.horizon}"
+                  / f"fold={schema.fold_id}" / "LATEST.json")
+        if not latest.exists():
+            return None
+        reference = ArtifactReference.from_json(latest.read_text(encoding="utf-8"))
+        manifest = reference.load(Path(self.paths.data_dir))
+        attributes = manifest.attributes
+        model_target = (TARGET_RELEVANCE_GRADE if schema.target_name == TARGET_RELEVANCE
+                        else schema.target_name)
+        if (
+            manifest.stage != ArtifactStage.DATASETS
+            or manifest.schema_version != MODEL_DATASET_SCHEMA_VERSION
+            or manifest.storage_format != "joblib"
+            or manifest.format_version != "1"
+            or manifest.configuration_fingerprint != configuration_fingerprint
+            or manifest.code_version != code_version
+            or manifest.source_artifacts != (schema.reference,)
+            or attributes.get("artifact_kind") != "target_fold_model_dataset"
+            or attributes.get("target_name") != schema.target_name
+            or attributes.get("model_target_name") != model_target
+            or attributes.get("prediction_task") != (
+                "ranking" if schema.prediction_task == "ranking" else "forecasting"
+            )
+            or attributes.get("horizon") != schema.horizon
+            or attributes.get("fold_id") != schema.fold_id
+            or attributes.get("fold_fingerprint") != schema.fold.data_fingerprint
+            or attributes.get("selection_artifact_id") != schema.reference.artifact_id
+            or attributes.get("candidate_artifact_id") != schema.candidate_reference.artifact_id
+            or attributes.get("target_dataset_id") != schema.target_reference.dataset_id
+            or attributes.get("feature_columns_json") != json.dumps(schema.selected_features)
+            or "build_reports_json" not in attributes
+        ):
+            return None
+        if len(manifest.partitions) != 1:
+            raise ArtifactContractError("Reusable dataset partitions are invalid.")
+        expected_columns = (
+            *(ArtifactColumn(name, "feature", True, "feature") for name in schema.selected_features),
+            ArtifactColumn(model_target, "target", False, "target"),
+        )
+        if manifest.columns != expected_columns:
+            raise ArtifactContractError("Reusable dataset feature schema is invalid.")
+        manifest.verify_partitions(reference.resolve(Path(self.paths.data_dir)).parent)
+        # Candidate lineage must still exist and verify even though fitting is skipped.
+        schema.candidate_reference.load(Path(self.paths.data_dir), verify_partitions=True)
+        return reference, manifest
 
     def read(self, reference: ArtifactReference) -> TargetFoldDataset:
         if not isinstance(reference, ArtifactReference):

@@ -287,7 +287,7 @@ def _publish_all_selection_schemas(
 
 
 @pytest.mark.parametrize("version", ("2", "3"))
-def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, version) -> None:
+def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, version, monkeypatch) -> None:
     paths = Paths(project_root=tmp_path)
     dates = pd.date_range("2024-01-01", periods=50, freq="D")
     if version == "3":
@@ -305,7 +305,30 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
         ),
     )
 
+    plan_joins = []
+    original_join_keys = FeatureTargetJoiner.join_keys
+
+    def join_keys(self, *args, **kwargs):
+        plan_joins.append(1)
+        return original_join_keys(self, *args, **kwargs)
+
+    monkeypatch.setattr(FeatureTargetJoiner, "join_keys", join_keys)
     result = builder.build_all(references)
+    assert len(plan_joins) == 1  # Six target schemas share one eligible plan.
+    original_validate = builder._validate_training_fit
+    def forbid_reconstruction(*args, **kwargs):
+        raise AssertionError("early reuse must skip training reconstruction")
+    monkeypatch.setattr(builder, "_validate_training_fit", forbid_reconstruction)
+    repeated = builder.build_all(references)
+    assert repeated.artifacts == result.artifacts
+    assert repeated.reports == result.reports
+    assert repeated.result_fingerprint == result.result_fingerprint
+    assert len(plan_joins) == 1
+    monkeypatch.setattr(builder, "_validate_training_fit", original_validate)
+    # Keep existing assertions scoped to the first run's progress.
+    first_completion = next(i for i, event in enumerate(events)
+                            if event.task_id == "datasets" and event.status is ProgressStatus.COMPLETED)
+    del events[first_completion + 1:]
 
     expected_targets = TargetNameSchema(targets.config).all_target_columns
     expected_keys = {
@@ -321,6 +344,7 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
         local = [e for e in events if e.target == key.target_name]
         operations = [e.operation for e in local]
         assert operations == [
+            "checking verified dataset reuse",
             "validating selection training provenance",
             "reading selected features for train/validation/test",
             "joining selected features and targets",
@@ -381,6 +405,181 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     assert families.count(ModelFamily.QUANTILE) == 3
     assert families.count(ModelFamily.CLASSIFICATION) == 2
     assert families.count(ModelFamily.RANKING) == 1
+
+
+def test_training_sampling_precedes_candidate_value_reads(tmp_path, monkeypatch):
+    from src.features.cross_sectional_artifact import VerifiedFeaturePanel
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range('2024-01-01', periods=50, freq='D')
+    pytest.importorskip("pyarrow.parquet", exc_type=ImportError)
+    cross, targets, target_reference = _publish_market(paths, dates, version="3")
+    _, references = _publish_all_selection_schemas(paths, dates, cross, targets, target_reference, sample=True)
+    builder = SupervisedWalkForwardDatasetBuilder(paths, provenance_block_size=1, config=DatasetBuilderConfig(horizons=(2,),recency_half_life_years=None))
+    schema = builder.selection_reader.read(next(r for r in references if 'Target_MaxReturn' in r.name))
+    events = []
+    original_read = VerifiedFeaturePanel.read_feature_set
+    original_sample = DeterministicTrainingSampler.sample
+    def read(self, dates, columns=None):
+        events.append(('read',columns))
+        return original_read(self,dates,columns)
+    def sample(self, frame, **kwargs):
+        events.append(('sample',None))
+        candidate = builder.candidate_reader.read(schema.candidate_reference)
+        assert not set(candidate.selected_features).intersection(frame.columns)
+        return original_sample(self,frame,**kwargs)
+    monkeypatch.setattr(VerifiedFeaturePanel,'read_feature_set',read)
+    monkeypatch.setattr(DeterministicTrainingSampler,'sample',sample)
+    panel = builder.feature_reader.open_verified(cross.reference)
+    builder._validate_training_fit(schema,panel,targets)
+    assert events[0] == ('read',())
+    assert events[1] == ('sample',None)
+    assert events[2][0] == 'read' and events[2][1]
+    candidate = builder.candidate_reader.read(schema.candidate_reference)
+    assert tuple(name for _, names in events[2:] for name in names) == candidate.selected_features
+    assert all(len(names) == 1 for _, names in events[2:])
+
+    def changed_read(self, dates, columns=None):
+        result = original_read(self, dates, columns)
+        if columns:
+            result.dataframe.loc[:, columns[0]] += 1.0
+        return result
+
+    monkeypatch.setattr(VerifiedFeaturePanel, 'read_feature_set', changed_read)
+    with pytest.raises(DatasetBuildError, match="provenance cannot be reproduced"):
+        builder._validate_training_fit(schema, panel, targets)
+
+
+def test_narrow_plans_are_isolated_and_invalidate_incompatible_folds(tmp_path, monkeypatch):
+    from src.dataset_builder.observation_plans import NarrowObservationPlans
+
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2024-01-01", periods=50, freq="D")
+    cross, targets, target_reference = _publish_market(paths, dates)
+    fold, _ = _publish_all_selection_schemas(paths, dates, cross, targets, target_reference)
+    builder = SupervisedWalkForwardDatasetBuilder(paths)
+    panel = builder.feature_reader.open_verified(cross.reference)
+    plans = NarrowObservationPlans(panel, targets)
+    config = DatasetBuilderConfig(horizons=(2,), feature_columns=("Signal",))
+    reads = []
+    original = panel.read_feature_set
+
+    def read(*args, **kwargs):
+        reads.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(panel, "read_feature_set", read)
+    first = plans.training(config, fold)
+    expected = first.copy(deep=True)
+    first.loc[:, "Symbol"] = "mutated"
+    second = plans.training(replace(config, feature_columns=("Noise",)), fold)
+    pd.testing.assert_frame_equal(second, expected)
+    assert len(reads) == 1
+    plans.training(config, replace(fold, train_dates=fold.train_dates[1:]))
+    assert len(reads) == 2
+    plans.training(replace(config, minimum_ranking_group_size=3), fold)
+    assert len(reads) == 3
+    plans.clear()
+    assert plans._training is None
+    plans.training(config, fold)
+    assert len(reads) == 4
+    with pytest.raises(ValueError, match="missingness"):
+        plans.training(replace(config, drop_rows_with_missing_features=True), fold)
+    assert len(reads) == 4
+
+    def reject_new_join(*args, **kwargs):
+        raise RuntimeError("new horizon requires validation")
+
+    monkeypatch.setattr(FeatureTargetJoiner, "join_keys", reject_new_join)
+    with pytest.raises(RuntimeError, match="new horizon"):
+        plans.training(replace(config, horizons=(3,)), replace(fold, horizon=3))
+    assert plans._training is None  # Failed reconstruction never publishes a plan.
+
+
+def test_plan_cache_is_run_scoped_and_cleared_on_failure(tmp_path, monkeypatch):
+    from src.dataset_builder.observation_plans import NarrowObservationPlans
+
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2024-01-01", periods=50, freq="D")
+    cross, targets, target_reference = _publish_market(paths, dates)
+    _, references = _publish_all_selection_schemas(paths, dates, cross, targets, target_reference)
+    builder = SupervisedWalkForwardDatasetBuilder(paths, config=DatasetBuilderConfig(horizons=(2,)))
+    instances = []
+    original_init = NarrowObservationPlans.__init__
+
+    def init(self, *args):
+        original_init(self, *args)
+        instances.append(self)
+
+    def fail(*args, **kwargs):
+        assert instances[-1]._training is not None
+        raise RuntimeError("publication interrupted")
+
+    monkeypatch.setattr(NarrowObservationPlans, "__init__", init)
+    monkeypatch.setattr(builder.writer, "write", fail)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="publication interrupted"):
+            builder.build_all(references)
+        assert instances[-1]._training is None
+    assert len(instances) == 2
+    assert instances[0] is not instances[1]
+
+
+@pytest.mark.parametrize("corrupt", ["payload", "manifest"])
+def test_early_reuse_checks_identity_and_payload_checksum(tmp_path, corrupt):
+    from src.core.exceptions import ArtifactContractError
+
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2024-01-01", periods=50, freq="D")
+    cross, targets, target_reference = _publish_market(paths, dates)
+    _, references = _publish_all_selection_schemas(paths, dates, cross, targets, target_reference)
+    builder = SupervisedWalkForwardDatasetBuilder(paths, config=DatasetBuilderConfig(horizons=(2,)))
+    result = builder.build_all(references)
+    schema = builder.selection_reader.read(references[0])
+    reader = ModelDatasetArtifactReader(paths)
+    config = replace(builder.config, horizons=(schema.horizon,), feature_columns=schema.selected_features)
+    from dataclasses import asdict
+    identity = fingerprint(asdict(config))
+    code = builder._implementation_fingerprint()
+    assert reader.reusable(schema, configuration_fingerprint="0" * 64, code_version=code) is None
+    assert reader.reusable(schema, configuration_fingerprint=identity, code_version="other") is None
+    changed = replace(schema, selected_features=tuple(reversed(schema.selected_features)))
+    if changed.selected_features != schema.selected_features:
+        assert reader.reusable(changed, configuration_fingerprint=identity, code_version=code) is None
+    reference, manifest = reader.reusable(schema, configuration_fingerprint=identity, code_version=code)
+    assert reference in result.artifacts.values()
+    payload = manifest.partitions[0].resolve(reference.resolve(paths.data_dir).parent)
+    if corrupt == "manifest":
+        payload = reference.resolve(paths.data_dir)
+    with payload.open("ab") as stream:
+        stream.write(b"corruption")
+    with pytest.raises(ArtifactContractError):
+        reader.reusable(schema, configuration_fingerprint=identity, code_version=code)
+
+
+def test_legacy_publication_reconstructs_instead_of_early_reuse(tmp_path, monkeypatch):
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2024-01-01", periods=50, freq="D")
+    cross, targets, target_reference = _publish_market(paths, dates)
+    _, references = _publish_all_selection_schemas(paths, dates, cross, targets, target_reference)
+    builder = SupervisedWalkForwardDatasetBuilder(paths, config=DatasetBuilderConfig(horizons=(2,)))
+    original_write = builder.writer.write
+    def legacy_write(*args, **kwargs):
+        kwargs.pop("build_reports")
+        return original_write(*args, **kwargs)
+    monkeypatch.setattr(builder.writer, "write", legacy_write)
+    builder.build_all(references)
+    calls = []
+    original_validate = builder._validate_training_fit
+    def validate(*args, **kwargs):
+        calls.append(1)
+        return original_validate(*args, **kwargs)
+    monkeypatch.setattr(builder, "_validate_training_fit", validate)
+    monkeypatch.setattr(builder.writer, "write", original_write)
+    builder.build_all(references)
+    assert len(calls) == 6
+    calls.clear()
+    builder.build_all(references)
+    assert not calls
 
 
 def test_builder_rejects_incomplete_target_coverage(tmp_path) -> None:
