@@ -1,6 +1,7 @@
 """Leakage-safe Stage A binary-classifier and calibration training."""
 
 from __future__ import annotations
+from ..progress import phase
 
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -106,6 +107,7 @@ class BinaryClassifierTrainer:
                 else self.config.estimator_parameters()
             ),
         )
+        phase("fitting classification estimator")
         adapter.fit_with_validation(
             dataset.train.X,
             train_target,
@@ -113,11 +115,13 @@ class BinaryClassifierTrainer:
             y_validation=validation_target,
             sample_weight=training_weight,
         )
+        phase("predicting raw validation/test probabilities")
         raw_validation = adapter.predict_probability(dataset.validation.X)
         raw_test = adapter.predict_probability(dataset.test.X)
         assert adapter.last_fit_report is not None
         validation_fingerprint = adapter.last_fit_report.validation_fingerprint
         assert validation_fingerprint is not None
+        phase("fitting temporal isotonic calibrator")
         calibrator = IsotonicCalibrationModel.fit(
             raw_validation,
             validation_target,
@@ -126,6 +130,7 @@ class BinaryClassifierTrainer:
             config=self.config.calibration,
         )
         model = CalibratedBinaryClassifier(adapter=adapter, calibrator=calibrator)
+        phase("predicting calibrated probabilities and evaluating metrics")
         calibrated_validation = calibrator.predict(raw_validation)
         calibrated_test = calibrator.predict(raw_test)
         raw_validation_metrics = self._metrics(validation_target, raw_validation)
@@ -148,6 +153,7 @@ class BinaryClassifierTrainer:
             calibrated_test,
         ):
             raise ModelTrainingError("Calibrated inference is not reproducible.")
+        phase("publishing classification model artifact")
         artifact = self.artifact_writer.write(
             adapter,
             specification,
@@ -173,6 +179,7 @@ class BinaryClassifierTrainer:
         )
         prediction_reference = None
         if self.prediction_engine is not None:
+            phase("publishing validation/test prediction artifact")
             prediction_reference = self.prediction_engine.publish_classifier(
                 specification,
                 value,

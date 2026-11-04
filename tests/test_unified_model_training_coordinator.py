@@ -353,6 +353,8 @@ class _BarrierRankingTrainer(_Trainer):
 
 
 def test_parallel_execution_preserves_stage_a_to_stage_b_barrier(tmp_path) -> None:
+    from types import SimpleNamespace
+    from src.utils.progress import ProgressStatus
     config = ModelTrainingConfig(max_workers=2)
     target_config = TargetConfig(horizons=(5,))
     plan = _plan(config, target_config)
@@ -360,16 +362,81 @@ def test_parallel_execution_preserves_stage_a_to_stage_b_barrier(tmp_path) -> No
     classifier = _Trainer(ModelFamily.CLASSIFICATION)
     ranking = _BarrierRankingTrainer((quantile, classifier))
 
-    run = _coordinator(
+    coordinator = _coordinator(
         tmp_path,
         config,
         target_config,
         _Reader(),
         (quantile, classifier, ranking),
-    ).run(plan, code_version="test-v1")
+    )
+    events = []
+    coordinator.progress = SimpleNamespace(report=events.append)
+    run = coordinator.run(plan, code_version="test-v1")
 
     assert len(run.references) == 6
     assert len(ranking.calls) == 1
+    assert events[-1].status is ProgressStatus.COMPLETED
+    assert events[-1].completed == events[-1].total == 6
+    counts = [event.completed for event in events if event.task_id == 'models']
+    assert counts == sorted(counts)
+    assert len({event.run_id for event in events}) == 1
+    assert {event.target for event in events if event.target} == {s.key.target_name for s in plan.specifications}
+    rank_start = next(i for i,event in enumerate(events) if event.operation == 'Stage B ranking')
+    assert sum(event.operation == 'model and predictions published; lineage verified'
+               for event in events[:rank_start]) == 5
+
+
+def test_progress_does_not_change_run_identity(tmp_path) -> None:
+    from src.utils.progress import ProgressStatus
+    config = ModelTrainingConfig()
+    target_config = TargetConfig(horizons=(5,))
+    plan = _plan(config,target_config)
+    trainers = tuple(_Trainer(f) for f in (ModelFamily.QUANTILE, ModelFamily.CLASSIFICATION, ModelFamily.RANKING))
+    coordinator = _coordinator(tmp_path,config,target_config,_Reader(),trainers)
+    silent = coordinator.run(plan,code_version='test-v1')
+    events = []
+    coordinator.progress = SimpleNamespace(report=events.append)
+    observed = coordinator.run(plan,code_version='test-v1')
+    assert observed == silent
+    assert events[-1].status is ProgressStatus.COMPLETED
+    assert events[-1].completed == events[-1].total == 6
+    first = events[-1].run_id
+    coordinator.run(plan,code_version='test-v1')
+    assert events[-1].run_id != first
+
+
+@pytest.mark.parametrize('cancel', [False,True])
+def test_progress_failure_and_cancellation(tmp_path, monkeypatch, cancel):
+    from src.utils.progress import ProgressStatus
+    config = ModelTrainingConfig()
+    target_config = TargetConfig(horizons=(5,))
+    trainers = tuple(_Trainer(f) for f in (ModelFamily.QUANTILE, ModelFamily.CLASSIFICATION, ModelFamily.RANKING))
+    reader = _Reader()
+    events = []
+    coordinator = _coordinator(tmp_path,config,target_config,reader,trainers)
+    coordinator.progress = SimpleNamespace(report=events.append)
+    def fail(*args):
+        raise KeyboardInterrupt() if cancel else OSError('dataset unavailable')
+    monkeypatch.setattr(reader,'read',fail)
+    with pytest.raises(KeyboardInterrupt if cancel else ModelTrainingError):
+        coordinator.run(_plan(config,target_config),code_version='test-v1')
+    assert events[-1].completed == 0
+    assert events[-1].status is (ProgressStatus.CANCELLED if cancel else ProgressStatus.FAILED)
+    assert any(e.target and e.status in (ProgressStatus.CANCELLED,ProgressStatus.FAILED) for e in events)
+
+
+def test_progress_missing_prediction_not_counted(tmp_path):
+    from src.utils.progress import ProgressStatus
+    config = ModelTrainingConfig()
+    target_config = TargetConfig(horizons=(5,))
+    trainers = (_Trainer(ModelFamily.QUANTILE,emit_predictions=False),
+                _Trainer(ModelFamily.CLASSIFICATION),_Trainer(ModelFamily.RANKING))
+    coordinator = _coordinator(tmp_path,config,target_config,_Reader(),trainers)
+    events = []
+    coordinator.progress = SimpleNamespace(report=events.append)
+    with pytest.raises(ModelTrainingError):
+        coordinator.run(_plan(config,target_config),code_version='test-v1')
+    assert events[-1].completed == 0 and events[-1].status is ProgressStatus.FAILED
 
 
 def test_coordinator_requires_complete_held_out_prediction_policy(tmp_path) -> None:

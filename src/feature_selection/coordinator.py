@@ -11,6 +11,8 @@ from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
 from src.targets import PartitionedTargetDatasetReader, TargetDatasetReference, TargetNameSchema
 from src.validation import WalkForwardPlan
+from src.utils.progress import NullProgressReporter, ProgressReporter
+from .progress import operation, reported_run, set_total
 
 from .supervised_coordinator import (
     SupervisedFeatureSelectionCoordinator,
@@ -51,10 +53,14 @@ class TwoStageFeatureSelectionCoordinator:
         unsupervised: UnsupervisedFeatureSelectionCoordinator | None = None,
         supervised: SupervisedFeatureSelectionCoordinator | None = None,
         target_reader: PartitionedTargetDatasetReader | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be a Paths instance.")
         self.paths = paths
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         self.unsupervised = unsupervised or UnsupervisedFeatureSelectionCoordinator(paths)
         self.supervised = supervised or SupervisedFeatureSelectionCoordinator(paths)
         self.target_reader = target_reader or self.supervised.target_reader
@@ -66,6 +72,7 @@ class TwoStageFeatureSelectionCoordinator:
         if any(root != paths.data_dir for root in roots):
             raise ValueError("All coordinators must share the configured data root.")
 
+    @reported_run
     def run(
         self,
         *,
@@ -86,7 +93,9 @@ class TwoStageFeatureSelectionCoordinator:
         resolved_target = target_reference or self.target_reader.latest_reference(
             self.supervised.config.target_dataset_name
         )
+        operation("reading target artifact")
         target_set = self.target_reader.read_reference(resolved_target)
+        operation("verifying feature artifact")
         panel = self.unsupervised.feature_reader.open_verified(resolved_feature)
         schema = TargetNameSchema(target_set.config)
         names = (
@@ -100,6 +109,7 @@ class TwoStageFeatureSelectionCoordinator:
         if unknown:
             raise ValueError(f"Unsupported target names: {unknown}.")
 
+        set_total(sum(len(plan.folds) for plan in normalized_plans) * len(names))
         candidate_results: dict[str, UnsupervisedSelectionResult] = {}
         supervised_results: dict[SelectionKey, SupervisedSelectionResult] = {}
         for plan in sorted(normalized_plans, key=lambda value: value.horizon):
@@ -118,6 +128,7 @@ class TwoStageFeatureSelectionCoordinator:
                 candidate_reference = candidate_results[
                     training_key
                 ].write_result.schema.reference
+                operation(f"preparing supervised training data: horizon={fold.horizon}, fold={fold.fold_id}")
                 prepared = self.supervised.prepare(
                     fold=fold,
                     candidate_reference=candidate_reference,

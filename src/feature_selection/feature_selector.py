@@ -8,6 +8,7 @@ selectors are executed.
 """
 
 from __future__ import annotations
+from .progress import operation
 
 import importlib
 import logging
@@ -647,6 +648,7 @@ class FeatureSelectionPipeline:
             candidate_columns = data.columns[active]
             if candidate_columns.empty:
                 raise ValueError("Feature selection removed every input feature.")
+            operation(f"supervised: {selector.selector_key}")
             candidate_data = data.loc[:, candidate_columns]
             selector_target: Any = target
             if ranking_target is not None and isinstance(

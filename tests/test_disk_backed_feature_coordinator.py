@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
+from types import SimpleNamespace
+from src.utils.progress import ProgressStatus, NullProgressReporter
 
 from config.constants import (
     CLOSE,
@@ -93,9 +96,11 @@ def _publish_processed(paths: Paths) -> None:
 def test_coordinator_discovers_processed_data_and_publishes_features(tmp_path) -> None:
     paths = Paths(project_root=tmp_path)
     _publish_processed(paths)
+    events = []
     coordinator = DiskBackedFeatureCoordinator(
         (_DiskTestFeature,),
         paths=paths,
+        progress=SimpleNamespace(report=events.append),
         config=DiskFeatureCoordinatorConfig(max_workers=2),
     )
 
@@ -103,6 +108,18 @@ def test_coordinator_discovers_processed_data_and_publishes_features(tmp_path) -
 
     assert tuple(result.artifacts) == ("A", "B", "C")
     assert result.report.success
+    assert events[-1].status is ProgressStatus.COMPLETED
+    assert events[-1].completed == events[-1].total == 3
+    assert len({e.run_id for e in events}) == 1
+    counts = [e.completed for e in events if e.task_id == 'publication']
+    assert counts == sorted(counts)
+    for symbol in ('A','B','C'):
+        local = [e for e in events if e.symbol == symbol]
+        assert any(e.operation == 'running generator: DiskTestFeature' for e in local)
+        assert any(e.operation == 'finished generator: DiskTestFeature' and e.completed == e.total == 1 for e in local)
+        computed = next(i for i,e in enumerate(events) if e.symbol == symbol and e.operation == 'features computed; awaiting publication')
+        published = next(i for i,e in enumerate(events) if e.symbol == symbol and e.operation == 'per-symbol artifact published')
+        assert computed < published
     assert result.report.rows == 12
     assert result.report.generated_features == 3
     assert all(not hasattr(value, "dataframe") for value in result.symbols)
@@ -126,8 +143,56 @@ def test_second_coordinator_run_reuses_feature_artifacts(tmp_path) -> None:
     )
 
     first = coordinator.run()
+    events = []
+    coordinator.progress = SimpleNamespace(report=events.append)
     second = coordinator.run()
 
     assert first.report.artifacts_reused == 0
     assert second.report.artifacts_reused == 3
     assert second.artifacts == first.artifacts
+    assert sum(e.status is ProgressStatus.REUSED for e in events) == 3
+    assert events[-1].message == 'Verified reused artifacts: 3'
+
+
+@pytest.mark.parametrize('policy', ['raise','skip'])
+def test_generation_failure_never_reports_success(tmp_path, policy):
+    from src.features.disk_coordinator import DiskFeatureGenerationError
+    paths = Paths(project_root=tmp_path)
+    _publish_processed(paths)
+    events = []
+    def context(symbol):
+        if symbol == 'B':
+            raise ValueError('invalid context')
+        return FeatureContext()
+    coordinator = DiskBackedFeatureCoordinator(
+        (_DiskTestFeature,), paths=paths, context_factory=context,
+        config=DiskFeatureCoordinatorConfig(max_workers=2,error_policy=policy),
+        progress=SimpleNamespace(report=events.append))
+    if policy == 'raise':
+        with pytest.raises(DiskFeatureGenerationError):
+            coordinator.run()
+    else:
+        result = coordinator.run()
+        assert not result.report.success and result.run_reference is None
+        assert len(result.artifacts) == 2
+    assert events[-1].status is ProgressStatus.FAILED
+    assert events[-1].completed == (0 if policy == 'raise' else 2)
+    assert any(e.symbol == 'B' and e.status is ProgressStatus.FAILED for e in events)
+
+
+@pytest.mark.parametrize('error,status', [(OSError('disk full'),ProgressStatus.FAILED),
+                                        (KeyboardInterrupt(),ProgressStatus.CANCELLED)])
+def test_publication_failure_preserves_count_and_exception(tmp_path, monkeypatch, error, status):
+    paths = Paths(project_root=tmp_path)
+    _publish_processed(paths)
+    events = []
+    coordinator = DiskBackedFeatureCoordinator((_DiskTestFeature,),paths=paths,
+                    progress=SimpleNamespace(report=events.append))
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(coordinator.feature_writer,'write',fail)
+    with pytest.raises(type(error)) as caught:
+        coordinator.run()
+    assert caught.value is error
+    assert events[-1].status is status
+    assert events[-1].completed == 0

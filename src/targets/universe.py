@@ -1,6 +1,8 @@
 """Bounded parallel target generation for a complete stock universe."""
 
 from __future__ import annotations
+from contextvars import copy_context
+from .progress import symbol_scope
 
 import logging
 import os
@@ -244,7 +246,7 @@ class UniverseTargetPipeline:
                 thread_name_prefix="stock-targets",
             ) as executor:
                 futures: dict[Future[_SymbolTargetOutcome], str] = {
-                    executor.submit(self._generate_symbol, symbol, value): symbol
+                    executor.submit(copy_context().run, self._generate_symbol, symbol, value): symbol
                     for symbol, value in items
                 }
                 for future in as_completed(futures):
@@ -311,6 +313,7 @@ class UniverseTargetPipeline:
         """Pipeline-compatible alias for :meth:`generate_with_report`."""
         return self.generate_with_report(universe)
 
+    @symbol_scope
     def _generate_symbol(
         self,
         symbol: str,

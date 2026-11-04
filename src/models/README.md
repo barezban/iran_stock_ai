@@ -32,3 +32,40 @@ lineage; outputs are lightweight model/prediction references and reports.
 Use `UnifiedModelTrainingCoordinator` with a `ModelTrainingConfig` and explicit
 dataset catalog. The family packages expose lower-level trainers for focused
 use. Do not import refit or registry services through `src.models`.
+
+## Training progress
+
+```python
+from src.utils.progress import NotebookProgressReporter
+
+trainer = UnifiedModelTrainingCoordinator(
+    config=config, target_config=target_config, paths=paths,
+    progress=NotebookProgressReporter(rich=False, min_interval_seconds=1.0),
+)
+run = trainer.run(plan, code_version=code_version)
+```
+
+Reporting is optional and silent by default. Use `rich=True` for an updating
+notebook display, or `LoggingProgressReporter` for application logs. Run IDs and
+reporters are not part of training configuration or artifact identity.
+
+The overall counter measures completed **model/prediction pairs**, not boosting
+iterations. A joint Q10/Q50/Q90 estimator counts as one model. The counter advances
+only after the family trainer returns both artifacts and the coordinator verifies
+their lineage. Complete coverage is checked before final success. Partial model
+publication followed by prediction failure does not count as a completed pair.
+
+Events identify target, horizon, fold and model family. Phases include dataset
+loading, optional temporal search (trial and inner-fold starts), estimator fitting,
+raw prediction, isotonic calibration for classifiers, evaluation, model publication,
+prediction publication and final lineage verification. Stage A finishes before
+Stage B starts. Thread workers receive independent context while sharing serialized
+completion counters; reporting does not change scheduling or reproducible seeds.
+
+Opaque XGBoost fits report their active operation, not fabricated round percentages
+or ETA. Search counters describe attempted trials and inner-fold boundaries, not
+successful candidates or equivalent wall-clock effort. Elapsed time updates on
+events, not a background timer. Reporting errors warn once without stopping work.
+Failures and keyboard interruption retain existing exception semantics and emit
+FAILED/CANCELLED status. No resume or automatic model reuse is introduced.
+Lower-level trainers remain silent outside a unified-coordinator run context.

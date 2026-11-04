@@ -461,8 +461,11 @@ def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
     monkeypatch.setattr(VerifiedFeaturePanel, "read_feature_set", tracked_feature_read)
     monkeypatch.setattr(supervised.target_reader, "read_reference", tracked_target_read)
 
+    events = []
+    progress = SimpleNamespace(report=events.append)
     result = TwoStageFeatureSelectionCoordinator(
         paths,
+        progress=progress,
         unsupervised=unsupervised,
         supervised=supervised,
         target_reader=supervised.target_reader,
@@ -488,6 +491,19 @@ def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
     assert len(worker_ids) == 3
     assert feature_reads == 1
     assert target_reads == 1
+    from src.utils.progress import ProgressStatus
+    overall = [event for event in events if event.task_id == "schemas"]
+    assert overall[-1].status is ProgressStatus.COMPLETED
+    assert overall[-1].completed == overall[-1].total == 3
+    assert [e.completed for e in overall] == sorted(e.completed for e in overall)
+    assert len({e.run_id for e in events}) == 1
+    for target in result.supervised:
+        target_events = [e for e in events if e.target == target[0]]
+        operations = [e.operation for e in target_events]
+        for method in ("mutual_information", "xgboost", "shap", "ensemble"):
+            assert f"supervised: {method}" in operations
+        assert operations.index("persisting supervised schema") < operations.index("schema published")
+        assert target_events[-1].status is ProgressStatus.COMPLETED
 
 
 def test_controlled_parallelism_defaults_to_three_targets_and_two_tree_threads(

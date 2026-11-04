@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
+from .progress import operation, reported_schema
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -389,6 +391,7 @@ class SupervisedFeatureSelectionCoordinator:
             ) as executor:
                 futures: dict[str, Future[SupervisedSelectionResult]] = {
                     name: executor.submit(
+                        copy_context().run,
                         self._fit_prepared,
                         prepared,
                         target_name=name,
@@ -404,6 +407,7 @@ class SupervisedFeatureSelectionCoordinator:
         self.last_report = results[names[-1]].report
         return results
 
+    @reported_schema("supervised")
     def _fit_prepared(
         self,
         prepared: PreparedFoldSelectionData,
@@ -519,6 +523,7 @@ class SupervisedFeatureSelectionCoordinator:
         )
         decision = pipeline.get_result()
         name = selection_name or f"{target_name}_h{fold.horizon}_fold{fold.fold_id}"
+        operation("persisting supervised schema")
         written = self.selection_writer.write_pipeline(
             pipeline,
             candidate_reference=prepared.candidate_reference,

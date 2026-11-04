@@ -16,6 +16,7 @@ from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
 from src.core.provenance import configuration_fingerprint
 from src.core.exceptions import DatasetBuildError
+from src.utils.progress import NullProgressReporter, ProgressReporter, ProgressStatus
 from src.features.cross_sectional_artifact import CrossSectionalArtifactReader, VerifiedFeaturePanel
 from src.feature_selection.sampling import DeterministicTrainingSampler, SelectionSamplingConfig
 from src.feature_selection import (
@@ -40,6 +41,7 @@ from src.validation import (
 from .leakage import LeakageAuditReport, LeakageGuard
 from .model_artifact import ModelDatasetArtifactWriter
 from .model_contracts import ModelDatasetKey
+from .progress import DatasetBuildProgress
 from .model_materializer import (
     TargetFoldDatasetMaterializer,
     TargetFoldMaterializationReport,
@@ -107,10 +109,14 @@ class SupervisedWalkForwardDatasetBuilder:
         feature_reader: CrossSectionalArtifactReader | None = None,
         target_reader: PartitionedTargetDatasetReader | None = None,
         writer: ModelDatasetArtifactWriter | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be Paths.")
         self.paths = paths
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         self.config = config or DatasetBuilderConfig()
         self.selection_reader = selection_reader or SupervisedSelectionArtifactReader(paths)
         self.candidate_reader = candidate_reader or UnsupervisedSelectionArtifactReader(paths)
@@ -132,15 +138,38 @@ class SupervisedWalkForwardDatasetBuilder:
         selection_references: Sequence[ArtifactReference] | None = None,
     ) -> SupervisedDatasetBuildResult:
         """Build and persist every target, horizon, and fold represented by schemas."""
+        progress = DatasetBuildProgress(self.progress)
+        progress.overall(ProgressStatus.STARTED)
+        try:
+            result = self._build_all(selection_references, progress=progress)
+            progress.finish()
+            return result
+        except BaseException as error:
+            progress.fail(error)
+            raise
+
+    def _build_all(
+        self,
+        selection_references: Sequence[ArtifactReference] | None,
+        *,
+        progress: DatasetBuildProgress,
+    ) -> SupervisedDatasetBuildResult:
+        """Execute a build with isolated, non-persisted progress state."""
+        progress.phase("reading supervised selection schemas")
         references = (
             self.selection_reader.latest_all()
             if selection_references is None
             else tuple(selection_references)
         )
         schemas = self._read_schemas(references)
+        progress.plan(len(schemas))
+        progress.phase("validating input lineage")
         feature_reference, target_reference = self._validate_lineage(schemas)
+        progress.phase("reading target artifact")
         targets = self.target_reader.read_reference(target_reference)
+        progress.phase("validating target/horizon/fold coverage")
         self._validate_coverage(schemas, TargetNameSchema(targets.config))
+        progress.phase("verifying feature artifact")
         panel = self.feature_reader.open_verified(feature_reference)
         artifacts: dict[ModelDatasetKey, ArtifactReference] = {}
         reports: list[ModelDatasetBuildReport] = []
@@ -152,6 +181,7 @@ class SupervisedWalkForwardDatasetBuilder:
             key=lambda value: (value.target_name, value.horizon, value.fold_id),
         ):
             key = ModelDatasetKey(schema.target_name, schema.horizon, schema.fold_id)
+            progress.start_dataset(key)
             self._validate_training_fit(schema, panel, targets)
             fold = schema.fold
             dates = fold.train_dates.union(fold.validation_dates).union(fold.test_dates)
@@ -160,16 +190,20 @@ class SupervisedWalkForwardDatasetBuilder:
                 horizons=(schema.horizon,),
                 feature_columns=schema.selected_features,
             )
-            joined = FeatureTargetJoiner(local_config).join_with_report(
-                panel.read_feature_set(dates, schema.selected_features), targets, dates=dates
-            )
+            progress.phase("reading selected features for train/validation/test")
+            features = panel.read_feature_set(dates, schema.selected_features)
+            progress.phase("joining selected features and targets")
+            joined = FeatureTargetJoiner(local_config).join_with_report(features, targets, dates=dates)
+            del features
             if schema.fold.data_fingerprint != schema.training_provenance.metadata.get(
                 "fold_fingerprint"
             ):
                 raise DatasetBuildError("Selection fold fingerprint is disconnected.")
+            progress.phase("checking leakage and purging overlapping labels")
             leakage = LeakageGuard(local_config).apply_with_report(
                 joined.observations, schema.fold
             )
+            progress.phase("materializing train/validation/test matrices and ranking groups")
             materialized = TargetFoldDatasetMaterializer(
                 local_config
             ).materialize_with_report(
@@ -178,6 +212,7 @@ class SupervisedWalkForwardDatasetBuilder:
                 selected_features=schema.selected_features,
                 selection_reference=schema.reference,
             )
+            progress.phase("publishing dataset artifact")
             written = self.writer.write(
                 materialized.dataset,
                 selection_schema=schema,
@@ -197,6 +232,8 @@ class SupervisedWalkForwardDatasetBuilder:
                 )
             )
             del joined, leakage, materialized
+            progress.published(reused=written.reused)
+        progress.finalizing()
         ordered_reports = tuple(sorted(reports, key=lambda value: value.key))
         identity = fingerprint(
             {

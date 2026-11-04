@@ -12,6 +12,8 @@ from config.settings import DEFAULT_SETTINGS, Settings
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.exceptions import ArtifactContractError, TargetGenerationError
 from src.preprocessing import ProcessedDataReader
+from src.utils.progress import NullProgressReporter, ProgressReporter, ProgressStatus
+from .progress import current_progress, phase, reported_run
 
 from .assembly import (
     UniverseAssemblyConfig,
@@ -87,12 +89,16 @@ class DiskBackedTargetUniverseCoordinator:
         processed_reader: ProcessedDataReader | None = None,
         target_writer: PartitionedTargetDatasetWriter | None = None,
         logger: logging.Logger | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be a Paths instance.")
         if not isinstance(settings, Settings):
             raise TypeError("settings must be a Settings instance.")
         self.paths = paths
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         self.settings = settings
         self.target_config = target_config or TargetConfig.from_settings(settings)
         if not isinstance(self.target_config, TargetConfig):
@@ -119,11 +125,13 @@ class DiskBackedTargetUniverseCoordinator:
         self.logger = logger or logging.getLogger(__name__)
         self.last_report: UniverseTargetReport | None = None
 
+    @reported_run
     def run(
         self,
         references: Iterable[ArtifactReference] | None = None,
     ) -> DiskTargetGenerationResult:
         """Generate, grade, persist, and release a processed-symbol universe."""
+        phase("discovering and validating processed inputs")
         sources = self._validate_references(
             self.processed_reader.latest_references()
             if references is None
@@ -136,14 +144,23 @@ class DiskBackedTargetUniverseCoordinator:
             config=self.universe_config,
             logger=self.logger,
         )
+        reporting = current_progress()
+        assert reporting is not None
+        reporting.total = len(sources) * len(self.target_config.horizons)
+        reporting.generation(ProgressStatus.STARTED)
         universe = {}
         for reference in sources:
+            phase("reading processed stocks", task="reading", symbol=reference.name,
+                  completed=len(universe), total=len(sources), unit="stocks")
             loaded = self.processed_reader.read(reference)
             universe[loaded.symbol] = loaded.dataframe
+        phase("processed stocks loaded", task="reading", completed=len(universe),
+              total=len(sources), unit="stocks", status=ProgressStatus.COMPLETED)
         generated = pipeline.generate_with_report(universe)
         target_sets: dict[str, TargetSet] = generated.target_sets
         report = generated.report
         self.last_report = report
+        reporting.generation(ProgressStatus.COMPLETED if report.success else ProgressStatus.FAILED)
         if report.failures and self.universe_config.error_policy == "raise":
             del target_sets, pipeline
             raise DiskTargetGenerationError(report)
@@ -160,9 +177,11 @@ class DiskBackedTargetUniverseCoordinator:
                 allow_partial_universe=self.universe_config.error_policy == "skip"
             ),
         )
+        phase("assembling universe and grading relevance")
         assembled_result = assembler.assemble_with_report(
             UniverseTargetResult(target_sets, report)
         )
+        phase("validating and publishing market target dataset")
         write_result = self.target_writer.write(
             assembled_result.target_set,
             source_references=completed_sources,

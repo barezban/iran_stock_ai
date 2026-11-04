@@ -1,6 +1,8 @@
 """Validated whole-universe assembly and cross-sectional relevance grading."""
 
 from __future__ import annotations
+from .progress import phase
+from src.utils.progress import ProgressStatus
 
 import unicodedata
 from collections.abc import Mapping
@@ -57,7 +59,9 @@ def _calculate_relevance_grades(
         sort=False,
         observed=True,
     )
-    for _, group in grouped:
+    total_groups = grouped.ngroups
+    phase("grading daily relevance groups", task="grading", total=total_groups, unit="date/horizon groups")
+    for number, (key, group) in enumerate(grouped, 1):
         values = group[relevance]
         assigned: np.ndarray
         if len(group) == 1:
@@ -74,6 +78,11 @@ def _calculate_relevance_grades(
                 percentiles.to_numpy() * (config.relevance_grade_count - 1)
             ).astype(np.int64)
         grades.loc[group.index] = assigned
+        if number % 100 == 0 or number == total_groups:
+            phase("grading daily relevance groups", task="grading", horizon=int(key[1]),
+                  completed=number, total=total_groups, unit="date/horizon groups", status=ProgressStatus.RUNNING)
+    phase("daily relevance grades computed", task="grading", completed=total_groups,
+          total=total_groups, unit="date/horizon groups", status=ProgressStatus.COMPLETED)
     return grades, singleton_groups, constant_groups
 
 

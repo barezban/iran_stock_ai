@@ -1,6 +1,7 @@
 """Leakage-safe training pipeline for Stage A joint quantile models."""
 
 from __future__ import annotations
+from ..progress import phase
 
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -92,6 +93,7 @@ class JointQuantileModelTrainer:
             ),
             crossing_policy=self.config.crossing_policy,
         )
+        phase("fitting quantile estimator")
         adapter.fit_with_validation(
             fold_dataset.train.X,
             self._target(fold_dataset.train.y, "training"),
@@ -99,6 +101,7 @@ class JointQuantileModelTrainer:
             y_validation=self._target(fold_dataset.validation.y, "validation"),
             sample_weight=fold_dataset.train.sample_weight,
         )
+        phase("predicting validation/test quantiles and evaluating metrics")
         validation_prediction = adapter.predict_quantiles(fold_dataset.validation.X)
         test_prediction = adapter.predict_quantiles(fold_dataset.test.X)
         validation_metrics = self._metrics(
@@ -109,6 +112,7 @@ class JointQuantileModelTrainer:
             self._target(fold_dataset.test.y, "test"),
             test_prediction,
         )
+        phase("publishing quantile model artifact")
         artifact = self.artifact_writer.write(
             adapter,
             specification,
@@ -125,6 +129,7 @@ class JointQuantileModelTrainer:
         )
         prediction_reference = None
         if self.prediction_engine is not None:
+            phase("publishing validation/test prediction artifact")
             prediction_reference = self.prediction_engine.publish_quantiles(
                 specification,
                 value,

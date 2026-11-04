@@ -1,6 +1,7 @@
 """Leakage-safe inner temporal hyperparameter search for all model families."""
 
 from __future__ import annotations
+from ..progress import phase
 
 from dataclasses import replace
 
@@ -196,6 +197,8 @@ class TemporalHyperparameterSearch:
         trials: list[HyperparameterTrial] = []
         failures: list[HyperparameterTrialFailure] = []
         for trial_id, parameters in enumerate(candidates):
+            phase(f"temporal search trial {trial_id + 1}/{len(candidates)}",
+                  completed=trial_id, total=len(candidates), unit="attempted trials")
             try:
                 scores = self._evaluate(
                     specification,
@@ -239,6 +242,7 @@ class TemporalHyperparameterSearch:
         failures: list[HyperparameterTrialFailure] = []
 
         def objective(optuna_trial: object) -> float:
+            phase(f"Optuna temporal search trial {optuna_trial.number + 1}")
             parameters = {
                 name: optuna_trial.suggest_categorical(name, list(values))
                 for name, values in self.search_config.parameter_grid.items()
@@ -296,7 +300,9 @@ class TemporalHyperparameterSearch:
             raise TypeError("outer_train must be DatasetSplit.")
         parameters = self._estimator_parameters(family_config, overrides)
         scores: list[float] = []
-        for fold in folds:
+        for fold_number, fold in enumerate(folds, 1):
+            phase(f"temporal search inner fold {fold_number}/{len(folds)}",
+                  completed=fold_number-1, total=len(folds), unit="inner folds")
             train_mask = outer_train.dates.isin(fold.train_dates)
             validation_mask = outer_train.dates.isin(fold.validation_dates)
             X_train = outer_train.X.loc[train_mask]

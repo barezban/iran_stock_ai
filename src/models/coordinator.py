@@ -1,6 +1,9 @@
 """Unified, coverage-complete orchestration for Stage A and Stage B training."""
 
 from __future__ import annotations
+from contextvars import copy_context
+from src.utils.progress import NullProgressReporter, ProgressReporter
+from .progress import phase, plan_total, reported_run, reported_model
 
 import logging
 import os
@@ -234,7 +237,11 @@ class UnifiedModelTrainingCoordinator:
         classifier_trainer: _ModelTrainer | None = None,
         ranking_trainer: _ModelTrainer | None = None,
         searcher: TemporalHyperparameterSearch | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         self.target_config = target_config or TargetConfig()
         if not isinstance(self.target_config, TargetConfig):
             raise TypeError("target_config must be TargetConfig.")
@@ -295,6 +302,7 @@ class UnifiedModelTrainingCoordinator:
         ):
             raise TypeError("searcher must provide temporal search methods.")
 
+    @reported_run
     def run(
         self,
         plan: ModelTrainingPlan,
@@ -307,6 +315,7 @@ class UnifiedModelTrainingCoordinator:
         if not isinstance(code_version, str) or not code_version.strip():
             raise ValueError("code_version cannot be blank.")
         self._validate_complete_plan(plan)
+        plan_total(len(plan.specifications))
         ordered = tuple(
             sorted(plan.specifications, key=lambda value: _execution_key(value.key))
         )
@@ -319,6 +328,7 @@ class UnifiedModelTrainingCoordinator:
         )
         positions = {value.key: index for index, value in enumerate(ordered, start=1)}
         for stage_specifications in (stage_a, stage_b):
+            phase("Stage A forecasting" if stage_specifications is stage_a else "Stage B ranking")
             outputs.extend(
                 self._execute_stage(
                     stage_specifications,
@@ -369,6 +379,7 @@ class UnifiedModelTrainingCoordinator:
         ) as executor:
             futures = tuple(
                 executor.submit(
+                    copy_context().run,
                     self._execute_specification,
                     specification,
                     position=positions[specification.key],
@@ -380,6 +391,7 @@ class UnifiedModelTrainingCoordinator:
             # Resolve in plan order, irrespective of completion order.
             return tuple(future.result() for future in futures)
 
+    @reported_model
     def _execute_specification(
         self,
         specification: ModelTrainingSpec,
@@ -398,8 +410,10 @@ class UnifiedModelTrainingCoordinator:
         result: _TrainingResult | None = None
         search_result: TemporalSearchResult | None = None
         try:
+            phase("reading and validating model dataset")
             dataset = self.dataset_reader.read(specification.dataset_reference)
             if self.config.hyperparameter_search.enabled:
+                phase("inner temporal hyperparameter search")
                 search_result = self.searcher.search(specification, dataset)
                 parameters = self.searcher.selected_estimator_parameters(
                     specification,
@@ -407,6 +421,7 @@ class UnifiedModelTrainingCoordinator:
                 )
             else:
                 parameters = self._family_parameters(specification.key.family)
+            phase("training family model")
             result = self._trainer(specification.key.family).train(
                 specification,
                 code_version=code_version,
@@ -414,6 +429,7 @@ class UnifiedModelTrainingCoordinator:
                 estimator_parameters=parameters,
                 search_result=search_result,
             )
+            phase("verifying model/prediction lineage")
             return self._lightweight_reference(
                 specification,
                 result,

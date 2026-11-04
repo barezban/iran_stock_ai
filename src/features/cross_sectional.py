@@ -50,6 +50,7 @@ Planned iterations
 """
 
 from __future__ import annotations
+from .progress import phase
 
 from dataclasses import dataclass, fields
 from typing import Literal, Sequence
@@ -1189,32 +1190,41 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         
         data = self.prepare_frame(df, context)
 
+        phase("building cross-sectional shared inputs")
         cache = self._build_cache(data)
 
         #######################################################################
         # Future iterations
         #######################################################################
 
+        phase("cross-sectional family: return and momentum", completed=0, total=7, unit="families")
         data = self._return_momentum_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
         
+        phase("cross-sectional family: volume and liquidity", completed=1, total=7, unit="families")
         data = self._volume_liquidity_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
         
+        phase("cross-sectional family: volatility and risk", completed=2, total=7, unit="families")
         data = self._volatility_risk_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
         
+        phase("cross-sectional family: technical strength", completed=3, total=7, unit="families")
         data = self._technical_strength_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
         
+        phase("cross-sectional family: sector relative", completed=4, total=7, unit="families")
         data = self._sector_relative_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
         
+        phase("cross-sectional family: composites", completed=5, total=7, unit="families")
         data = self._composite_features(data, cache)
         data = self.flush_feature_batch(data, continue_batch=True)
         
+        phase("cross-sectional family: intelligence", completed=6, total=7, unit="families")
         data = self._cross_sectional_intelligence(data, cache)
 
+        phase("cross-sectional families computed; finalizing features", completed=7, total=7, unit="families")
         data = self.finalize_frame(data, source_columns)
         if self._config.fillna:
             data = self._sanitize(data, self.generated_features)

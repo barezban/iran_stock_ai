@@ -1,6 +1,7 @@
 """Leakage-safe Stage B rank:ndcg training pipeline."""
 
 from __future__ import annotations
+from ..progress import phase
 
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -98,6 +99,7 @@ class NDCGRankingModelTrainer:
                 else self.config.estimator_parameters()
             ),
         )
+        phase("fitting ranking estimator")
         adapter.fit_with_groups(
             dataset.train.X,
             train_target,
@@ -107,6 +109,7 @@ class NDCGRankingModelTrainer:
             validation_qid=groups.validation.row_qid,
             sample_weight=dataset.train.sample_weight,
         )
+        phase("predicting validation/test ranking scores and evaluating metrics")
         validation_score = adapter.predict_score(dataset.validation.X)
         test_score = adapter.predict_score(dataset.test.X)
         validation_metrics = self.evaluator.evaluate(
@@ -119,6 +122,7 @@ class NDCGRankingModelTrainer:
             test_score,
             groups.test,
         )
+        phase("publishing ranking model artifact")
         artifact = self.artifact_writer.write(
             adapter,
             specification,
@@ -136,6 +140,7 @@ class NDCGRankingModelTrainer:
         )
         prediction_reference = None
         if self.prediction_engine is not None:
+            phase("publishing validation/test prediction artifact")
             prediction_reference = self.prediction_engine.publish_ranking(
                 specification,
                 value,

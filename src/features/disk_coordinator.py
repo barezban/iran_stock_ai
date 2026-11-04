@@ -8,6 +8,7 @@ import platform
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import metadata
@@ -24,6 +25,8 @@ from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.provenance import configuration_fingerprint
 from src.core.run_manifest import RunManifestStore, RunReference
 from src.preprocessing import ProcessedDataReader
+from src.utils.progress import NullProgressReporter, ProgressReporter, ProgressStatus
+from .progress import phase, progress, reported_run, symbol_scope
 
 from .artifact_io import FeatureDataWriteResult, FeatureDataWriter
 from .base import BaseFeatureGenerator, FeatureContext, FeatureSet
@@ -167,6 +170,7 @@ class DiskBackedFeatureCoordinator:
         feature_writer: FeatureDataWriter | None = None,
         context_factory: ContextFactory | None = None,
         logger: logging.Logger | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         factories = tuple(generator_factories)
         if not factories or any(not callable(value) for value in factories):
@@ -176,6 +180,9 @@ class DiskBackedFeatureCoordinator:
         if not isinstance(settings, Settings):
             raise TypeError("settings must be a Settings instance.")
         self.generator_factories = factories
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         self.paths = paths
         self.settings = settings
         self.feature_settings = feature_settings or settings.features
@@ -218,6 +225,7 @@ class DiskBackedFeatureCoordinator:
         self.last_report: DiskFeatureGenerationReport | None = None
         del prototypes
 
+    @reported_run("per_symbol_features")
     def run(
         self,
         references: Iterable[ArtifactReference] | None = None,
@@ -225,6 +233,7 @@ class DiskBackedFeatureCoordinator:
         """Load the full universe before processing and publish after it completes."""
         self.last_report = None
         started = perf_counter()
+        phase("discovering processed inputs")
         source_references = tuple(
             self.processed_reader.latest_references()
             if references is None
@@ -232,11 +241,17 @@ class DiskBackedFeatureCoordinator:
         )
         if not source_references:
             raise ValueError("No processed feature inputs were supplied.")
+        reporting = progress()
+        assert reporting is not None
+        reporting.total = len(source_references)
+        reporting.overall(ProgressStatus.STARTED)
         requested: list[str] = []
         outcomes: dict[str, _SymbolOutcome] = {}
         seen: set[str] = set()
         loaded_inputs = {}
         for reference in source_references:
+            phase("reading processed inputs", task="reading", symbol=reference.name,
+                  completed=len(loaded_inputs), total=len(source_references), unit="stocks")
             self._validate_reference(reference)
             normalized = unicodedata.normalize("NFC", reference.name).casefold()
             if normalized in seen:
@@ -248,9 +263,11 @@ class DiskBackedFeatureCoordinator:
                 self.processed_reader.read(reference),
             )
         workers = self.config.worker_count(len(source_references))
+        phase("processed inputs loaded", task="reading", completed=len(loaded_inputs),
+              total=len(source_references), unit="stocks", status=ProgressStatus.COMPLETED)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="universe-stock-features") as executor:
             futures: dict[Future[_SymbolOutcome], str] = {
-                executor.submit(self._generate_symbol, reference, loaded): symbol
+                executor.submit(copy_context().run, self._generate_symbol, reference, loaded): symbol
                 for symbol, (reference, loaded) in loaded_inputs.items()
             }
             for future in as_completed(futures):
@@ -259,6 +276,12 @@ class DiskBackedFeatureCoordinator:
                     outcomes[symbol] = future.result()
                 except Exception as error:
                     outcomes[symbol] = _SymbolOutcome(None, error)
+                phase("stock computations finished (including failures)", task="generation",
+                      completed=len(outcomes), total=len(source_references), unit="stocks",
+                      status=ProgressStatus.RUNNING)
+        phase("stock computations finished", task="generation", completed=len(outcomes),
+              total=len(source_references), unit="stocks",
+              status=ProgressStatus.FAILED if any(o.error for o in outcomes.values()) else ProgressStatus.COMPLETED)
         failures = tuple(
             SymbolFeatureArtifactFailure(
                 symbol=symbol,
@@ -284,6 +307,7 @@ class DiskBackedFeatureCoordinator:
             generated = outcomes[symbol].generated
             if generated is None:
                 continue
+            phase("publishing per-symbol artifact", symbol=symbol, task="writing")
             write_result: FeatureDataWriteResult = self.feature_writer.write(
                 generated.symbol,
                 generated.feature_set,
@@ -300,6 +324,11 @@ class DiskBackedFeatureCoordinator:
                 artifact_reused=write_result.reused,
                 report=generated.report,
             ))
+            reporting.published += 1
+            reporting.reused += int(write_result.reused)
+            phase("per-symbol artifact published", symbol=symbol, task="writing",
+                  status=ProgressStatus.REUSED if write_result.reused else ProgressStatus.COMPLETED)
+            reporting.overall()
         typed_successes = tuple(persisted)
         artifacts = {value.symbol: value.feature_reference for value in typed_successes}
         report = DiskFeatureGenerationReport(
@@ -316,6 +345,7 @@ class DiskBackedFeatureCoordinator:
         )
         run_reference = None
         if report.success:
+            phase("publishing completed feature collection")
             run_reference = RunManifestStore(
                 Path(self.paths.data_dir), Path(self.paths.feature_data_dir) / "runs"
             ).publish_collection(
@@ -336,6 +366,7 @@ class DiskBackedFeatureCoordinator:
         del loaded_inputs, outcomes, persisted
         return result
 
+    @symbol_scope
     def _generate_symbol(self, reference: ArtifactReference, processed: object) -> _SymbolOutcome:
         feature_set = None
         pipeline = None

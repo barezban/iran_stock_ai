@@ -1,6 +1,7 @@
 """Bounded forward-path calculation for realized forecasting targets."""
 
 from __future__ import annotations
+from .progress import phase
 
 import unicodedata
 from dataclasses import dataclass
@@ -71,10 +72,14 @@ class ForwardPathCalculator:
         frame, normalized_symbol = self.resolve_input(data, symbol)
         dates = self.validate_input(frame)
 
-        parts = [
-            self._calculate_horizon(frame, dates, normalized_symbol, horizon)
-            for horizon in self.config.horizons
-        ]
+        parts = []
+        for index, horizon in enumerate(self.config.horizons):
+            phase("forward path: maximum return, pre-peak drawdown, time to peak",
+                  symbol=normalized_symbol, horizon=horizon, completed=index,
+                  total=len(self.config.horizons), unit="forward-path horizons")
+            parts.append(self._calculate_horizon(frame, dates, normalized_symbol, horizon))
+        phase("forward paths computed", symbol=normalized_symbol,
+              completed=len(parts), total=len(self.config.horizons), unit="forward-path horizons")
         result = pd.concat(parts, ignore_index=True)
         result.sort_values(
             [self.schema.date, self.schema.horizon],

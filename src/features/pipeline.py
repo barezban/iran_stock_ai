@@ -1,6 +1,7 @@
 """Core-backed single-stock feature generation and cache orchestration."""
 
 from __future__ import annotations
+from .progress import generator_plan, generator_event
 
 import logging
 from dataclasses import dataclass
@@ -203,6 +204,7 @@ class FeaturePipeline(Pipeline):
     ) -> FeatureSet:
         self.context.cache.pop(VALIDATED_OHLC_FRAME_CACHE_KEY, None)
         generators = tuple(self.registry)
+        generator_plan(len(generators))
         require_ohlc = not generators or any(
             generator._configuration is not None
             and generator.category != "cross_sectional"
@@ -307,6 +309,7 @@ class FeaturePipeline(Pipeline):
             raise
 
     def _fit_stage(self, stage: PipelineStage, data: Any) -> None:
+        generator_event(stage.name)
         generator = self._require_generator(stage)
         if not isinstance(data, pd.DataFrame):
             raise FeatureGenerationError(
@@ -355,6 +358,7 @@ class FeaturePipeline(Pipeline):
             raise FeatureGenerationError(
                 "A feature stage received non-DataFrame input."
             )
+        generator_event(stage.name)
         result = Pipeline._transform_stage(self, stage, data, metadata)
         if metadata.cached:
             result = self._accept_output(
@@ -362,6 +366,7 @@ class FeaturePipeline(Pipeline):
                 data,
                 result,
             )
+        generator_event(stage.name, finished=True, cached=metadata.cached)
         return cast(pd.DataFrame, result)
 
     def _cache_identity(

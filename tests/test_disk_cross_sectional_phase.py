@@ -1,6 +1,8 @@
 """Integration tests for full-panel single-file cross-sectional generation."""
 
 from __future__ import annotations
+from types import SimpleNamespace
+from src.utils.progress import ProgressStatus
 
 import pandas as pd
 import pytest
@@ -151,12 +153,22 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
     if version == "3":
         pq = pytest.importorskip("pyarrow.parquet", exc_type=ImportError)
 
+    events = []
     report = DiskBackedCrossSectionalCoordinator(
         CrossSectionalFeatures(_config()),
         paths=paths,
+        progress=SimpleNamespace(report=events.append),
         config=DiskCrossSectionalConfig(),
         artifact_writer=writer,
     ).run(references)
+
+    assert events[-1].status is ProgressStatus.COMPLETED
+    assert events[-1].completed == events[-1].total == 1
+    families = [e for e in events if e.operation and e.operation.startswith('cross-sectional family:')]
+    assert len(families) == 7
+    assert [e.completed for e in families] == list(range(7))
+    assert any(e.operation == 'assembling and validating full market panel' for e in events)
+    assert any(e.operation == 'publishing cross-sectional artifact' for e in events)
 
     artifact_reader = CrossSectionalArtifactReader(paths)
     partitions = tuple(artifact_reader.iter_partitions(report.output_reference))
@@ -260,6 +272,27 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
         handle.read(columns=())
     with pytest.raises(ArtifactContractError, match="checksum"):
         artifact_reader.open_verified(ref)
+
+@pytest.mark.parametrize('error,status', [(OSError('disk full'),ProgressStatus.FAILED),
+                                        (KeyboardInterrupt(),ProgressStatus.CANCELLED)])
+def test_cross_sectional_publication_failure_progress(tmp_path, monkeypatch, error, status):
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range('2025-01-01', periods=8, freq='D')
+    references = tuple(_persist_symbol(paths, symbol, dates, float(i))
+                       for i, symbol in enumerate(('A','B','C')))
+    events = []
+    coordinator = DiskBackedCrossSectionalCoordinator(CrossSectionalFeatures(_config()),
+        paths=paths, progress=SimpleNamespace(report=events.append))
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(coordinator.artifact_writer, 'write', fail)
+    with pytest.raises(type(error)) as caught:
+        coordinator.run(references)
+    assert caught.value is error
+    assert events[-1].status is status
+    assert events[-1].completed == 0
+    assert not any(e.task_id == 'publication' and e.status is ProgressStatus.COMPLETED for e in events)
+
 
 def test_full_panel_execution_needs_no_partition_overlap_history() -> None:
     generator = CrossSectionalFeatures()

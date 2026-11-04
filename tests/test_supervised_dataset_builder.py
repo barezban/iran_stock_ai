@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 from dataclasses import replace
+from types import SimpleNamespace
+from src.utils.progress import ProgressStatus, NullProgressReporter
 
 from config.constants import (
     CLOSE,
@@ -294,8 +296,10 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     fold, references = _publish_all_selection_schemas(
         paths, dates, cross, targets, target_reference, sample=(version == "3")
     )
+    events = []
     builder = SupervisedWalkForwardDatasetBuilder(
         paths,
+        progress=SimpleNamespace(report=events.append),
         config=DatasetBuilderConfig(
             horizons=(2,), recency_half_life_years=None
         ),
@@ -309,6 +313,23 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     }
     assert set(result.artifacts) == expected_keys
     assert len(result.artifacts) == 6
+    assert events[-1].status is ProgressStatus.COMPLETED
+    assert events[-1].completed == events[-1].total == 6
+    counts = [e.completed for e in events if e.task_id == "datasets"]
+    assert counts == sorted(counts)
+    for key in expected_keys:
+        local = [e for e in events if e.target == key.target_name]
+        operations = [e.operation for e in local]
+        assert operations == [
+            "validating selection training provenance",
+            "reading selected features for train/validation/test",
+            "joining selected features and targets",
+            "checking leakage and purging overlapping labels",
+            "materializing train/validation/test matrices and ranking groups",
+            "publishing dataset artifact",
+            "dataset published and verified",
+        ]
+        assert local[-1].status is ProgressStatus.COMPLETED
     reader = ModelDatasetArtifactReader(paths)
     selection_by_key = {
         ModelDatasetKey(value.target_name, value.horizon, value.fold_id): value
@@ -342,8 +363,17 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
             for attr in ("sample_weight", "ranking_group"):
                 a, b = getattr(new, attr), getattr(old, attr)
                 assert (a is None and b is None) or a.equals(b)
+    first_run_id = events[-1].run_id
+    events.clear()
     discovered = builder.build_all()
     assert discovered.artifacts == result.artifacts
+    assert events[-1].run_id != first_run_id
+    assert sum(e.status is ProgressStatus.REUSED for e in events) == 6
+    assert '6' in events[-1].message
+    builder.progress = NullProgressReporter()
+    silent = builder.build_all(references)
+    assert silent.result_fingerprint == result.result_fingerprint
+    assert silent.artifacts == result.artifacts
     catalog = ModelDatasetInputLoader(paths).inspect_all(result.artifacts)
     training_plan = ModelTargetRouter().route(catalog)
     families = [spec.key.family for spec in training_plan.specifications]
@@ -367,3 +397,27 @@ def test_builder_rejects_incomplete_target_coverage(tmp_path) -> None:
 
     with pytest.raises(DatasetBuildError, match="Incomplete supervised coverage"):
         builder.build_all(references[:-1])
+
+
+def test_writer_failure_reports_active_dataset_without_completion(tmp_path, monkeypatch) -> None:
+    paths = Paths(project_root=tmp_path)
+    dates = pd.date_range("2024-01-01", periods=50, freq="D")
+    cross, targets, target_reference = _publish_market(paths, dates)
+    _, references = _publish_all_selection_schemas(paths, dates, cross, targets, target_reference)
+    events = []
+    builder = SupervisedWalkForwardDatasetBuilder(
+        paths, config=DatasetBuilderConfig(horizons=(2,)),
+        progress=SimpleNamespace(report=events.append))
+
+    def fail_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(builder.writer, 'write', fail_write)
+    with pytest.raises(OSError, match='disk full'):
+        builder.build_all(references)
+    assert events[-1].status is ProgressStatus.FAILED
+    assert events[-1].completed == 0
+    assert events[-2].target is not None
+    assert events[-2].horizon == 2 and events[-2].fold == 0
+    assert any(e.operation == 'publishing dataset artifact' for e in events)
+    assert not any(e.operation == 'dataset published and verified' for e in events)

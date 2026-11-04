@@ -11,6 +11,7 @@ from typing import Any, Self
 import numpy as np
 import pandas as pd
 from src.core.cache import fingerprint
+from .progress import operation
 
 from .feature_selector import (
     BaseFeatureSelector,
@@ -244,6 +245,7 @@ class UnsupervisedFeatureSelectionPipeline:
         result = SelectionResult()
         for selector in self.selectors:
             candidates = data.columns[active]
+            operation(f"unsupervised: {selector.selector_key}")
             if candidates.empty:
                 raise ValueError("Unsupervised selection removed every feature.")
             selector.fit(data.loc[:, candidates])
@@ -289,6 +291,7 @@ class UnsupervisedFeatureSelectionPipeline:
         missing, variances = {}, {}
         index = None
         step = self.config.statistics_block_size
+        operation("full-fold statistics and duplicates", total=len(columns), unit="columns")
         for offset in range(0, len(columns), step):
             names = columns[offset:offset + step]
             block = read(names)
@@ -323,11 +326,14 @@ class UnsupervisedFeatureSelectionPipeline:
                     scores[selector.selector_key].update(selector.feature_scores)
                     reasons[selector.selector_key].update(selector.removal_reasons)
             del block
+            operation("full-fold statistics and duplicates", completed=min(offset + step, len(columns)),
+                      total=len(columns), unit="columns", update=True)
 
         result = SelectionResult()
         active = list(columns)
         for selector in self.selectors:
             key = selector.selector_key
+            operation(f"unsupervised: {key}")
             if key == "correlation":
                 if selector.max_rows is None:
                     selector.fit(read(tuple(active)))

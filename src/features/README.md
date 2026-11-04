@@ -86,3 +86,45 @@ Budget RAM for the uncompressed legacy frame plus conversion buffers. By
 default existing consumers of LATEST continue using the legacy generation.
 Use `--activate` when every consuming kernel supports Parquet. Both original
 and converted generations remain readable by explicit reference.
+
+## Progress reporting for disk-backed generation
+
+Both `DiskBackedFeatureCoordinator` and `DiskBackedCrossSectionalCoordinator`
+accept an optional shared `progress` reporter. The default is silent:
+
+```python
+from src.utils.progress import NotebookProgressReporter
+
+reporter = NotebookProgressReporter(rich=False, min_interval_seconds=1.0)
+per_symbol = DiskBackedFeatureCoordinator(factories, paths=paths, progress=reporter)
+cross_sectional = DiskBackedCrossSectionalCoordinator(generator, paths=paths, progress=reporter)
+```
+
+Use `rich=True` for one updating notebook display, or `LoggingProgressReporter`
+for application logs. Each invocation has an independent run ID. Reporting is
+outside configuration, context identities, feature metadata and cache keys.
+The existing full-universe read/process/write policy and parallelism are unchanged.
+
+Per-symbol generation reports input loading, each active generator and its
+completed-generator count, computed stocks, artifact writes/reuse, and final
+collection publication. Generator cache hits are explicitly marked. Generator
+counts measure operations, not equally expensive individual features. Computed
+stocks and published stocks are separate counters: the publication percentage
+can remain zero while the full universe is being computed. Workers receive
+run-local reporting context explicitly and writes are serialized.
+
+Cross-sectional progress reports per-symbol feature reads, panel assembly,
+seven family operations (including operations whose configured subfeatures may
+be disabled), output finalization and single-artifact publication. A cached
+cross-sectional generator may bypass family computation events entirely; this
+is indicated by the validated generator-cache event. No feature-count total is
+guessed before generation. Stage completion is emitted only after required
+publication succeeds. Under the per-symbol `skip` error policy, partial output
+still ends with FAILED status rather than a misleading successful percentage.
+
+Phase changes are announced before potentially long calls. Elapsed time updates
+on events, not a background heartbeat; there is no fabricated internal progress
+or ETA during an opaque generator, read or write. Reporter transport failures do
+not abort generation. Errors and interruption preserve the original exception.
+This integration does not add resume or alter model/selection behavior. Lower-level
+pipelines and generators remain silent outside a disk coordinator's run context.

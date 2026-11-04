@@ -15,6 +15,8 @@ from config.settings import DEFAULT_SETTINGS, Settings
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
+from src.utils.progress import NullProgressReporter, ProgressReporter, ProgressStatus
+from .progress import phase, progress, reported_run
 
 from .artifact_io import FeatureDataReader
 from .base import FeatureSet
@@ -66,12 +68,16 @@ class DiskBackedCrossSectionalCoordinator:
         feature_reader: FeatureDataReader | None = None,
         artifact_writer: CrossSectionalArtifactWriter | None = None,
         logger: logging.Logger | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be a Paths instance.")
         if not isinstance(settings, Settings):
             raise TypeError("settings must be a Settings instance.")
         self.generator = generator or CrossSectionalFeatures()
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         if not isinstance(self.generator, CrossSectionalFeatures):
             raise TypeError("generator must be CrossSectionalFeatures.")
         self.paths = paths
@@ -98,12 +104,14 @@ class DiskBackedCrossSectionalCoordinator:
         self.code_version = self._implementation_fingerprint()
         self.last_report: DiskCrossSectionalReport | None = None
 
+    @reported_run("cross_sectional_features")
     def run(
         self,
         references: Iterable[ArtifactReference] | None = None,
     ) -> DiskCrossSectionalReport:
         """Read all feature artifacts, process the full panel, then publish it."""
         started = perf_counter()
+        phase("discovering and validating per-symbol inputs")
         sources = self._validate_references(
             self.feature_reader.latest_references()
             if references is None
@@ -115,9 +123,17 @@ class DiskBackedCrossSectionalCoordinator:
             )
 
         universe: dict[str, FeatureSet] = {}
+        reporting = progress()
+        assert reporting is not None
+        reporting.total = 1
+        reporting.overall(ProgressStatus.STARTED)
         for reference in sources:
+            phase("reading per-symbol features", task="reading", symbol=reference.name,
+                  completed=len(universe), total=len(sources), unit="stocks")
             loaded = self.feature_reader.read(reference)
             universe[reference.name] = loaded.feature_set
+        phase("per-symbol features loaded", task="reading", completed=len(universe),
+              total=len(sources), unit="stocks", status=ProgressStatus.COMPLETED)
         pipeline = CrossSectionalFeaturePipeline(
             self.generator,
             settings=self.settings,
@@ -125,7 +141,9 @@ class DiskBackedCrossSectionalCoordinator:
             pipeline_config=self.pipeline_config,
             logger=self.logger,
         )
+        phase("assembling and validating full market panel")
         output = pipeline.transform(universe)
+        phase("validating output identity and preparing publication")
         date_column = self.generator.config.date_column
         market_dates = output.dataframe[date_column]
         config_identity = configuration_fingerprint(
@@ -135,6 +153,7 @@ class DiskBackedCrossSectionalCoordinator:
                 "pipeline": self.pipeline_config,
             }
         )
+        phase("publishing cross-sectional artifact")
         written: CrossSectionalArtifactWriteResult = self.artifact_writer.write(
             output,
             source_references=sources,
@@ -156,6 +175,10 @@ class DiskBackedCrossSectionalCoordinator:
             artifact_reused=written.reused,
         )
         self.last_report = report
+        reporting.published = 1
+        reporting.reused = int(written.reused)
+        phase("cross-sectional artifact published", status=ProgressStatus.REUSED
+              if written.reused else ProgressStatus.COMPLETED)
         del universe, pipeline, output, market_dates
         return report
 

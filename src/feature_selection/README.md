@@ -82,3 +82,40 @@ The date range limits disk I/O and exact date membership is enforced before
 fitting. Use Parquet format 3 for physical projection; joblib remains readable
 but deserializes its complete payload. Sampling limits the fit, not the initial
 candidate-frame preparation. Large late folds can still require substantial RAM.
+# Progress reporting
+
+Pass a shared reporter to `TwoStageFeatureSelectionCoordinator`:
+
+```python
+from src.utils.progress import NotebookProgressReporter
+from src.feature_selection import TwoStageFeatureSelectionCoordinator
+
+coordinator = TwoStageFeatureSelectionCoordinator(
+    paths, progress=NotebookProgressReporter(rich=False),
+)
+# coordinator.run(plans=plans, target_names=names, ...)
+```
+
+The default remains silent. `rich=True` uses an updating notebook display;
+`rich=False` prints bars and counters reliably in viewers that hide rich output.
+`LoggingProgressReporter` is also supported. Reporting does not enter selection
+configuration, training provenance, or data fingerprints.
+
+The overall denominator is the number of requested **supervised schemas**, not
+estimated wall-clock work. Each successful publication advances it immediately,
+including concurrent target fits. Target-specific events carry horizon/fold/target
+identity and announce MI, XGBoost, SHAP, ensemble and publication operations.
+Unsupervised training windows have separate task IDs, column-statistics counters
+on the projected-read path, and filter-operation statuses. Shared windows are
+computed once as before. Preparing inputs and training frames is announced too.
+
+During an opaque fit, the last operation stays visible; no fabricated within-fit
+percentage or ETA is emitted. Phase transitions bypass throttling, while repeated
+column updates are throttled by the reporter. Elapsed time is measured since run
+start and updated when an event arrives, not by a background heartbeat. Failures
+and keyboard interruption produce terminal failed/cancelled events and preserve
+the original exception. Each execution receives a new run ID. This integration
+does not introduce resume behavior or change parallelism.
+
+Lower-level pipelines stay silent outside the two-stage coordinator's run-local
+context; context is propagated explicitly to its target-fit thread workers.

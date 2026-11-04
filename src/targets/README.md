@@ -33,3 +33,50 @@ universe work, and `DiskBackedTargetUniverseCoordinator` for production.
 
 Every calculation must respect the configured entry lag and horizon. Rows whose
 future path is incomplete remain unavailable rather than being silently labeled.
+
+## Optional progress reporting
+
+```python
+from src.utils.progress import NotebookProgressReporter
+
+coordinator = DiskBackedTargetUniverseCoordinator(
+    target_config, paths=paths,
+    progress=NotebookProgressReporter(rich=False, min_interval_seconds=1.0),
+)
+result = coordinator.run(processed_references)
+```
+
+The default remains silent. Use `rich=True` for an updating notebook display or
+`LoggingProgressReporter` for application logs. Each execution has an isolated
+run ID, propagated explicitly to target worker threads. Reporter configuration
+does not enter target configuration, cache identity, or dataset fingerprints.
+
+Progress distinguishes computation from publication:
+
+- Processed inputs: loaded stocks out of the requested universe.
+- Generation: validated symbol/horizon sets, counted after a stock's complete
+  target set succeeds. Cache hits advance this count and are marked REUSED.
+- Per-stock operations: cache lookup, joint forward-path calculation per horizon
+  (MR, pre-peak drawdown and time to peak), binary outcomes, relevance scores,
+  complete-set validation and optional cache persistence.
+- Universe grading: completed date/horizon ranking groups, updated every 100
+  groups and at completion. Integrity validation may calculate grades again;
+  each pass announces its own start rather than implying it is new generation.
+- Publication: checksums/validation, written partitions, manifest activation,
+  then successful publication of the market dataset. Existing generations are
+  explicitly verified before reuse. Finished partitions alone do not mean that
+  the dataset is published.
+
+The generation counter counts complete target sets, not forecasts or independent
+individual labels. It can reach 100% while grading and publication are still
+pending. Overall publication only completes after the writer and result contract
+succeed. Under `error_policy='skip'`, a published partial universe still ends with
+FAILED overall status and retains the original failure report.
+
+Failures and keyboard interruption preserve the original exception and emit
+terminal status. Output transport errors warn once without aborting calculation.
+Phase transitions bypass throttling; repetitive group/partition updates are
+throttled. Elapsed time refreshes on events, not a background timer. Opaque calls
+do not produce invented percentages or ETA. This does not add resumability or
+alter the full-universe execution policy. Lower-level generators, assemblers and
+writers remain silent outside the disk coordinator's reporting context.

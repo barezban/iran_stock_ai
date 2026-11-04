@@ -1,6 +1,8 @@
 """Atomic partitioned persistence for training-ready universe targets."""
 
 from __future__ import annotations
+from .progress import phase
+from src.utils.progress import ProgressStatus
 
 import hashlib
 import json
@@ -394,6 +396,7 @@ class PartitionedTargetDatasetWriter:
         """Validate, partition, and atomically publish one immutable generation."""
         if not isinstance(target_set, UniverseTargetSet):
             raise TypeError("target_set must be a UniverseTargetSet instance.")
+        phase("validating target dataset before publication")
         validated = UniverseTargetSet(target_set.dataframe, target_set.config)
         sources = self._validate_source_references(source_references)
         frame = (
@@ -420,6 +423,7 @@ class PartitionedTargetDatasetWriter:
 
         with self._publication_lock():
             if dataset_dir.is_dir():
+                phase("verifying existing target dataset for reuse")
                 manifest = self._load_manifest_path(manifest_path)
                 self._validate_manifest_contract(
                     manifest,
@@ -473,6 +477,7 @@ class PartitionedTargetDatasetWriter:
                     shutil.rmtree(temporary_dir)
                 raise
 
+            phase("activating published target manifest")
             self._publish_latest(manifest_path, manifest)
             self.last_manifest = manifest
             return TargetDatasetWriteResult(dataset_dir, manifest_path, manifest, False)
@@ -639,6 +644,8 @@ class PartitionedTargetDatasetWriter:
             observed=True,
             dropna=False,
         )
+        total_partitions = grouped.ngroups
+        phase("writing target partitions", task="partitions", total=total_partitions, unit="partitions")
         for partition_number, (raw_key, group) in enumerate(grouped):
             key = raw_key if isinstance(raw_key, tuple) else (raw_key,)
             values: dict[str, str | int] = {
@@ -664,8 +671,12 @@ class PartitionedTargetDatasetWriter:
                     sha256=_sha256_file(partition_path),
                 )
             )
+            phase("writing target partitions", task="partitions", completed=len(manifests),
+                  total=total_partitions, unit="partitions", status=ProgressStatus.RUNNING)
         if not manifests:
             raise DataValidationError("Partitioning produced no target artifacts.")
+        phase("target partitions written (manifest publication pending)", task="partitions",
+              completed=len(manifests), total=total_partitions, unit="partitions", status=ProgressStatus.COMPLETED)
         return tuple(manifests)
 
     def _load_partition_frames(

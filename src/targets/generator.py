@@ -1,6 +1,7 @@
 """Unified per-symbol orchestration for complete target generation."""
 
 from __future__ import annotations
+from .progress import phase
 
 import logging
 import unicodedata
@@ -156,6 +157,7 @@ class TargetGenerator:
         try:
             if self.persistence is not None and self.persistence.config.enabled:
                 active_stage = "cache_load"
+                phase("checking validated target cache")
                 identity = self.persistence.identity(
                     data,
                     symbol=symbol,
@@ -247,6 +249,7 @@ class TargetGenerator:
             stage_reports.append(relevance.report)
 
             active_stage = "target_set_validation"
+            phase("validating complete target set")
             validation_started = perf_counter()
             target_set = TargetSet(relevance.frame, self.config)
             stage_reports.append(
@@ -270,6 +273,7 @@ class TargetGenerator:
                 and identity is not None
             ):
                 active_stage = "cache_save"
+                phase("saving validated target cache")
                 save_started = perf_counter()
                 self.persistence.save(identity, target_set)
                 stage_reports.append(
@@ -361,6 +365,7 @@ class TargetGenerator:
         operation: Callable[[], pd.DataFrame],
     ) -> _DataFrameStageOutput:
         started = perf_counter()
+        phase(f"calculating {name}")
         result = operation()
         if not isinstance(result, pd.DataFrame):
             raise TypeError(f"Target stage {name!r} must return a pandas DataFrame.")

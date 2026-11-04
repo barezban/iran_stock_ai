@@ -32,3 +32,37 @@ for persistence. `RankingGroupBuilder` is the supported ranking-group utility.
 
 Training, evaluation, and registry behavior are downstream. No selection may be
 refit here, and validation/test observations must remain isolated from fitting.
+
+## Optional progress reporting
+
+```python
+from src.utils.progress import NotebookProgressReporter
+
+builder = SupervisedWalkForwardDatasetBuilder(
+    paths, config=config,
+    progress=NotebookProgressReporter(rich=False, min_interval_seconds=1.0),
+)
+result = builder.build_all(selection_references)
+```
+
+The default is silent. Both `build_all()` and `build()` report through the same
+path. A unique run ID isolates each invocation. Reporters are not part of
+configuration or persisted dataset identity. `LoggingProgressReporter` works
+without notebook dependencies; `rich=True` selects an updating notebook display.
+
+Overall progress counts successfully published target/horizon/fold datasets,
+including verified reused artifacts, with reuse shown separately. The denominator
+is established after reading selection schemas. Input discovery, lineage,
+target reading, coverage validation and feature verification are announced first.
+Each dataset reports training-provenance validation, selected-feature reading,
+joining, leakage checks, materialization of all three splits and ranking groups,
+and artifact publication. These are phase announcements, not estimates of their
+relative execution cost. No opaque read or calculation produces fabricated
+internal percentages or ETA. Elapsed time refreshes on events, not a timer.
+
+Completion advances only after the writer succeeds and the dataset report is
+assembled. Final overall completion follows result construction. Exceptions and
+keyboard interruption preserve the original exception and produce failed or
+cancelled status; a failed write never increments the completed count. Reporting
+I/O errors cannot interrupt the build. This adds visibility, not resume behavior
+or a change to reading, selection, purging, or training policy.

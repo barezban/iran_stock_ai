@@ -64,6 +64,9 @@ class UnsupervisedSelectionResult:
     report: UnsupervisedSelectionReport
 
 
+from .progress import operation, reported_schema
+
+
 class UnsupervisedFeatureSelectionCoordinator:
     """Read canonical market features and persist one candidate schema."""
 
@@ -87,6 +90,7 @@ class UnsupervisedFeatureSelectionCoordinator:
             raise ValueError("selection_writer must share the configured data root.")
         self.last_report: UnsupervisedSelectionReport | None = None
 
+    @reported_schema("unsupervised")
     def run(
         self,
         *,
@@ -142,6 +146,7 @@ class UnsupervisedFeatureSelectionCoordinator:
             pipeline.fit(frame.loc[:, feature_columns], fit_context=context)
         decision = pipeline.get_result()
         name = selection_name or fit_id.strip()
+        operation("persisting unsupervised schema")
         written = self.selection_writer.write_pipeline(
             pipeline,
             source_feature_reference=resolved,
