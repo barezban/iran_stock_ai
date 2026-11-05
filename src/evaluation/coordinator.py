@@ -15,6 +15,8 @@ from src.core.provenance import configuration_fingerprint
 from src.models import ModelFamily
 
 from .acceptance import AcceptanceEvaluationResult, ModelAcceptanceEvaluator
+from .progress import phase, tracked, reported_run
+from src.utils.progress import NullProgressReporter, ProgressReporter
 from .alignment import AlignedPredictionLabels
 from .baselines import BaselineEvaluationResult, LeakageSafeBaselineEvaluator
 from .combined import (
@@ -77,7 +79,7 @@ class _ContextLoader(Protocol):
         self,
         reference: ArtifactReference,
         *,
-        regime_column: str,
+        regime_column: str | None,
         sector_column: str | None = None,
     ) -> DiagnosticContextFrame: ...
 
@@ -156,7 +158,11 @@ class ModelEvaluationCoordinator:
         top_k_evaluator: _TopKEvaluator | None = None,
         acceptance_evaluator: _AcceptanceEvaluator | None = None,
         artifact_writer: _ArtifactWriter | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         self.config = config or EvaluationConfig()
         if not isinstance(self.config, EvaluationConfig):
             raise TypeError("config must be EvaluationConfig.")
@@ -194,6 +200,7 @@ class ModelEvaluationCoordinator:
                 raise TypeError(f"{name} must provide {method}().")
         self.last_summary: ModelEvaluationExecutionSummary | None = None
 
+    @reported_run
     def run(
         self,
         inputs: EvaluationInputBundle,
@@ -202,16 +209,20 @@ class ModelEvaluationCoordinator:
         code_version: str,
     ) -> EvaluationRunReference:
         """Execute all evaluation phases and return only the published reference."""
+        phase("validating evaluation inputs")
         self._validate_inputs(inputs, diagnostic_context_reference, code_version)
+        phase("aligning predictions and evaluating forecasts")
         context = self.combined_evaluator.evaluate_context(inputs)
         if not isinstance(context, CombinedForecastEvaluationContext):
             raise ArtifactContractError(
                 "Combined evaluator returned an invalid evaluation context."
             )
         baseline_results = self._evaluate_baselines(context)
+        phase("loading diagnostic context")
         diagnostic_context = self.context_loader.load(
             diagnostic_context_reference,
-            regime_column=self.config.diagnostics.regime_column,
+            regime_column=(self.config.diagnostics.regime_column
+                           if self.config.diagnostics.include_regime_slices else None),
             sector_column=(
                 self.config.diagnostics.sector_column
                 if self.config.diagnostics.include_sector_slices
@@ -227,9 +238,11 @@ class ModelEvaluationCoordinator:
             *context.pooled_observations,
         )
         diagnostics = tuple(
-            self._diagnostic_result(value, diagnostic_context) for value in observations
+            self._diagnostic_result(value, diagnostic_context)
+            for value in tracked(observations, "diagnostics")
         )
         top_k_results = self._evaluate_top_k(observations)
+        phase("assembling metric summaries")
         model_results, pooled_results = self._enriched_results(
             context,
             baseline_results,
@@ -240,6 +253,7 @@ class ModelEvaluationCoordinator:
             *(value.metrics for value in model_results),
             *(value.metrics for value in pooled_results),
         )
+        phase("applying acceptance gates")
         acceptance = self.acceptance_evaluator.evaluate(metrics, baseline_results)
         if not isinstance(acceptance, AcceptanceEvaluationResult):
             raise ArtifactContractError(
@@ -263,6 +277,7 @@ class ModelEvaluationCoordinator:
             top_k_fingerprints=tuple(value.data_fingerprint for value in top_k_results),
             acceptance_evidence_fingerprint=acceptance.data_fingerprint,
         )
+        phase("publishing evaluation artifacts")
         write_result = self.artifact_writer.write(
             run,
             code_version=code_version.strip(),
@@ -322,7 +337,7 @@ class ModelEvaluationCoordinator:
         }
         results = tuple(
             self.baseline_evaluator.evaluate(value, datasets[value.key.model_key])
-            for value in context.fold_observations
+            for value in tracked(context.fold_observations, "baseline comparisons")
         )
         if any(
             not isinstance(value, BaselineEvaluationResult) for value in results
@@ -363,7 +378,7 @@ class ModelEvaluationCoordinator:
             and _target(value.key) == TARGET_MAX_RETURN
         )
         results: list[TopKSignalEvaluationResult] = []
-        for scores in ranking:
+        for scores in tracked(ranking, "Top-K signal evaluation"):
             matches = tuple(
                 value
                 for value in maximum_return
@@ -538,6 +553,13 @@ def _add_diagnostic_metrics(
     target: dict[str, MetricValue],
     result: EvaluationDiagnosticsResult,
 ) -> None:
+    for omission in result.excluded:
+        if omission.label == "disabled_by_configuration":
+            _insert_metric(target, MetricValue(
+                f"diagnostic__{omission.dimension.value}__availability",
+                None, MetricDirection.DIAGNOSTIC, 0,
+                undefined_reason=omission.reason,
+            ))
     _add_prefixed_metrics(
         target,
         "diagnostic__cross_sectional",

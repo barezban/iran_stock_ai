@@ -32,3 +32,33 @@ lineage-complete acceptance decision.
 Use `ModelEvaluationCoordinator` with `ModelEvaluationRequest` and
 `EvaluationConfig`. Use `EvaluationArtifactReader` for downstream refit and
 backtest consumers. Evaluation must never choose parameters using test results.
+
+## Evaluation without regime or sector labels
+
+Set `diagnostics.include_regime_slices=False` and
+`diagnostics.include_sector_slices=False` explicitly when the referenced feature
+generation lacks these labels. Defaults remain strict. With both disabled, the
+context reader projects only Date/Symbol identities and still checks alignment.
+Temporal and cross-sectional diagnostics, model metrics, baselines, Top-K
+analysis, and acceptance thresholds are retained. Saved per-fold and pooled
+metrics include undefined `diagnostic__regime__availability` and
+`diagnostic__sector__availability` entries explaining the omissions. These are
+not evidence of robustness in the omitted dimensions. Rules that require absent
+metrics remain inconclusive. The policy changes the configuration/request
+fingerprint; preserve the original request and publish a new one.
+
+## Overlapping walk-forward windows
+
+OOF assembly defaults to `overlap_policy="raise"`. For saved runs whose annual
+held-out windows overlap at trading-calendar boundaries, explicitly configure
+`OOFAssemblyConfig(overlap_policy="earliest_fold_per_date")`. In each separate
+family/target/horizon/partition pool, this retains the lowest fold ID's whole
+cross-section for each date. It never averages predictions, mixes daily ranking
+scores across folds, or chooses using outcomes. Fold IDs must retain their
+chronological walk-forward meaning. Duplicate rows within a fold and removal of
+an entire fold still fail. Per-fold results and original artifacts are unchanged.
+
+The assembly report fingerprints the policy and dropped row count; persisted
+pooled metrics include `oof_dropped_overlap_rows`. The notebook creates a new
+request fingerprint for this explicit policy. Pooled performance then describes
+the retained sequence, not every prediction from every overlapping window.

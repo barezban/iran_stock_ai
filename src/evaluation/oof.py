@@ -170,6 +170,8 @@ class OOFAssemblyReport:
     start_date: pd.Timestamp | str
     end_date: pd.Timestamp | str
     output_fingerprint: str
+    dropped_overlap_rows: int = 0
+    overlap_policy: str = "raise"
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -188,8 +190,14 @@ class OOFAssemblyReport:
             or self.rows <= 0
         ):
             raise ValueError("rows must be a positive integer.")
-        if self.rows != sum(value.rows for value in folds):
-            raise ValueError("rows must equal the sum of fold rows.")
+        if type(self.dropped_overlap_rows) is not int or self.dropped_overlap_rows < 0:
+            raise ValueError("dropped_overlap_rows must be nonnegative.")
+        if self.overlap_policy not in {"raise", "earliest_fold_per_date"}:
+            raise ValueError("Unsupported OOF overlap_policy.")
+        if self.overlap_policy == "raise" and self.dropped_overlap_rows:
+            raise ValueError("Strict OOF cannot discard overlap rows.")
+        if self.rows + self.dropped_overlap_rows != sum(value.rows for value in folds):
+            raise ValueError("retained plus dropped rows must equal source fold rows.")
         if not isinstance(self.dates, int) or isinstance(self.dates, bool):
             raise TypeError("dates must be an integer.")
         if self.dates <= 0 or self.dates > self.rows:
@@ -223,6 +231,8 @@ class OOFAssemblyReport:
                     "start_date": start,
                     "end_date": end,
                     "output": output,
+                    "overlap_policy": self.overlap_policy,
+                    "dropped_overlap_rows": self.dropped_overlap_rows,
                 }
             ),
         )
@@ -411,6 +421,9 @@ class OOFAssembler:
             ignore_index=True,
             copy=False,
         )
+        input_rows = len(combined)
+        if self.config.overlap_policy == "earliest_fold_per_date":
+            combined = self._earliest_fold_per_date(combined)
         self._raise_collisions(combined)
         combined = combined.sort_values(
             [DATE_COLUMN, SYMBOL_COLUMN, HORIZON_COLUMN, FOLD_COLUMN],
@@ -447,6 +460,8 @@ class OOFAssembler:
             start_date=combined[DATE_COLUMN].min(),
             end_date=combined[DATE_COLUMN].max(),
             output_fingerprint=output_fingerprint,
+            dropped_overlap_rows=input_rows - len(combined),
+            overlap_policy=self.config.overlap_policy,
         )
         oof = OutOfFoldPredictionLabels(
             key=pooled_key,
@@ -501,6 +516,23 @@ class OOFAssembler:
             else:
                 raise TypeError("alignments contain an unsupported value.")
         return tuple(normalized)
+
+    @staticmethod
+    def _earliest_fold_per_date(frame: pd.DataFrame) -> pd.DataFrame:
+        """Keep one complete daily cross-section, using only date and fold IDs.
+
+        Selection never uses labels or prediction performance. Fold IDs are the
+        chronological IDs from the walk-forward plan. Do not combine rankings
+        from different models on the same date, even for distinct symbols.
+        """
+        keys = [DATE_COLUMN, SYMBOL_COLUMN, HORIZON_COLUMN, FOLD_COLUMN]
+        if frame.duplicated(keys).any():
+            raise DataValidationError("Duplicate observations within a fold cannot be resolved.")
+        first = frame.groupby([DATE_COLUMN, HORIZON_COLUMN])[FOLD_COLUMN].transform("min")
+        selected = frame.loc[frame[FOLD_COLUMN].eq(first)].copy()
+        if set(selected[FOLD_COLUMN]) != set(frame[FOLD_COLUMN]):
+            raise DataValidationError("Overlap policy would remove an entire fold; review the fold plan.")
+        return selected
 
     def _raise_collisions(self, frame: pd.DataFrame) -> None:
         keys = [DATE_COLUMN, SYMBOL_COLUMN, HORIZON_COLUMN]

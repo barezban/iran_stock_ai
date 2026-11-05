@@ -37,17 +37,24 @@ future path is incomplete remain unavailable rather than being silently labeled.
 ## Optional progress reporting
 
 ```python
-from src.utils.progress import NotebookProgressReporter
+from src.targets.notebook_progress import TargetNotebookProgressReporter
 
 coordinator = DiskBackedTargetUniverseCoordinator(
     target_config, paths=paths,
-    progress=NotebookProgressReporter(rich=False, min_interval_seconds=1.0),
+    progress=TargetNotebookProgressReporter(rich=True, max_tasks=5, min_interval_seconds=1.0),
 )
 result = coordinator.run(processed_references)
 ```
 
-The default remains silent. Use `rich=True` for an updating notebook display or
-`LoggingProgressReporter` for application logs. Each execution has an isolated
+The default remains silent. The dashboard updates one HTML display with a
+plain-text representation. Publication status and validated symbol/horizon totals
+are shown separately, with cached-stock counts. All active operations and five
+recently finished tasks show symbol, horizon, status, elapsed time, and operation.
+Input loading, relevance grading, and partition writing retain their own counters.
+Repeated grading passes reset their task timer. Use `rich=False` for compact
+append-only output or `LoggingProgressReporter` for application logs; unavailable
+rich displays fall back to text. The dashboard applies on the next execution of
+the notebook cell; a running cell retains its existing reporter. Each execution has an isolated
 run ID, propagated explicitly to target worker threads. Reporter configuration
 does not enter target configuration, cache identity, or dataset fingerprints.
 

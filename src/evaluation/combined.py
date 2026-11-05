@@ -1,9 +1,10 @@
 """Combined Stage-A/Stage-B fold and pooled forecast evaluation."""
 
 from __future__ import annotations
+from .progress import phase, tracked
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Protocol
 
@@ -27,6 +28,8 @@ from .contracts import (
     EvaluationInputBundle,
     EvaluationKey,
     EvaluationMetricSet,
+    MetricValue,
+    MetricDirection,
     ModelEvaluationResult,
     PooledEvaluationKey,
     PooledEvaluationResult,
@@ -291,9 +294,10 @@ class CombinedForecastEvaluator:
         alignments: list[AlignedPredictionLabels] = []
         model_results: list[ModelEvaluationResult] = []
         failures: list[EvaluationFailure] = []
-        for source in inputs.trained_references:
+        for source in tracked(inputs.trained_references, "model alignment and fold metrics"):
             for partition in inputs.partitions:
                 key = EvaluationKey(source.key, partition)
+                phase("current model partition", message=key.name)
                 try:
                     result = self.aligner.align(
                         key,
@@ -333,6 +337,7 @@ class CombinedForecastEvaluator:
                         )
                     )
         self._validate_successful_coverage(alignments)
+        phase("assembling collision-checked OOF observations")
         assemblies = (
             self.oof_assembler.assemble_all(alignments)
             if self.config.evaluate_pooled and alignments
@@ -389,16 +394,23 @@ class CombinedForecastEvaluator:
     ) -> tuple[PooledEvaluationResult, ...]:
         by_key = {value.key: value for value in model_results}
         pooled: list[PooledEvaluationResult] = []
-        for _, assembly in sorted(
+        for _, assembly in tracked(sorted(
             assembled.items(),
             key=lambda item: item[0].name,
-        ):
+        ), "pooled family metrics"):
             oof = assembly.oof
             metrics = self.evaluators[oof.key.family].evaluate(oof)
             if not isinstance(metrics, EvaluationMetricSet) or metrics.key != oof.key:
                 raise ArtifactContractError(
                     "Pooled family evaluator returned inconsistent metrics."
                 )
+            metrics = replace(metrics, metrics={
+                **metrics.metrics,
+                "oof_dropped_overlap_rows": MetricValue(
+                    "oof_dropped_overlap_rows", float(oof.report.dropped_overlap_rows),
+                    MetricDirection.DIAGNOSTIC, 0,
+                ),
+            })
             source_results = tuple(
                 by_key[alignment.key]
                 for alignment in alignments

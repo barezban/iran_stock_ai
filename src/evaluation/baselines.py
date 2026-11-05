@@ -303,9 +303,25 @@ class LeakageSafeBaselineEvaluator:
             }
         ).sort_values([DATE_COLUMN, SYMBOL_COLUMN], kind="stable", ignore_index=True)
         observed = observations.values.loc[:, [DATE_COLUMN, SYMBOL_COLUMN]]
-        if not observed.equals(expected):
+        # Prediction artifacts use pandas StringDtype, whereas the table above
+        # is constructed from NumPy arrays. DataFrame.equals also compares
+        # dtypes, so identical identities can fail after a Parquet round trip.
+        # Compare canonical values in their existing order; do not sort away
+        # an observed ordering error or discard missing/extra observations.
+        dates_match = np.array_equal(
+            observed[DATE_COLUMN].to_numpy(dtype="datetime64[ns]"),
+            expected[DATE_COLUMN].to_numpy(dtype="datetime64[ns]"),
+        )
+        symbols_match = np.array_equal(
+            observed[SYMBOL_COLUMN].to_numpy(dtype=object),
+            expected[SYMBOL_COLUMN].to_numpy(dtype=object),
+        )
+        if not dates_match or not symbols_match:
             raise ArtifactContractError(
-                "Held-out identities differ from the persisted fold dataset."
+                "Held-out identities differ from the persisted fold dataset "
+                f"for {key.name}/{observations.key.partition.value}: "
+                f"observed_rows={len(observed)}, expected_rows={len(expected)}, "
+                f"dates_match={dates_match}, symbols_match={symbols_match}."
             )
 
     @staticmethod

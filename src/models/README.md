@@ -36,17 +36,24 @@ use. Do not import refit or registry services through `src.models`.
 ## Training progress
 
 ```python
-from src.utils.progress import NotebookProgressReporter
+from src.models.notebook_progress import TrainingNotebookProgressReporter
 
 trainer = UnifiedModelTrainingCoordinator(
     config=config, target_config=target_config, paths=paths,
-    progress=NotebookProgressReporter(rich=False, min_interval_seconds=1.0),
+    progress=TrainingNotebookProgressReporter(rich=True, max_tasks=5, min_interval_seconds=1.0),
 )
 run = trainer.run(plan, code_version=code_version)
 ```
 
-Reporting is optional and silent by default. Use `rich=True` for an updating
-notebook display, or `LoggingProgressReporter` for application logs. Run IDs and
+Reporting is optional and silent by default. The training dashboard keeps the
+overall publication count visible above active and recent models, with target,
+horizon, fold, current operation, and elapsed time. It updates one HTML display
+with a plain-text representation; use `rich=False` for compact append-only lines
+or `LoggingProgressReporter` for application logs. Times update when events
+arrive, including after opaque estimator fits; they are not a live heartbeat.
+No ETA is extrapolated across differently sized folds and model families.
+Reload the module or restart the kernel before the next training run to pick up
+reporter changes; an already executing cell retains its existing reporter. Run IDs and
 reporters are not part of training configuration or artifact identity.
 
 The overall counter measures completed **model/prediction pairs**, not boosting

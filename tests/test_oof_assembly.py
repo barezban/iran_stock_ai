@@ -10,7 +10,7 @@ import pytest
 from config.constants import TARGET_MAX_RETURN
 from config.paths import Paths
 from src.core.artifacts import ArtifactReference, ArtifactStage
-from src.core.exceptions import ArtifactContractError
+from src.core.exceptions import ArtifactContractError, DataValidationError
 from src.evaluation import (
     EvaluationKey,
     OOFAssembler,
@@ -282,3 +282,26 @@ def test_oof_assembler_accepts_memory_conscious_alignment_results(tmp_path) -> N
     )
 
     assert result.oof.report.rows == 2
+
+
+def test_explicit_overlap_policy_keeps_whole_earliest_daily_cross_section(tmp_path):
+    first = _aligned(tmp_path, 0, (("2024-01-01", "AAA"), ("2024-01-02", "BBB")))
+    second = _aligned(tmp_path, 1, (("2024-01-02", "BBB"), ("2024-01-02", "CCC"),
+                                     ("2024-01-03", "AAA")))
+    assembler = OOFAssembler(OOFAssemblyConfig(overlap_policy="earliest_fold_per_date"))
+    result = assembler.assemble((second, first))
+    assert result.oof.report.rows == 3
+    assert result.oof.report.dropped_overlap_rows == 2
+    assert result.oof.report.overlap_policy == "earliest_fold_per_date"
+    shared = result.oof.values.loc[result.oof.values.Date.eq("2024-01-02")]
+    assert shared.Symbol.tolist() == ["BBB"]  # no mixing in CCC from another ranking model
+    assert shared.Fold.tolist() == [0]
+    assert assembler.assemble((first, second)).oof.data_fingerprint == result.oof.data_fingerprint
+    assert len(second.values) == 3  # original per-fold data is intact
+
+
+def test_overlap_policy_rejects_complete_fold_removal(tmp_path):
+    first = _aligned(tmp_path, 0, (("2024-01-01", "AAA"), ("2024-01-02", "BBB")))
+    second = _aligned(tmp_path, 1, (("2024-01-01", "AAA"), ("2024-01-02", "BBB")))
+    with pytest.raises(DataValidationError, match="entire fold"):
+        OOFAssembler(OOFAssemblyConfig(overlap_policy="earliest_fold_per_date")).assemble((first, second))

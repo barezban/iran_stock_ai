@@ -87,17 +87,24 @@ candidate-frame preparation. Large late folds can still require substantial RAM.
 Pass a shared reporter to `TwoStageFeatureSelectionCoordinator`:
 
 ```python
-from src.utils.progress import NotebookProgressReporter
+from src.feature_selection.notebook_progress import FeatureSelectionNotebookProgressReporter
 from src.feature_selection import TwoStageFeatureSelectionCoordinator
 
 coordinator = TwoStageFeatureSelectionCoordinator(
-    paths, progress=NotebookProgressReporter(rich=False),
+    paths, progress=FeatureSelectionNotebookProgressReporter(rich=True, max_tasks=5),
 )
 # coordinator.run(plans=plans, target_names=names, ...)
 ```
 
-The default remains silent. `rich=True` uses an updating notebook display;
-`rich=False` prints bars and counters reliably in viewers that hide rich output.
+The default remains silent. The dashboard updates one HTML display with a
+plain-text representation. It keeps the supervised publication count above all
+active tasks and five recently finished tasks. Rows distinguish unsupervised
+training windows from supervised target/horizon/fold selections and show status,
+task elapsed time, and current operation (including column counters when available).
+Shared unsupervised windows do not increment the supervised total. `rich=False`
+emits compact append-only lines; unavailable rich displays fall back to text.
+The updated reporter takes effect on the next execution of the notebook cell;
+an already executing cell retains its existing reporter.
 `LoggingProgressReporter` is also supported. Reporting does not enter selection
 configuration, training provenance, or data fingerprints.
 

@@ -75,15 +75,15 @@ class DiagnosticContextFrame:
     """Point-in-time regime and optional sector labels for Date/Symbol rows."""
 
     values: pd.DataFrame
-    regime_column: str
+    regime_column: str | None
     source_reference: ArtifactReference
     sector_column: str | None = None
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.regime_column, str) or not self.regime_column.strip():
-            raise ValueError("regime_column must be a non-blank string.")
-        regime = self.regime_column.strip()
+        regime = self.regime_column
+        if regime is not None:
+            regime = _nonblank(regime, "regime_column")
         sector = self.sector_column
         if sector is not None:
             if not isinstance(sector, str) or not sector.strip():
@@ -98,7 +98,9 @@ class DiagnosticContextFrame:
             raise ArtifactContractError(
                 "source_reference must identify a point-in-time feature artifact."
             )
-        expected = (DATE_COLUMN, SYMBOL_COLUMN, regime)
+        expected = (DATE_COLUMN, SYMBOL_COLUMN)
+        if regime is not None:
+            expected = (*expected, regime)
         if sector is not None:
             expected = (*expected, sector)
         if not isinstance(self.values, pd.DataFrame) or self.values.empty:
@@ -123,7 +125,8 @@ class DiagnosticContextFrame:
             ordered.loc[:, [DATE_COLUMN, SYMBOL_COLUMN]]
         ):
             raise DataValidationError("Diagnostic context must use canonical ordering.")
-        frame[regime] = _validated_categories(frame[regime], "regime")
+        if regime is not None:
+            frame[regime] = _validated_categories(frame[regime], "regime")
         if sector is not None:
             frame[sector] = _validated_categories(frame[sector], "sector")
         object.__setattr__(self, "values", frame)
@@ -163,7 +166,7 @@ class DiagnosticContextLoader:
         self,
         reference: ArtifactReference,
         *,
-        regime_column: str,
+        regime_column: str | None,
         sector_column: str | None = None,
     ) -> DiagnosticContextFrame:
         """Read only point-in-time diagnostic columns from an explicit generation."""
@@ -173,12 +176,15 @@ class DiagnosticContextLoader:
             raise ArtifactContractError(
                 "Diagnostic context must come from a feature artifact."
             )
-        regime_column = _nonblank(regime_column, "regime_column")
+        if regime_column is not None:
+            regime_column = _nonblank(regime_column, "regime_column")
         if sector_column is not None:
             sector_column = _nonblank(sector_column, "sector_column")
             if sector_column == regime_column:
                 raise ValueError("sector_column must differ from regime_column.")
-        columns = (DATE_COLUMN, SYMBOL_COLUMN, regime_column)
+        columns = (DATE_COLUMN, SYMBOL_COLUMN)
+        if regime_column is not None:
+            columns = (*columns, regime_column)
         if sector_column is not None:
             columns = (*columns, sector_column)
         try:
@@ -334,8 +340,13 @@ class EvaluationDiagnosticsResult:
             (regimes, DiagnosticDimension.REGIME),
             (sectors, DiagnosticDimension.SECTOR),
         )
-        if not temporal or not regimes:
-            raise ValueError("Temporal and regime diagnostics cannot be empty.")
+        if not temporal:
+            raise ValueError("Temporal diagnostics cannot be empty.")
+        if not regimes and not any(
+            value.dimension is DiagnosticDimension.REGIME
+            and value.label == "disabled_by_configuration" for value in excluded
+        ):
+            raise ValueError("Empty regime diagnostics require an explicit omission record.")
         for values, dimension in groups:
             if any(
                 not isinstance(value, DiagnosticSlice)
@@ -400,7 +411,8 @@ class EvaluationDiagnosticsEvaluator:
         if not isinstance(context, DiagnosticContextFrame):
             raise TypeError("context must be DiagnosticContextFrame.")
         policy = self.config.diagnostics
-        if context.regime_column != policy.regime_column:
+        expected_regime = policy.regime_column if policy.include_regime_slices else None
+        if context.regime_column != expected_regime:
             raise ArtifactContractError(
                 "Context regime column differs from diagnostics configuration."
             )
@@ -420,13 +432,23 @@ class EvaluationDiagnosticsEvaluator:
             _temporal_labels(frame[DATE_COLUMN], policy.temporal_frequency),
             excluded,
         )
-        regimes = self._grouped_slices(
-            observations,
-            frame,
-            DiagnosticDimension.REGIME,
-            frame[context.regime_column],
-            excluded,
-        )
+        regimes: tuple[DiagnosticSlice, ...] = ()
+        if policy.include_regime_slices:
+            regimes = self._grouped_slices(
+                observations, frame, DiagnosticDimension.REGIME,
+                frame[context.regime_column], excluded,
+            )
+        for dimension, enabled in (
+            (DiagnosticDimension.REGIME, policy.include_regime_slices),
+            (DiagnosticDimension.SECTOR, policy.include_sector_slices),
+        ):
+            if not enabled:
+                excluded.append(ExcludedDiagnosticSlice(
+                    dimension, "disabled_by_configuration", len(frame),
+                    int(frame[DATE_COLUMN].nunique()),
+                    f"{dimension.value.title()} breakdown omitted by explicit evaluation configuration; "
+                    "no robustness evidence for this dimension was computed.",
+                ))
         sectors: tuple[DiagnosticSlice, ...] = ()
         if policy.include_sector_slices and context.sector_column is not None:
             sectors = self._grouped_slices(

@@ -379,3 +379,77 @@ def test_context_loader_projects_only_declared_feature_columns(tmp_path) -> None
 def test_diagnostics_configuration_is_strict(kwargs, error) -> None:
     with pytest.raises(error):
         DiagnosticsEvaluationConfig(**kwargs)
+
+
+@pytest.mark.parametrize("family", [ModelFamily.QUANTILE, ModelFamily.CLASSIFICATION, ModelFamily.RANKING])
+def test_explicitly_omitted_context_retains_other_diagnostics(tmp_path, family):
+    from src.evaluation.coordinator import _add_diagnostic_metrics
+    observations = _aligned(tmp_path, family)
+    original = _context(observations)
+    context = DiagnosticContextFrame(
+        values=original.values.loc[:, ["Date", "Symbol"]],
+        regime_column=None, source_reference=original.source_reference,
+    )
+    result = EvaluationDiagnosticsEvaluator(_config(
+        include_regime_slices=False, include_sector_slices=False,
+    )).evaluate(observations, context)
+    assert result.temporal
+    assert result.cross_sectional.metrics
+    assert not result.regimes and not result.sectors
+    assert {item.dimension for item in result.excluded} >= {
+        DiagnosticDimension.REGIME, DiagnosticDimension.SECTOR}
+    metrics = {}
+    _add_diagnostic_metrics(metrics, result)
+    for dimension in ("regime", "sector"):
+        metric = metrics[f"diagnostic__{dimension}__availability"]
+        assert metric.value is None
+        assert "omitted by explicit evaluation configuration" in metric.undefined_reason
+    # Missing regime labels still fail under the default strict policy.
+    with pytest.raises(ArtifactContractError, match="regime column"):
+        EvaluationDiagnosticsEvaluator(_config()).evaluate(observations, context)
+
+
+def test_context_loader_can_project_identity_only(tmp_path):
+    observations = _aligned(tmp_path, ModelFamily.QUANTILE)
+    original = _context(observations)
+    seen = []
+    def partitions(reference, *, columns):
+        seen.append(columns)
+        return [SimpleNamespace(dataframe=original.values.loc[:, list(columns)])]
+    context = DiagnosticContextLoader(reader=SimpleNamespace(iter_partitions=partitions)).load(
+        original.source_reference, regime_column=None,
+    )
+    assert seen == [("Date", "Symbol")]
+    assert context.regime_column is None and context.sector_column is None
+
+
+def test_omissions_survive_persisted_metric_codec(tmp_path):
+    from src.evaluation.coordinator import _add_diagnostic_metrics
+    from src.evaluation import EvaluationMetricSet
+    from src.evaluation.persistence.codec import _metric_set_to_dict, _metric_set_from_dict
+    observations = _aligned(tmp_path, ModelFamily.QUANTILE)
+    source = _context(observations)
+    context = DiagnosticContextFrame(source.values[["Date", "Symbol"]], None, source.source_reference)
+    result = EvaluationDiagnosticsEvaluator(_config(
+        include_regime_slices=False, include_sector_slices=False,
+    )).evaluate(observations, context)
+    metrics = {}
+    _add_diagnostic_metrics(metrics, result)
+    values = result.cross_sectional
+    saved = EvaluationMetricSet(
+        key=result.key, metrics=metrics, rows=values.rows, dates=values.dates,
+        start_date=values.start_date, end_date=values.end_date,
+        observation_fingerprint=values.observation_fingerprint,
+    )
+    restored = _metric_set_from_dict(_metric_set_to_dict(saved))
+    assert restored == saved
+    assert restored.metrics['diagnostic__sector__availability'].undefined_reason
+
+
+def test_regime_opt_out_is_explicit_and_changes_policy_identity():
+    from src.core.provenance import configuration_fingerprint
+    assert _config().diagnostics.include_regime_slices is True
+    assert configuration_fingerprint(_config()) != configuration_fingerprint(
+        _config(include_regime_slices=False))
+    with pytest.raises(TypeError, match="include_regime_slices"):
+        _config(include_regime_slices="false")

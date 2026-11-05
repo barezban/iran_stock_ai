@@ -82,11 +82,14 @@ def _positive_unique_integers(name: str, values: Any) -> tuple[int, ...]:
 
 @dataclass(frozen=True, slots=True)
 class OOFAssemblyConfig:
-    """Operational policy for bounded OOF collision diagnostics."""
+    """Explicit overlap resolution and bounded collision diagnostics."""
 
     maximum_collision_examples: int = 20
+    overlap_policy: str = "raise"
 
     def __post_init__(self) -> None:
+        if self.overlap_policy not in {"raise", "earliest_fold_per_date"}:
+            raise ValueError("Unsupported OOF overlap_policy.")
         object.__setattr__(
             self,
             "maximum_collision_examples",
@@ -295,6 +298,7 @@ class DiagnosticsEvaluationConfig:
     regime_column: str = "MarketRegime"
     sector_column: str = "Sector"
     include_sector_slices: bool = True
+    include_regime_slices: bool = True
 
     def __post_init__(self) -> None:
         if self.temporal_frequency not in ("year", "quarter", "month"):
@@ -320,6 +324,8 @@ class DiagnosticsEvaluationConfig:
             object.__setattr__(self, name, value.strip())
         if self.regime_column == self.sector_column:
             raise ValueError("regime_column and sector_column must differ.")
+        if not isinstance(self.include_regime_slices, bool):
+            raise TypeError("include_regime_slices must be boolean.")
         if not isinstance(self.include_sector_slices, bool):
             raise TypeError("include_sector_slices must be boolean.")
 

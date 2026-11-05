@@ -36,11 +36,11 @@ refit here, and validation/test observations must remain isolated from fitting.
 ## Optional progress reporting
 
 ```python
-from src.utils.progress import NotebookProgressReporter
+from src.dataset_builder.notebook_progress import DatasetNotebookProgressReporter
 
 builder = SupervisedWalkForwardDatasetBuilder(
     paths, config=config,
-    progress=NotebookProgressReporter(rich=False, min_interval_seconds=1.0),
+    progress=DatasetNotebookProgressReporter(rich=True, max_tasks=5, min_interval_seconds=1.0),
 )
 result = builder.build_all(selection_references)
 ```
@@ -48,7 +48,13 @@ result = builder.build_all(selection_references)
 The default is silent. Both `build_all()` and `build()` report through the same
 path. A unique run ID isolates each invocation. Reporters are not part of
 configuration or persisted dataset identity. `LoggingProgressReporter` works
-without notebook dependencies; `rich=True` selects an updating notebook display.
+without notebook dependencies. The dashboard updates one HTML display with a
+plain-text representation, keeping total progress and verified reuse visible
+above active datasets and the five most recently finished datasets. Rows show
+target, horizon, fold, status, elapsed time, and the current operation; preparation
+and finalization are shown separately. Set `rich=False` for compact append-only
+lines. A failed display falls back to text. Changes apply to the next execution;
+an already running cell keeps its existing reporter.
 
 Overall progress counts successfully published target/horizon/fold datasets,
 including verified reused artifacts, with reuse shown separately. The denominator
