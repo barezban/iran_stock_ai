@@ -320,6 +320,41 @@ def test_crossing_policy_reports_and_pava_projects_without_future_rows() -> None
     )
 
 
+@pytest.mark.parametrize("policy", ["report", "report_and_project"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_crossing_diagnostics_use_contract_precision_without_changing_raw(
+    monkeypatch, policy, dtype,
+) -> None:
+    from src.models.estimators import XGBoostEstimatorAdapter
+
+    raw = np.array([[0.1, 0.001, 0.3], [0.001, 0.1, 0.3]], dtype=dtype)
+    original = raw.copy()
+    monkeypatch.setattr(XGBoostEstimatorAdapter, "predict", lambda self, X: raw)
+    adapter = JointQuantileXGBoostAdapter(
+        _key(), _config().estimator_parameters(), crossing_policy=policy,
+    )
+    X = pd.DataFrame({"feature": [1., 2.]}, index=pd.Index([20, 30], name="row"))
+    prediction = adapter.predict_quantiles(X)
+    expected = float(raw[0, 0]) - float(raw[0, 1])
+    if dtype == np.float32:
+        # Demonstrates why the original diagnostic violates the contract.
+        assert abs(float(raw[0, 0] - raw[0, 1]) - expected) > 1e-12
+    assert prediction.maximum_raw_violation == expected
+    assert prediction.raw_crossing_rows == 1
+    assert prediction.raw_crossing_rate == 0.5
+    assert prediction.raw_values.index.equals(X.index)
+    assert prediction.raw_values.to_numpy().dtype == dtype
+    np.testing.assert_array_equal(prediction.raw_values.to_numpy(), original)
+    np.testing.assert_array_equal(raw, original)
+    if policy == "report":
+        np.testing.assert_array_equal(prediction.values, original)
+    else:
+        assert (np.diff(prediction.values.to_numpy(), axis=1) >= 0).all()
+    # A genuine diagnostic mismatch must still fail validation.
+    with pytest.raises(ValueError, match="Raw crossing diagnostics"):
+        replace(prediction, maximum_raw_violation=expected + 0.01)
+
+
 def test_native_round_trip_preserves_crossing_policy(tmp_path: Path) -> None:
     value = _dataset_value()
     config = _config(crossing_policy="report")

@@ -61,7 +61,11 @@ class JointQuantileXGBoostAdapter(XGBoostEstimatorAdapter):
             raise ValueError(
                 "Joint quantile prediction shape must be rows by configured quantiles."
             )
-        differences = np.diff(raw, axis=1)
+        # The prediction contract recomputes diagnostics in float64. Subtract
+        # there too: float32 subtraction can differ by more than its 1e-12
+        # tolerance even though both calculations use identical raw values.
+        # Leave raw itself untouched for lossless prediction provenance.
+        differences = np.diff(np.asarray(raw, dtype=np.float64), axis=1)
         crossings = differences < 0.0
         crossing_rows = int(crossings.any(axis=1).sum())
         maximum_violation = float(np.maximum(-differences, 0.0).max(initial=0.0))
