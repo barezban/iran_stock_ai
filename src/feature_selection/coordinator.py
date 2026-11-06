@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
+import json
+from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
+from src.core.provenance import configuration_fingerprint
+from src.core.run_manifest import RunManifestStore, RunManifest, RunStage, RunOutput, RunReference
+from src.core.exceptions import ArtifactContractError
+from .artifacts import SupervisedSelectionArtifactReader, UnsupervisedSelectionArtifactReader
 from src.targets import PartitionedTargetDatasetReader, TargetDatasetReference, TargetNameSchema
 from src.validation import WalkForwardPlan
 from src.utils.progress import NullProgressReporter, ProgressReporter
@@ -35,6 +41,7 @@ class TwoStageSelectionRunResult:
     supervised: Mapping[SelectionKey, SupervisedSelectionResult]
     feature_reference: ArtifactReference
     target_reference: TargetDatasetReference
+    run_reference: RunReference | None = None
 
     def __post_init__(self) -> None:
         if not self.unsupervised or not self.supervised:
@@ -58,6 +65,9 @@ class TwoStageFeatureSelectionCoordinator:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be a Paths instance.")
         self.paths = paths
+        self.run_store = RunManifestStore(
+            paths.data_dir, Path(paths.feature_data_dir) / "selected_features" / "runs"
+        )
         self.progress = progress if progress is not None else NullProgressReporter()
         if not isinstance(self.progress, ProgressReporter):
             raise TypeError("progress must implement ProgressReporter.report")
@@ -140,13 +150,65 @@ class TwoStageFeatureSelectionCoordinator:
                     prepared,
                     target_names=names,
                 )
+                if set(fold_results) != set(names):
+                    raise ArtifactContractError("Supervised results differ from requested targets.")
                 for target_name in names:
                     key = (target_name, fold.horizon, fold.fold_id)
                     supervised_results[key] = fold_results[target_name]
                 del prepared
+        operation("verifying and publishing completed selection run")
+        expected = {(name, fold.horizon, fold.fold_id): fold
+                    for plan in normalized_plans for fold in plan.folds for name in names}
+        if set(supervised_results) != set(expected):
+            raise ArtifactContractError("Selection run does not cover its requested schema keys.")
+        candidates = {key: value.write_result.schema.reference
+                      for key, value in candidate_results.items()}
+        candidate_reader = UnsupervisedSelectionArtifactReader(self.paths)
+        for ref in candidates.values():
+            if candidate_reader.read(ref).source_feature_reference != resolved_feature:
+                raise ArtifactContractError("Candidate source differs from selection run.")
+        final_reader = SupervisedSelectionArtifactReader(self.paths)
+        outputs = {}
+        for key, value in sorted(supervised_results.items()):
+            saved = final_reader.read(value.write_result.schema.reference)
+            if ((saved.target_name, saved.horizon, saved.fold_id) != key
+                    or saved.fold.data_fingerprint != expected[key].data_fingerprint
+                    or saved.source_feature_reference != resolved_feature
+                    or saved.target_reference != resolved_target
+                    or saved.candidate_reference not in candidates.values()):
+                raise ArtifactContractError("Supervised schema lineage differs from selection run.")
+            outputs[json.dumps(key, separators=(",", ":"))] = RunOutput.artifact(saved.reference)
+        feature_manifest = resolved_feature.load(self.paths.data_dir)
+        symbols = tuple(ref.name for ref in feature_manifest.source_artifacts)
+        manifest = RunManifest(
+            workflow="feature_selection",
+            expected_stages=("inputs", "unsupervised_selection", "supervised_selection"),
+            stages=(
+                RunStage("inputs", {
+                    "features": RunOutput.artifact(resolved_feature),
+                    "targets": RunOutput(asdict(resolved_target)),
+                }),
+                RunStage("unsupervised_selection", {
+                    key: RunOutput.artifact(ref) for key, ref in candidates.items()
+                }),
+                RunStage("supervised_selection", outputs),
+            ),
+            symbols=symbols,
+            configuration_fingerprint=fingerprint({
+                "unsupervised": configuration_fingerprint(self.unsupervised.config),
+                "supervised": configuration_fingerprint(self.supervised.config),
+                "folds": sorted({fold.data_fingerprint for fold in expected.values()}),
+                "targets": sorted(names),
+            }),
+            code_version=fingerprint(Path(__file__).read_bytes()),
+            details={"schema_keys_json": json.dumps(sorted(expected)),
+                     "schema_count": str(len(expected))},
+        )
+        run_reference = self.run_store.publish(manifest)
         return TwoStageSelectionRunResult(
             candidate_results,
             supervised_results,
             resolved_feature,
             resolved_target,
+            run_reference,
         )

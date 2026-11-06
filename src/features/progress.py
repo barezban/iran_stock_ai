@@ -4,12 +4,36 @@ from __future__ import annotations
 import logging
 from contextvars import ContextVar
 from functools import wraps
+from dataclasses import replace
 from threading import RLock
 from time import monotonic
 from typing import Any, Callable
 from uuid import uuid4
 
-from src.utils.progress import ProgressEvent, ProgressStatus
+from src.utils.progress import ProgressEvent, ProgressStatus, ProgressReporter
+
+
+class StockFeatureProgressReporter:
+    """Display market-level stock counts while hiding generator-level events.
+
+    Generation completes after all generators succeed; publication is a separate
+    phase because this coordinator writes outputs after universe computation.
+    The wrapped reporter retains its own throttling and rendering policy.
+    """
+
+    def __init__(self, reporter: ProgressReporter) -> None:
+        if not isinstance(reporter, ProgressReporter):
+            raise TypeError("reporter must implement ProgressReporter.report")
+        self.reporter = reporter
+
+    def report(self, event: ProgressEvent) -> None:
+        if event.task_id not in {"reading", "generation", "publication"}:
+            # Do not hide errors or interruptions from individual stocks.
+            if event.status not in {ProgressStatus.FAILED, ProgressStatus.CANCELLED}:
+                return
+        if event.task_id == "publication":
+            event = replace(event, unit="stocks", operation="stocks published")
+        self.reporter.report(event)
 
 _run: ContextVar[FeatureProgress | None] = ContextVar("feature_progress", default=None)
 _symbol: ContextVar[str | None] = ContextVar("feature_progress_symbol", default=None)
@@ -45,6 +69,26 @@ class FeatureProgress:
     def overall(self, status: ProgressStatus = ProgressStatus.RUNNING) -> None:
         self.emit("publication", status, completed=self.published, total=self.total,
                   unit="artifacts", message=f"Verified reused artifacts: {self.reused}")
+
+
+class CrossSectionalGroupProgressReporter:
+    """Display stocks read and groups completed in their respective phases."""
+
+    def __init__(self, reporter: ProgressReporter) -> None:
+        if not isinstance(reporter, ProgressReporter):
+            raise TypeError("reporter must implement ProgressReporter.report")
+        self.reporter = reporter
+
+    def report(self, event: ProgressEvent) -> None:
+        if event.task_id == "reading":
+            event = replace(event, message=f"{event.completed} / {event.total} stocks read")
+        elif event.task_id == "cross_sectional_groups":
+            event = replace(event, message=f"{event.completed} / {event.total} feature groups generated")
+        elif event.status not in {ProgressStatus.FAILED, ProgressStatus.CANCELLED}:
+            if event.task_id == "publication":
+                return
+            event = replace(event, completed=0, total=None, unit="operations")
+        self.reporter.report(event)
 
 
 def progress() -> FeatureProgress | None:

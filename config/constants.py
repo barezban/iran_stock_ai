@@ -12,7 +12,7 @@ RANDOM_STATE: int = 42
 # Prediction Horizon
 # ======================================
 
-FORECAST_HORIZONS: tuple[int, ...] = (5, 10)
+FORECAST_HORIZONS: tuple[int, ...] = (10,)
 
 # ======================================
 # Walk-forward split

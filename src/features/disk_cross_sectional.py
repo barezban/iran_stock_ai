@@ -132,6 +132,9 @@ class DiskBackedCrossSectionalCoordinator:
                   completed=len(universe), total=len(sources), unit="stocks")
             loaded = self.feature_reader.read(reference)
             universe[reference.name] = loaded.feature_set
+            phase("per-symbol features read", task="reading", symbol=reference.name,
+                  completed=len(universe), total=len(sources), unit="stocks",
+                  status=ProgressStatus.RUNNING)
         phase("per-symbol features loaded", task="reading", completed=len(universe),
               total=len(sources), unit="stocks", status=ProgressStatus.COMPLETED)
         pipeline = CrossSectionalFeaturePipeline(

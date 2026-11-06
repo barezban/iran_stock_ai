@@ -60,7 +60,7 @@ class SupervisedFeatureSelectorConfig:
             "shap": 0.50,
         }
     )
-    ensemble_min_score: float = 0.30
+    ensemble_min_score: float = 0.10
     ensemble_top_k: int | None = None
 
     def __post_init__(self) -> None:

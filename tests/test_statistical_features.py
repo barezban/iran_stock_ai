@@ -199,3 +199,54 @@ def test_sign_entropy_preserves_warmup_and_distinguishes_flat_returns() -> None:
     assert entropy.iloc[3] == pytest.approx(1.0)
     assert concentration.iloc[3] == pytest.approx(0.0)
     assert entropy.dropna().between(0.0, 1.0).all()
+
+
+@pytest.mark.parametrize(
+    ("returns", "window", "minimum"),
+    [
+        ([0.01, -0.02, 0.03], 3, 1),
+        ([0.01, -0.02, 0.03, -0.06], 4, 2),
+        ([0.01, -0.02, 0.03, -0.06, 0.0], 5, 2),
+        ([0.01, -0.02, 0.03, -0.06, 0.0] * 2, 10, 3),
+        ([0.01, -0.02, 0.03, -0.06, 0.0] * 4, 20, 6),
+    ],
+)
+def test_directional_volatility_matches_observed_sign_dispersion(
+    returns: list[float], window: int, minimum: int,
+) -> None:
+    frame = _market_frame(len(returns) + 1)
+    close = 100.0 * np.exp(np.r_[0.0, np.cumsum(returns)])
+    for column in (OPEN, CLOSE):
+        frame[column] = close
+    frame[HIGH] = close + 1.0
+    frame[LOW] = close - 1.0
+    generator = StatisticalFeatures(StatisticalConfig(statistical_windows=(window,)))
+    result = generator.transform(frame)
+    for row in range(len(frame)):
+        observed = np.asarray(returns[max(0, row - window):row])
+        positive = observed[observed > 0]
+        negative = observed[observed < 0]
+        upside = np.std(positive, ddof=0) if len(positive) >= minimum else np.nan
+        downside = np.std(negative, ddof=0) if len(negative) >= minimum else np.nan
+        for name, expected in (
+            ("UpsideVolatility", upside),
+            ("DownsideVolatility", downside),
+            ("VolatilityAsymmetry", upside - downside),
+        ):
+            actual = result[f"STAT_{name}{window}"].iloc[row]
+            if np.isnan(expected):
+                assert np.isnan(actual)
+            else:
+                assert actual == pytest.approx(expected, abs=1e-7)
+    assert pd.notna(result[f"STAT_VolatilityAsymmetry{window}"].iloc[-1])
+
+
+@pytest.mark.parametrize("direction", (-1.0, 0.0, 1.0))
+def test_asymmetry_preserves_missing_when_a_direction_is_unavailable(direction: float) -> None:
+    frame = _market_frame(15)
+    close = 100.0 * np.exp(direction * np.arange(15) * 0.01)
+    frame[OPEN] = frame[CLOSE] = close
+    frame[HIGH] = close + 1.0
+    frame[LOW] = close - 1.0
+    result = StatisticalFeatures(StatisticalConfig(statistical_windows=(5,))).transform(frame)
+    assert result["STAT_VolatilityAsymmetry5"].isna().all()

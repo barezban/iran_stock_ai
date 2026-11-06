@@ -410,10 +410,14 @@ class RunManifestStore:
         )
 
     def collection(
-        self, workflow: str, stage: ArtifactStage
+        self, workflow: str, stage: ArtifactStage,
+        *, reference: RunReference | None = None,
     ) -> tuple[ArtifactReference, ...]:
         """Resolve one complete universe, never a union of individual pointers."""
-        manifest = self.read(self._latest_reference(workflow))
+        pinned = reference if reference is not None else self._latest_reference(workflow)
+        if pinned.workflow != workflow:
+            raise ArtifactContractError("Collection reference selects another workflow.")
+        manifest = self.read(pinned)
         if (
             manifest.expected_stages != (workflow,)
             or manifest.stages[0].symbol_stage is not stage

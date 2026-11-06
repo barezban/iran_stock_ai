@@ -164,9 +164,10 @@ def test_disk_cross_sectional_phase_matches_unpartitioned_pipeline_and_keeps_lin
 
     assert events[-1].status is ProgressStatus.COMPLETED
     assert events[-1].completed == events[-1].total == 1
-    families = [e for e in events if e.operation and e.operation.startswith('cross-sectional family:')]
+    families = [e for e in events if e.operation and e.operation.startswith('generated group:')]
     assert len(families) == 7
-    assert [e.completed for e in families] == list(range(7))
+    assert [e.completed for e in families] == list(range(1, 8))
+    assert all(e.total == 7 and e.unit == 'feature groups' for e in families)
     assert any(e.operation == 'assembling and validating full market panel' for e in events)
     assert any(e.operation == 'publishing cross-sectional artifact' for e in events)
 

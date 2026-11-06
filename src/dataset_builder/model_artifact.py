@@ -26,6 +26,7 @@ from src.core.artifacts import (
     sha256_file,
 )
 from src.core.dataset import Dataset
+from src.core.run_manifest import RunManifestStore, RunReference
 from src.core.exceptions import ArtifactContractError
 from src.feature_selection import (
     SupervisedSelectionArtifactReader,
@@ -295,6 +296,44 @@ class ModelDatasetArtifactReader:
     def __init__(self, paths: Paths = DEFAULT_PATHS) -> None:
         self.paths = paths
         self.selection_reader = SupervisedSelectionArtifactReader(paths)
+
+    def completed_references(self, run_reference: RunReference | None = None) -> dict[ModelDatasetKey, ArtifactReference]:
+        """Pin one complete dataset collection, never a union of per-key pointers."""
+        store = RunManifestStore(self.paths.data_dir, Path(self.paths.dataset_data_dir) / "runs")
+        run = store.read(run_reference or store.latest("dataset_building"))
+        if run.workflow != "dataset_building" or run.expected_stages != ("inputs", "selections", "datasets"):
+            raise ArtifactContractError("Unexpected completed dataset-run structure.")
+        inputs, selections, datasets = run.stages
+        try:
+            expected = {ModelDatasetKey(*key) for key in json.loads(run.details["dataset_keys_json"])}
+            result = {}
+            if set(selections.outputs) != set(datasets.outputs):
+                raise ArtifactContractError("Dataset collection selection coverage differs.")
+            for label, output in datasets.outputs.items():
+                key = ModelDatasetKey(*json.loads(label))
+                reference = ArtifactReference(**output.reference)
+                manifest = reference.load(self.paths.data_dir)
+                selection_ref = ArtifactReference(**selections.outputs[label].reference)
+                schema = self.selection_reader.read(selection_ref)
+                attrs = manifest.attributes
+                if (key in result or reference.stage != ArtifactStage.DATASETS
+                        or attrs.get("artifact_kind") != "target_fold_model_dataset"
+                        or manifest.source_artifacts != (selection_ref,)
+                        or key != ModelDatasetKey(schema.target_name, schema.horizon, schema.fold_id)
+                        or key != ModelDatasetKey(attrs["target_name"], attrs["horizon"], attrs["fold_id"])
+                        or attrs.get("fold_fingerprint") != schema.fold.data_fingerprint
+                        or attrs.get("feature_columns_json") != json.dumps(schema.selected_features)
+                        or schema.source_feature_reference.to_dict() != dict(inputs.outputs["features"].reference)
+                        or asdict(schema.target_reference) != dict(inputs.outputs["targets"].reference)):
+                    raise ArtifactContractError("Completed dataset lineage is inconsistent.")
+                result[key] = reference
+            if not expected or set(result) != expected or len(result) != int(run.details["dataset_count"]):
+                raise ArtifactContractError("Completed dataset coverage is inconsistent.")
+            return dict(sorted(result.items()))
+        except ArtifactContractError:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError("Invalid completed dataset-run metadata.") from error
 
     def reusable(
         self, schema: SupervisedSelectionSchema, *,

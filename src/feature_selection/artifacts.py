@@ -21,6 +21,7 @@ from src.core.artifacts import (
     sha256_file,
 )
 from src.core.cache import fingerprint
+from src.core.run_manifest import RunManifestStore, RunReference
 from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
 from src.targets.dataset_writer import TargetDatasetReference
@@ -594,6 +595,43 @@ class SupervisedSelectionArtifactReader:
 
     def latest(self, selection_name: str) -> ArtifactReference:
         return self.store.latest(selection_name)
+
+    def completed_references(self, run_reference: RunReference | None = None) -> tuple[ArtifactReference, ...]:
+        """Read exactly one verified completed selection run; never merge pointers.
+
+        Missing/corrupt completed state fails closed. Explicit historical schema
+        references remain usable by the dataset builder independently of this API.
+        """
+        store = RunManifestStore(self.paths.data_dir,
+                                 Path(self.paths.feature_data_dir) / "selected_features" / "runs")
+        run = store.read(run_reference or store.latest("feature_selection"))
+        if (run.workflow != "feature_selection" or run.expected_stages != (
+                "inputs", "unsupervised_selection", "supervised_selection")):
+            raise ArtifactContractError("Unexpected completed selection-run structure.")
+        inputs, candidates, outputs = run.stages
+        try:
+            expected = {tuple(key) for key in json.loads(run.details["schema_keys_json"])}
+            references = []
+            observed = set()
+            for encoded_key, output in outputs.outputs.items():
+                reference = ArtifactReference(**output.reference)
+                schema = self.read(reference)
+                key = (schema.target_name, schema.horizon, schema.fold_id)
+                if (tuple(json.loads(encoded_key)) != key or key in observed
+                        or schema.source_feature_reference.to_dict() != dict(inputs.outputs["features"].reference)
+                        or asdict(schema.target_reference) != dict(inputs.outputs["targets"].reference)
+                        or not any(schema.candidate_reference.to_dict() == dict(c.reference)
+                                   for c in candidates.outputs.values())):
+                    raise ArtifactContractError("Completed selection schema lineage is inconsistent.")
+                observed.add(key)
+                references.append((key, reference))
+            if not expected or observed != expected or len(observed) != int(run.details["schema_count"]):
+                raise ArtifactContractError("Completed selection schema coverage is inconsistent.")
+        except ArtifactContractError:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise ArtifactContractError("Invalid completed selection-run metadata.") from error
+        return tuple(ref for _, ref in sorted(references))
 
     def latest_all(self) -> tuple[ArtifactReference, ...]:
         """Return every latest supervised schema in deterministic key order."""

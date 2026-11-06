@@ -147,3 +147,31 @@ Missing, incompatible or legacy publications without saved audits use the normal
 build path. Legacy outputs therefore require one rebuild before early reuse is
 available. Corrupt referenced manifests or matching payloads fail closed rather
 than being silently overwritten. No existing immutable artifact is modified.
+
+## Completed dataset-run publication
+
+After all requested schemas produce valid datasets (including early reuse), the
+builder publishes a completed collection under
+`data/datasets/runs/dataset_building/<run-id>/manifest.json` and atomically activates
+`LATEST_COMPLETED.json` in that workflow directory. The result exposes the
+lightweight `run_reference`; `build()` continues returning the dataset mapping.
+
+The manifest contains pinned feature/target inputs, exact selection references,
+and exact dataset references keyed by JSON `[target, horizon, fold]`, plus requested
+key coverage, source symbols, configuration/code identity and result fingerprint.
+Datasets are checked against their selection key, fold, feature order and lineage
+before publication. The shared run store verifies referenced artifact payload
+checksums before activation. A failure or interruption does not activate a partial
+collection; individual artifacts already written remain immutable and reusable.
+
+Equivalent repeated builds return the same run identity. A smaller completed build
+lists only its requested keys, never adding older per-key latest datasets. Read a
+specific collection with `builder.run_store.read(result.run_reference)`.
+Model-training default discovery now uses this collection through
+`ModelDatasetArtifactReader.completed_references()`. Pass a `RunReference` to read
+an explicit historical collection. `ModelDatasetInputLoader.inspect_all()` without
+arguments discovers and validates the latest completed collection; supplying a
+mapping preserves explicit replay. The training notebook uses the same discovery
+before applying any fold filter. Legacy per-key directories are not automatically
+treated as complete runs. Missing, corrupt or inconsistent run state fails closed,
+without fallback to per-key latest pointers.

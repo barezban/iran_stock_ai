@@ -226,10 +226,12 @@ class ModelDatasetInputLoader:
 
     def inspect_all(
         self,
-        references: Mapping[ModelDatasetKey, ArtifactReference],
+        references: Mapping[ModelDatasetKey, ArtifactReference] | None = None,
     ) -> ModelDatasetCatalog:
-        """Validate all explicit references without retaining loaded datasets."""
-        normalized = self._references(references)
+        """Validate explicit inputs or the latest completed dataset collection."""
+        normalized = self._references(
+            self.dataset_reader.completed_references() if references is None else references
+        )
         descriptors: dict[ModelDatasetKey, ModelDatasetDescriptor] = {}
         target_configs: dict[TargetDatasetReference, TargetConfig] = {}
         for key, reference in normalized.items():

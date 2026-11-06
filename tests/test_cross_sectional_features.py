@@ -76,6 +76,29 @@ def test_cross_sectional_transform_completes_sector_and_weighted_stages() -> Non
     assert result[list(expected)].notna().all().all()
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_group_progress_counts_only_completed_groups(monkeypatch, fail):
+    events = []
+    monkeypatch.setattr("src.features.cross_sectional.phase",
+                        lambda operation, **kwargs: events.append((operation, kwargs)))
+    generator = CrossSectionalFeatures(CrossSectionalConfig(
+        minimum_symbols=3, minimum_sector_symbols=3, strict_source_columns=False))
+    if fail:
+        def broken(*args):
+            raise RuntimeError("group failed")
+        monkeypatch.setattr(generator, "_volatility_risk_features", broken)
+        with pytest.raises(RuntimeError, match="group failed"):
+            generator.transform(_panel())
+    else:
+        generator.transform(_panel())
+    counts = [event["completed"] for _, event in events
+              if event.get("task") == "cross_sectional_groups"]
+    assert counts == sorted(counts)
+    assert counts[-1] == (2 if fail else 7)
+    assert all(event["total"] == 7 for _, event in events
+               if event.get("task") == "cross_sectional_groups")
+
+
 def test_sector_leadership_is_ranked_independently_within_each_sector() -> None:
     generator = CrossSectionalFeatures(
         CrossSectionalConfig(

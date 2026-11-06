@@ -126,3 +126,33 @@ does not introduce resume behavior or change parallelism.
 
 Lower-level pipelines stay silent outside the two-stage coordinator's run-local
 context; context is propagated explicitly to its target-fit thread workers.
+
+## Completed selection-run publication
+
+`TwoStageFeatureSelectionCoordinator.run()` returns `result.run_reference` after
+all requested target/horizon/fold schemas have been persisted and revalidated.
+The immutable manifest lives under
+`data/features/selected_features/runs/feature_selection/<run-id>/manifest.json`;
+`LATEST_COMPLETED.json` in the workflow directory activates that exact collection.
+
+The manifest records pinned feature and target inputs, all unsupervised candidate
+references, supervised schemas keyed by JSON `[target, horizon, fold]`, the exact
+requested key set, fold/configuration identity and the source symbol universe.
+Completion is relative to the requested plans/targets: a deliberately smaller
+run does not inherit old folds or targets from individual LATEST pointers.
+
+Before publication the coordinator checks persisted schema identity, fold,
+candidate membership and feature/target lineage. The shared `RunManifestStore`
+verifies direct artifact payload checksums, publishes immutably and activates the
+completed pointer atomically. Failure leaves the previous pointer intact; any
+already-written individual schemas are not a completed collection by themselves.
+
+Use `RunManifestStore(paths.data_dir, paths.feature_data_dir / 'selected_features'
+/ 'runs').read(result.run_reference)` for explicit checksum-verified readback.
+`SupervisedSelectionArtifactReader.completed_references()` resolves and verifies
+the latest completed collection. Pass a `RunReference` to replay an older complete
+run. Dataset building and its notebook use this method by default, never merging
+per-key pointers. Missing, corrupt or inconsistent run state fails closed.
+`latest_all()` remains a legacy per-key inspection API, not the builder default.
+Old selections remain usable through explicit references; historical runs are not
+retroactively declared complete.

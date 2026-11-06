@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Sequence
@@ -14,6 +15,7 @@ from config.constants import TARGET_RELEVANCE
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
+from src.core.run_manifest import RunManifestStore, RunManifest, RunStage, RunOutput, RunReference
 from src.core.provenance import configuration_fingerprint
 from src.core.exceptions import DatasetBuildError
 from src.utils.progress import NullProgressReporter, ProgressReporter, ProgressStatus
@@ -83,6 +85,7 @@ class SupervisedDatasetBuildResult:
     feature_reference: ArtifactReference
     target_reference: TargetDatasetReference
     result_fingerprint: str
+    run_reference: RunReference | None = None
 
     def __post_init__(self) -> None:
         artifacts = dict(self.artifacts)
@@ -95,6 +98,11 @@ class SupervisedDatasetBuildResult:
             raise ValueError("Report dataset references differ from artifacts.")
         if not isinstance(self.result_fingerprint, str) or len(self.result_fingerprint) != 64:
             raise ValueError("result_fingerprint must be a SHA-256 fingerprint.")
+        if self.run_reference is not None and (
+            not isinstance(self.run_reference, RunReference)
+            or self.run_reference.workflow != "dataset_building"
+        ):
+            raise ValueError("run_reference must identify a dataset_building run.")
         object.__setattr__(self, "artifacts", MappingProxyType(artifacts))
         object.__setattr__(self, "reports", reports)
 
@@ -118,6 +126,7 @@ class SupervisedWalkForwardDatasetBuilder:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be Paths.")
         self.paths = paths
+        self.run_store = RunManifestStore(paths.data_dir, Path(paths.dataset_data_dir) / "runs")
         if type(provenance_block_size) is not int or provenance_block_size < 1:
             raise ValueError("provenance_block_size must be a positive integer")
         self.provenance_block_size = provenance_block_size
@@ -164,7 +173,7 @@ class SupervisedWalkForwardDatasetBuilder:
         """Execute a build with isolated, non-persisted progress state."""
         progress.phase("reading supervised selection schemas")
         references = (
-            self.selection_reader.latest_all()
+            self.selection_reader.completed_references()
             if selection_references is None
             else tuple(selection_references)
         )
@@ -276,13 +285,56 @@ class SupervisedWalkForwardDatasetBuilder:
                 ],
             }
         )
-        return SupervisedDatasetBuildResult(
+        result = SupervisedDatasetBuildResult(
             artifacts=artifacts,
             reports=ordered_reports,
             feature_reference=feature_reference,
             target_reference=target_reference,
             result_fingerprint=identity,
         )
+        progress.phase("verifying and publishing completed dataset collection")
+        schema_by_key = {
+            ModelDatasetKey(s.target_name, s.horizon, s.fold_id): s for s in schemas
+        }
+        if set(artifacts) != set(schema_by_key):
+            raise DatasetBuildError("Dataset collection does not cover requested selection keys.")
+        dataset_outputs = {}
+        selection_outputs = {}
+        for key, ref in sorted(artifacts.items()):
+            schema = schema_by_key[key]
+            manifest = ref.load(self.paths.data_dir)
+            attrs = manifest.attributes
+            if (manifest.source_artifacts != (schema.reference,)
+                    or attrs.get("target_name") != key.target_name
+                    or attrs.get("horizon") != key.horizon
+                    or attrs.get("fold_id") != key.fold_id
+                    or attrs.get("fold_fingerprint") != schema.fold.data_fingerprint
+                    or attrs.get("feature_columns_json") != json.dumps(schema.selected_features)
+                    or attrs.get("target_dataset_id") != target_reference.dataset_id
+                    or attrs.get("candidate_artifact_id") != schema.candidate_reference.artifact_id):
+                raise DatasetBuildError("Published dataset collection lineage is inconsistent.")
+            label = json.dumps([key.target_name, key.horizon, key.fold_id], separators=(",", ":"))
+            dataset_outputs[label] = RunOutput.artifact(ref)
+            selection_outputs[label] = RunOutput.artifact(schema.reference)
+        feature_manifest = feature_reference.load(self.paths.data_dir)
+        run = RunManifest(
+            workflow="dataset_building",
+            expected_stages=("inputs", "selections", "datasets"),
+            stages=(
+                RunStage("inputs", {"features": RunOutput.artifact(feature_reference),
+                                    "targets": RunOutput(asdict(target_reference))}),
+                RunStage("selections", selection_outputs),
+                RunStage("datasets", dataset_outputs),
+            ),
+            symbols=tuple(ref.name for ref in feature_manifest.source_artifacts),
+            configuration_fingerprint=configuration_identity,
+            code_version=code_version,
+            details={"dataset_keys_json": json.dumps([
+                [key.target_name, key.horizon, key.fold_id] for key in sorted(artifacts)]),
+                     "dataset_count": str(len(artifacts)),
+                     "result_fingerprint": identity},
+        )
+        return replace(result, run_reference=self.run_store.publish(run))
 
     def build(
         self,
@@ -410,18 +462,23 @@ class SupervisedWalkForwardDatasetBuilder:
             feature_digest = fingerprint(X)
         y = training[schema.target_name]
         provenance = schema.training_provenance
-        if (
-            tuple(provenance.columns) != candidate.selected_features
-            or provenance.rows != len(training)
-            or provenance.feature_fingerprint != feature_digest
-            or provenance.target_fingerprint != fingerprint(y)
-            or provenance.index_start != repr(training.index[0])
-            or provenance.index_end != repr(training.index[-1])
-        ):
+        checks = {
+            "columns": (tuple(provenance.columns), candidate.selected_features),
+            "rows": (provenance.rows, len(training)),
+            "feature_fingerprint": (provenance.feature_fingerprint, feature_digest),
+            "target_fingerprint": (provenance.target_fingerprint, fingerprint(y)),
+            "index_start": (provenance.index_start, repr(training.index[0])),
+            "index_end": (provenance.index_end, repr(training.index[-1])),
+        }
+        mismatches = [
+            f"{name}: saved={saved!r}, reconstructed={actual!r}"
+            for name, (saved, actual) in checks.items() if saved != actual
+        ]
+        if mismatches:
             raise DatasetBuildError(
                 "Supervised selection training provenance cannot be reproduced "
                 f"for target={schema.target_name}, horizon={schema.horizon}, "
-                f"fold={schema.fold_id}."
+                f"fold={schema.fold_id}. Mismatches: " + "; ".join(mismatches)
             )
 
     @staticmethod

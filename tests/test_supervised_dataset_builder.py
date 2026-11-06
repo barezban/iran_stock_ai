@@ -313,7 +313,11 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
         return original_join_keys(self, *args, **kwargs)
 
     monkeypatch.setattr(FeatureTargetJoiner, "join_keys", join_keys)
-    result = builder.build_all(references)
+    monkeypatch.setattr(builder.selection_reader, "completed_references", lambda: tuple(references))
+    def forbidden_discovery():
+        raise AssertionError("per-key discovery must not be used")
+    monkeypatch.setattr(builder.selection_reader, "latest_all", forbidden_discovery)
+    result = builder.build_all()
     assert len(plan_joins) == 1  # Six target schemas share one eligible plan.
     original_validate = builder._validate_training_fit
     def forbid_reconstruction(*args, **kwargs):
@@ -323,6 +327,45 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     assert repeated.artifacts == result.artifacts
     assert repeated.reports == result.reports
     assert repeated.result_fingerprint == result.result_fingerprint
+    assert result.run_reference is not None
+    assert repeated.run_reference == result.run_reference
+    completed = builder.run_store.read(result.run_reference)
+    import json
+    assert completed.workflow == "dataset_building"
+    assert completed.details["dataset_count"] == "6"
+    expected_outputs = {
+        json.dumps([key.target_name, key.horizon, key.fold_id], separators=(",", ":")): ref.to_dict()
+        for key, ref in result.artifacts.items()
+    }
+    assert {key: dict(output.reference) for key, output in completed.stages[-1].outputs.items()} == expected_outputs
+    assert set(completed.stages[-2].outputs) == set(expected_outputs)
+    from src.core.run_manifest import RunStage
+    from src.core.exceptions import ArtifactContractError
+    discovery = ModelDatasetArtifactReader(paths)
+    assert discovery.completed_references() == dict(result.artifacts)
+    assert discovery.completed_references(result.run_reference) == dict(result.artifacts)
+    label = next(iter(completed.stages[-1].outputs))
+    subset = replace(completed, stages=(completed.stages[0],
+        RunStage("selections", {label: completed.stages[-2].outputs[label]}),
+        RunStage("datasets", {label: completed.stages[-1].outputs[label]})),
+        details={"dataset_keys_json": json.dumps([json.loads(label)]), "dataset_count": "1"})
+    builder.run_store.publish(subset)
+    assert len(discovery.completed_references()) == 1  # Old per-key pointers still exist.
+    assert len(discovery.completed_references(result.run_reference)) == 6
+    broken = replace(subset, details=dict(completed.details))
+    broken_ref = builder.run_store.publish(broken)
+    with pytest.raises(ArtifactContractError, match="coverage"):
+        discovery.completed_references(broken_ref)
+    builder.run_store.publish(completed)
+    pointer = builder.run_store.root / "dataset_building" / "LATEST_COMPLETED.json"
+    previous_pointer = pointer.read_bytes()
+    def interrupted_publication(manifest):
+        raise RuntimeError("collection verification failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(builder.run_store, "_verify_outputs", interrupted_publication)
+        with pytest.raises(RuntimeError, match="collection verification"):
+            builder.build_all(references)
+    assert pointer.read_bytes() == previous_pointer
     assert len(plan_joins) == 1
     monkeypatch.setattr(builder, "_validate_training_fit", original_validate)
     # Keep existing assertions scoped to the first run's progress.
@@ -520,6 +563,7 @@ def test_plan_cache_is_run_scoped_and_cleared_on_failure(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="publication interrupted"):
             builder.build_all(references)
         assert instances[-1]._training is None
+        assert not (builder.run_store.root / "dataset_building" / "LATEST_COMPLETED.json").exists()
     assert len(instances) == 2
     assert instances[0] is not instances[1]
 
@@ -580,6 +624,16 @@ def test_legacy_publication_reconstructs_instead_of_early_reuse(tmp_path, monkey
     calls.clear()
     builder.build_all(references)
     assert not calls
+
+
+def test_dataset_discovery_requires_a_completed_manifest(tmp_path):
+    from src.core.exceptions import ArtifactContractError
+    from src.models import ModelDatasetInputLoader
+    paths = Paths(project_root=tmp_path)
+    with pytest.raises(ArtifactContractError, match="No completed"):
+        ModelDatasetArtifactReader(paths).completed_references()
+    with pytest.raises(ArtifactContractError, match="No completed"):
+        ModelDatasetInputLoader(paths).inspect_all()
 
 
 def test_builder_rejects_incomplete_target_coverage(tmp_path) -> None:

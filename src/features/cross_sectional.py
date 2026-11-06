@@ -51,6 +51,7 @@ Planned iterations
 
 from __future__ import annotations
 from .progress import phase
+from src.utils.progress import ProgressStatus
 
 from dataclasses import dataclass, fields
 from typing import Literal, Sequence
@@ -1197,37 +1198,32 @@ class CrossSectionalFeatures(BaseFeatureGenerator):
         # Future iterations
         #######################################################################
 
-        phase("cross-sectional family: return and momentum", completed=0, total=7, unit="families")
-        data = self._return_momentum_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        phase("cross-sectional family: volume and liquidity", completed=1, total=7, unit="families")
-        data = self._volume_liquidity_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        phase("cross-sectional family: volatility and risk", completed=2, total=7, unit="families")
-        data = self._volatility_risk_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        phase("cross-sectional family: technical strength", completed=3, total=7, unit="families")
-        data = self._technical_strength_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        phase("cross-sectional family: sector relative", completed=4, total=7, unit="families")
-        data = self._sector_relative_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        phase("cross-sectional family: composites", completed=5, total=7, unit="families")
-        data = self._composite_features(data, cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        phase("cross-sectional family: intelligence", completed=6, total=7, unit="families")
-        data = self._cross_sectional_intelligence(data, cache)
-
-        phase("cross-sectional families computed; finalizing features", completed=7, total=7, unit="families")
-        data = self.finalize_frame(data, source_columns)
+        groups = (
+            ("return and momentum", self._return_momentum_features),
+            ("volume and liquidity", self._volume_liquidity_features),
+            ("volatility and risk", self._volatility_risk_features),
+            ("technical strength", self._technical_strength_features),
+            ("sector relative", self._sector_relative_features),
+            ("composites", self._composite_features),
+            ("intelligence", self._cross_sectional_intelligence),
+        )
+        for index, (name, generate) in enumerate(groups):
+            phase(f"generating group: {name}", task="cross_sectional_groups",
+                  completed=index, total=len(groups), unit="feature groups")
+            data = generate(data, cache)
+            if index < len(groups) - 1:
+                data = self.flush_feature_batch(data, continue_batch=True)
+            else:
+                data = self.finalize_frame(data, source_columns)
+            phase(f"generated group: {name}", task="cross_sectional_groups",
+                  completed=index + 1, total=len(groups), unit="feature groups",
+                  status=ProgressStatus.COMPLETED if index + 1 == len(groups)
+                  else ProgressStatus.STARTED)
         if self._config.fillna:
+            phase("sanitizing generated features after group generation", task="sanitization")
             data = self._sanitize(data, self.generated_features)
+            phase("generated feature sanitization completed", task="sanitization",
+                  status=ProgressStatus.COMPLETED)
         return data
 
     @staticmethod

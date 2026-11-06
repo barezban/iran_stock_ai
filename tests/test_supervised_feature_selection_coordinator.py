@@ -480,6 +480,49 @@ def test_two_stage_coordinator_prepares_each_fold_once_for_all_targets(
         target_reference=target_reference,
     )
 
+    assert result.run_reference is not None
+    from src.core.run_manifest import RunManifestStore
+    import json
+    store = RunManifestStore(paths.data_dir, paths.feature_data_dir / "selected_features" / "runs")
+    saved_run = store.read(result.run_reference)
+    assert saved_run.workflow == "feature_selection"
+    assert saved_run.stages[-1].outputs.keys() == {
+        json.dumps(key, separators=(",", ":")) for key in result.supervised
+    }
+    assert {output.reference["artifact_id"] for output in saved_run.stages[-1].outputs.values()} == {
+        value.write_result.schema.reference.artifact_id for value in result.supervised.values()
+    }
+    assert store.publish(saved_run) == result.run_reference
+    from src.feature_selection import SupervisedSelectionArtifactReader
+    from src.core.run_manifest import RunStage
+    from dataclasses import replace
+    schema_reader = SupervisedSelectionArtifactReader(paths)
+    expected_refs = tuple(value.write_result.schema.reference for _, value in sorted(result.supervised.items()))
+    assert schema_reader.completed_references() == expected_refs
+    # A smaller new run must not inherit the other per-key latest schemas.
+    only_key, only_output = next(iter(saved_run.stages[-1].outputs.items()))
+    subset = replace(saved_run,
+        stages=(*saved_run.stages[:-1], RunStage("supervised_selection", {only_key: only_output})),
+        details={"schema_keys_json": json.dumps([json.loads(only_key)]), "schema_count": "1"})
+    subset_ref = store.publish(subset)
+    assert len(schema_reader.latest_all()) == 3
+    assert len(schema_reader.completed_references()) == 1
+    assert schema_reader.completed_references(result.run_reference) == expected_refs
+    incomplete = replace(subset, details=dict(saved_run.details))
+    incomplete_ref = store.publish(incomplete)
+    from src.core.exceptions import ArtifactContractError
+    with pytest.raises(ArtifactContractError, match="coverage"):
+        schema_reader.completed_references(incomplete_ref)
+    store.publish(saved_run)
+    # A broken publication must not replace the completed collection pointer.
+    pointer = store.root / "feature_selection" / "LATEST_COMPLETED.json"
+    previous = pointer.read_bytes()
+    def reject_outputs(manifest):
+        raise RuntimeError("checksum verification failed")
+    monkeypatch.setattr(store, "_verify_outputs", reject_outputs)
+    with pytest.raises(RuntimeError, match="checksum verification"):
+        store.publish(saved_run)
+    assert pointer.read_bytes() == previous
     assert len(result.supervised) == 3
     assert tuple(key[0] for key in result.supervised) == (
         "Target_MaxReturn",

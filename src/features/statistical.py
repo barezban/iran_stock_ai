@@ -141,6 +141,7 @@ class StatisticalFeatures(BaseFeatureGenerator):
         
         metadata = FeatureMetadata(
             name="StatisticalFeatures",
+            version="1.0.1",
             category="statistical",
             description="Statistical feature generator.",
             feature_prefix=self._config.feature_prefix,
@@ -414,15 +415,21 @@ class StatisticalFeatures(BaseFeatureGenerator):
         negative_return = log_return.where(log_return < 0)
 
         for window in windows:
+            # Both sign-conditioned estimates must fit in the same window.
+            # Three observations per sign is impossible for windows below six.
+            # Preserve the existing threshold for larger windows, capping it
+            # at half the window for short horizons. For window=3, ddof=0
+            # permits a singleton estimate (zero population dispersion).
+            minimum_directional_observations = min(max(3, window // 3), window // 2)
             upside_vol = positive_return.rolling(
                 window=window,
-                min_periods=max(3, window // 3),
+                min_periods=minimum_directional_observations,
             ).std(ddof=0)
 
             downside_vol = (
                 negative_return.rolling(
                     window=window,
-                    min_periods=max(3, window // 3),
+                    min_periods=minimum_directional_observations,
                 )
                 .std(ddof=0)
                 .abs()

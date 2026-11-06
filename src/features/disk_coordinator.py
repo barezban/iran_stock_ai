@@ -276,10 +276,13 @@ class DiskBackedFeatureCoordinator:
                     outcomes[symbol] = future.result()
                 except Exception as error:
                     outcomes[symbol] = _SymbolOutcome(None, error)
-                phase("stock computations finished (including failures)", task="generation",
-                      completed=len(outcomes), total=len(source_references), unit="stocks",
+                successful = sum(outcome.error is None for outcome in outcomes.values())
+                phase("stocks with all features generated", task="generation",
+                      completed=successful, total=len(source_references), unit="stocks",
+                      symbol=symbol, message=f"Failed stocks: {len(outcomes) - successful}",
                       status=ProgressStatus.RUNNING)
-        phase("stock computations finished", task="generation", completed=len(outcomes),
+        successful = sum(outcome.error is None for outcome in outcomes.values())
+        phase("stock computations finished", task="generation", completed=successful,
               total=len(source_references), unit="stocks",
               status=ProgressStatus.FAILED if any(o.error for o in outcomes.values()) else ProgressStatus.COMPLETED)
         failures = tuple(
