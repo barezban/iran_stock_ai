@@ -47,12 +47,13 @@ class ConsecutiveConfig:
     int_dtype: str = "int16"
     strict_range_validation: bool = False
     feature_prefix: str = "CONS"
+    fluctuation_range: float = 0.1
 
     directional_windows: tuple[int, ...] = (3, 5, 10)
     persistence_windows: tuple[int, ...] = (3, 5)
     monotonic_windows: tuple[int, ...] = (3, 5)
 
-    neutral_body_ratio: float = 0.05
+    neutral_body_ratio: float = 0.001
 
     def __post_init__(self) -> None:
         validate_common_config(self)
@@ -115,8 +116,6 @@ class CandleConsecutiveCache:
 
     body_ratio: pd.Series
 
-    midpoint: pd.Series
-
     ###########################################################################
     # Candle direction
     ###########################################################################
@@ -127,31 +126,25 @@ class CandleConsecutiveCache:
 
     neutral: pd.Series
 
-    ###########################################################################
-    # Structural states
-    ###########################################################################
-
     higher_high: pd.Series
-
     lower_high: pd.Series
-
     higher_low: pd.Series
-
     lower_low: pd.Series
+    higher_candle: pd.Series
+    lower_candle: pd.Series
 
     higher_close: pd.Series
-
     lower_close: pd.Series
 
-    equal_close: pd.Series
+    higher_open: pd.Series
+    lower_open: pd.Series
 
-    body_expanding: pd.Series
+    expanding_range: pd.Series
+    contracting_range: pd.Series
 
-    body_contracting: pd.Series
+    expanding_body: pd.Series
+    contracting_body: pd.Series
 
-    range_expanding: pd.Series
-
-    range_contracting: pd.Series
 
 ###############################################################################
 # Feature Generator
@@ -211,45 +204,50 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         cfg = self._config
 
-        open_ = external_cache.open
+        fluctuation_range_coefficient = cfg.fluctuation_range
 
-        high = external_cache.high
+        o = external_cache.open
+        c = external_cache.close
+        h = external_cache.high
+        l = external_cache.low  # noqa: E741
+        final = external_cache.final
 
-        low = external_cache.low
-
-        close = external_cache.close
-
-        midpoint = (high + low) / 2
+        previous_h = external_cache.previous_high
+        previous_l = external_cache.previous_low
+        previous_c = external_cache.previous_close
+        previous_o = external_cache.previous_open
 
         #######################################################################
         # Candle geometry
         #######################################################################
 
-        body = (close - open_)
-
+        body = (c - o)
+        candle_range = (h - l).clip(lower=EPS)
+        
         body_abs = body.abs()
-
-        candle_range = (high - low).clip(lower=EPS)
-
-        body_ratio = (body_abs / candle_range)
+        
+        previous_body = body_abs.shift(1)
+        previous_range = candle_range.shift(1)
+        
+        body_ratio = body / (fluctuation_range_coefficient * final)
 
         #######################################################################
         # Direction
         #######################################################################
 
         neutral = (
-            body_ratio
+            abs(body_ratio)
             <= cfg.neutral_body_ratio
         )
 
         bullish = (
-            (close > open_)
+            (c > o)
             &
             (~neutral)
         )
 
         bearish = (
-            (close < open_)
+            (c < o)
             &
             (~neutral)
         )
@@ -258,55 +256,28 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Structural comparison with previous candle
         #######################################################################
 
-        previous_high = high.shift(1)
-        previous_low = low.shift(1)
-        previous_close = close.shift(1)
-        previous_body = body_abs.shift(1)
-        previous_range = candle_range.shift(1)
+        higher_high = h > previous_h
+        lower_high = h < previous_h
+        higher_low = l > previous_l
+        lower_low = l < previous_l
+        higher_candle = l > previous_h
+        lower_candle = h < previous_l
 
-        higher_high = (high > previous_high).astype(np.float64).where(
-            previous_high.notna()
-        )
+        higher_close = c > previous_c
+        lower_close = c < previous_c
 
-        lower_high = (high < previous_high).astype(np.float64).where(
-            previous_high.notna()
-        )
-
-        higher_low = (low > previous_low).astype(np.float64).where(
-            previous_low.notna()
-        )
-
-        lower_low = (low < previous_low).astype(np.float64).where(
-            previous_low.notna()
-        )
-
-        higher_close = (close > previous_close).astype(np.float64).where(
-            previous_close.notna()
-        )
-
-        lower_close = (close < previous_close).astype(np.float64).where(
-            previous_close.notna()
-        )
-
-        equal_close = (close == previous_close).astype(np.float64).where(
-            previous_close.notna()
-        )
-
-        body_expanding = (body_abs > previous_body).astype(np.float64).where(
-            previous_body.notna()
-        )
-
-        body_contracting = (body_abs < previous_body).astype(np.float64).where(
-            previous_body.notna()
-        )
-
-        range_expanding = (candle_range > previous_range).astype(np.float64).where(
-            previous_range.notna()
-        )
-
-        range_contracting = (candle_range < previous_range).astype(np.float64).where(
-            previous_range.notna()
-        )
+        higher_open = o > previous_o
+        lower_open = o < previous_o
+        
+        #######################################################################
+        # Range_Body expansion / contraction
+        #######################################################################
+        
+        expanding_range = (candle_range > previous_range)
+        contracting_range = (candle_range < previous_range)
+        
+        expanding_body = (body_abs > previous_body)
+        contracting_body = (body_abs < previous_body)
 
         #######################################################################
         # Cache
@@ -314,7 +285,6 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         return CandleConsecutiveCache(
             body_ratio=body_ratio,
-            midpoint=midpoint,
             bullish=bullish,
             bearish=bearish,
             neutral=neutral,
@@ -322,13 +292,16 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             lower_high=lower_high,
             higher_low=higher_low,
             lower_low=lower_low,
+            higher_candle=higher_candle,
+            lower_candle=lower_candle,
             higher_close=higher_close,
             lower_close=lower_close,
-            equal_close=equal_close,
-            body_expanding=body_expanding,
-            body_contracting=body_contracting,
-            range_expanding=range_expanding,
-            range_contracting=range_contracting,
+            higher_open=higher_open,
+            lower_open=lower_open,
+            expanding_range=expanding_range,
+            contracting_range=contracting_range,
+            expanding_body=expanding_body,
+            contracting_body=contracting_body,
         )
 
     ####################################################################
@@ -344,20 +317,20 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         valid = pd.Series(True, index=condition.index)
         for series in required:
             valid &= series.notna()
-        return condition.astype(np.float64).where(valid)
+        return condition.astype(np.float32).where(valid)
 
     @staticmethod
     def _all_states(*states: pd.Series) -> pd.Series:
         """Combine binary states without interpreting missing values as false."""
         matrix = pd.concat(states, axis=1)
-        return matrix.eq(1.0).all(axis=1).astype(np.float64).where(
+        return matrix.eq(1.0).all(axis=1).astype(np.float32).where(
             matrix.notna().all(axis=1)
         )
 
     @staticmethod
     def _state_run_length(state: pd.Series) -> pd.Series:
         """Count consecutive true states and preserve warm-up missingness."""
-        return utils.consecutive_true_count(state.eq(1.0)).astype(np.float64).where(
+        return utils.consecutive_true_count(state.eq(1.0)).astype(np.float32).where(
             state.notna()
         )
 
@@ -382,91 +355,30 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Feature generation iterations
         #######################################################################
 
-        data = self._bullish_bearish_streak_features(data, external_cache, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        data = self._hh_ll_structural_features(data, external_cache, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        data = self._body_range_expansion_contraction_features(data, external_cache, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        data = self._return_consecutive_features(data, external_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        data = self._directional_persistence_features(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        data = self._reversal_exhaustion_features(data, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
+        # data = self._bullish_bearish_streak_features(data, external_cache, internal_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._hh_ll_structural_features(data, internal_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._body_range_expansion_contraction_features(data, external_cache, internal_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._return_consecutive_features(data, external_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._directional_persistence_features(data)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._reversal_exhaustion_features(data, internal_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
         data = self._multi_window_consecutive_features(data, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-        
-        data = self._intelligence_composite_features(data)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._intelligence_composite_features(data)
 
-        data = self.finalize_frame(data, source_columns)
-        public_names = self._public_feature_names()
-        public_columns = [
-            self._feature_column_name(name)
-            for name in public_names
-            if self._feature_column_name(name) in data
-        ]
-        generated = set(self.generated_features)
-        internal_columns = [
-            column for column in data.columns
-            if column in generated and column not in public_columns
-        ]
-        if internal_columns:
-            data = data.drop(columns=internal_columns)
-        self.generated_features = public_columns
-        return data
-
-    def _public_feature_names(self) -> tuple[str, ...]:
-        """Return the stable, compact public consecutive-feature schema."""
-        names = [
-            "HigherClose", "LowerClose", "EqualClose",
-            "HigherCloseStreak", "LowerCloseStreak",
-            "HigherHigh", "LowerHigh", "HigherHighStreak", "LowerHighStreak",
-            "HigherLow", "LowerLow", "HigherLowStreak", "LowerLowStreak",
-            "HigherOpenStreak", "LowerOpenStreak",
-            "BullishStreak", "BearishStreak", "SignedCandleStreak",
-            "RisingStructure", "FallingStructure",
-            "RisingStructureStreak", "FallingStructureStreak",
-            "BullishPriceConfirmation", "BearishPriceConfirmation",
-            "PositiveReturnStreak", "NegativeReturnStreak",
-        ]
-        for window in self._config.directional_windows:
-            names.extend(
-                (
-                    f"BullishFraction{window}",
-                    f"BearishFraction{window}",
-                    f"HigherCloseFraction{window}",
-                    f"LowerCloseFraction{window}",
-                )
-            )
-        names.extend(
-            f"DirectionalBalance{window}"
-            for window in self._config.directional_windows
-        )
-        names.append("ReturnDirectionPersistence")
-        names.extend(
-            f"ReturnDirectionPersistence{window}"
-            for window in self._config.persistence_windows
-        )
-        names.extend(
-            (
-                "SameCandleDirection",
-                "RangeExpansionStreak", "RangeContractionStreak",
-                "BodyExpansionStreak", "BodyContractionStreak",
-                "CloseAbovePrevMidStreak", "CloseBelowPrevMidStreak",
-                "StrongUpSequenceStreak", "StrongDownSequenceStreak",
-            )
-        )
-        for window in self._config.monotonic_windows:
-            names.extend((f"MonotonicUp{window}", f"MonotonicDown{window}"))
-        return tuple(names)
-
+        return self.finalize_frame(data, source_columns)
 
     ###########################################################################
     # Active Streak Return
@@ -474,7 +386,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
     @staticmethod
     def _streak_return(
-        close: pd.Series,
+        final: pd.Series,
         streak_length: pd.Series,
     ) -> pd.Series:
         """
@@ -483,13 +395,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         For streak length n:
 
             return =
-                close[t] / close[t - n] - 1
+                final[t] / final[t - n] - 1
 
         A streak of zero returns 0.
         """
 
-        close_values = close.to_numpy(
-            dtype=np.float64
+        final_values = final.to_numpy(
+            dtype=np.float32
         )
 
         streak_values = streak_length.to_numpy(
@@ -497,13 +409,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         )
 
         output = np.zeros(
-            len(close_values),
-            dtype=np.float64,
+            len(final_values),
+            dtype=np.float32,
         )
 
-        for i in range(len(close_values)):
+        for i in range(len(final_values)):
 
-            length = streak_values[i]
+            length = np.abs(streak_values[i])
 
             if length <= 0:
 
@@ -517,9 +429,9 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
                 output[i] = np.nan
                 continue
 
-            start_price = close_values[start]
+            start_price = final_values[start]
 
-            current_price = close_values[i]
+            current_price = final_values[i]
 
             if (
                 np.isnan(start_price)
@@ -541,8 +453,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         return pd.Series(
             output,
-            index=close.index,
-            dtype=np.float64,
+            index=final.index,
+            dtype=np.float32,
         )
 
     ###########################################################################
@@ -559,7 +471,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         """
 
         value_array = values.to_numpy(
-            dtype=np.float64
+            dtype=np.float32
         )
 
         streak_array = streak_length.to_numpy(
@@ -568,12 +480,12 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         output = np.zeros(
             len(value_array),
-            dtype=np.float64,
+            dtype=np.float32,
         )
 
         for i in range(len(value_array)):
 
-            length = streak_array[i]
+            length = np.abs(streak_array[i])
 
             if length <= 0:
 
@@ -606,7 +518,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         return pd.Series(
             output,
             index=values.index,
-            dtype=np.float64,
+            dtype=np.float32,
         )
 
     ###########################################################################
@@ -630,7 +542,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         return (
             condition
-            .astype(np.float64)
+            .astype(np.float32)
             .rolling(
                 window=window,
                 min_periods=window if min_periods is None else min_periods,
@@ -662,7 +574,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         positive_ratio = (
             positive
-            .astype(np.float64)
+            .astype(np.float32)
             .rolling(
                 window=window,
                 min_periods=window,
@@ -672,7 +584,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         negative_ratio = (
             negative
-            .astype(np.float64)
+            .astype(np.float32)
             .rolling(
                 window=window,
                 min_periods=window,
@@ -712,22 +624,6 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         bullish_streak = utils.consecutive_true_count(bullish)
         bearish_streak = utils.consecutive_true_count(bearish)
 
-        self._add_feature(
-            df,
-            "BullishStreak",
-            bullish_streak,
-            dtype=self._config.int_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "BearishStreak",
-            bearish_streak,
-            dtype=self._config.int_dtype,
-            valid_range=(0, None),
-        )
-
         # ==========================================================
         # 2. Net directional streak
         #
@@ -739,7 +635,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "SignedCandleStreak",
+            "BullishBearishStreak",
             signed_streak,
             dtype=self._config.int_dtype,
         )
@@ -748,76 +644,40 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # 3. Streak cumulative returns
         #######################################################################
 
-        bullish_streak_return = self._streak_return(
-            external_cache.close,
-            bullish_streak,
-        )
-
-        bearish_streak_return = self._streak_return(
-            external_cache.close,
-            bearish_streak,
+        signed_candle_streak_return = self._streak_return(
+            external_cache.final,
+            signed_streak,
         )
 
         self._add_feature(
             df,
-            "BullishStreakReturn",
-            bullish_streak_return,
+            "BullishBearishStreakReturn",
+            signed_candle_streak_return,
             dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "BearishStreakReturn",
-            bearish_streak_return,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
         )
 
         #######################################################################
         # 4. Average return per streak candle
         #######################################################################
 
-        bullish_length = (
-            bullish_streak
+        signed_candle_streak_length = (
+            abs(signed_streak)
             .replace(
                 0,
                 np.nan,
             )
         )
 
-        bearish_length = (
-            bearish_streak
-            .replace(
-                0,
-                np.nan,
-            )
-        )
-
-        bullish_avg_return = (
-            bullish_streak_return
+        signed_avg_return = (
+            signed_candle_streak_return
             /
-            bullish_length
-        ).fillna(0.0)
-
-        bearish_avg_return = (
-            bearish_streak_return
-            /
-            bearish_length
+            signed_candle_streak_length
         ).fillna(0.0)
 
         self._add_feature(
             df,
-            "BullishStreakAvgReturn",
-            bullish_avg_return,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "BearishStreakAvgReturn",
-            bearish_avg_return,
+            "BullishBearishStreakAvgReturn",
+            signed_avg_return,
             dtype=self._config.float_dtype,
         )
 
@@ -825,31 +685,17 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Streak body strength
         #######################################################################
 
-        bullish_body_strength = self._streak_mean(
+        signed_body_strength = self._streak_mean(
             internal_cache.body_ratio,
-            bullish_streak,
-        )
-
-        bearish_body_strength = self._streak_mean(
-            internal_cache.body_ratio,
-            bearish_streak,
+            signed_streak,
         )
 
         self._add_feature(
             df,
-            "BullishBodyStrength",
-            bullish_body_strength,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "BearishBodyStrength",
-            bearish_body_strength,
+            "SignedBodyStrength",
+            signed_body_strength,
             dtype=self._config.float_dtype,
         )
-
 
         return df
 
@@ -862,173 +708,115 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     def _hh_ll_structural_features(
         self,
         df: pd.DataFrame,
-        external_cache: SharedFeatureCache,
         internal_cache: CandleConsecutiveCache,
     ) -> pd.DataFrame:
 
-        o = external_cache.open
-        c = external_cache.close
+        #######################################################################
+        # Structural comparison with previous candle
+        #######################################################################
 
-        prev_o = external_cache.previous_open
+        higher_high = internal_cache.higher_high
+        lower_high = internal_cache.lower_high
+        
+        higher_low = internal_cache.higher_low
+        lower_low = internal_cache.lower_low
+        
+        higher_candle = internal_cache.higher_candle
+        lower_candle = internal_cache.lower_candle
+        
+        higher_close = internal_cache.higher_close
+        lower_close = internal_cache.lower_close
+        
+        higher_open = internal_cache.higher_open
+        lower_open = internal_cache.lower_open
 
         # ==========================================================
         # 1. Higher / lower close sequences
         # ==========================================================
 
-        higher_close = internal_cache.higher_close
-        lower_close = internal_cache.lower_close
-        equal_close = internal_cache.equal_close
-
-        self._add_feature(
-            df,
-            "HigherClose",
-            higher_close,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+        signed_higher_close_streak = (
+                utils.consecutive_true_count(higher_close) -
+                utils.consecutive_true_count(lower_close)
         )
-
+        
         self._add_feature(
             df,
-            "LowerClose",
-            lower_close,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "EqualClose",
-            equal_close,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "HigherCloseStreak",
-            self._state_run_length(higher_close),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "LowerCloseStreak",
-            self._state_run_length(lower_close),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedHigherCloseStreak",
+            signed_higher_close_streak,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 2. Higher / lower high sequences
         # ==========================================================
 
-        higher_high = internal_cache.higher_high
-        lower_high = internal_cache.lower_high
-
-        self._add_feature(
-            df,
-            "HigherHigh",
-            higher_high,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+        signed_higher_high_streak = (
+                utils.consecutive_true_count(higher_high) -
+                utils.consecutive_true_count(lower_high)
         )
 
         self._add_feature(
             df,
-            "LowerHigh",
-            lower_high,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "HigherHighStreak",
-            self._state_run_length(higher_high),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "LowerHighStreak",
-            self._state_run_length(lower_high),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedHigherHighStreak",
+            signed_higher_high_streak,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 3. Higher / lower low sequences
         # ==========================================================
 
-        higher_low = internal_cache.higher_low
-        lower_low = internal_cache.lower_low
-
-        self._add_feature(
-            df,
-            "HigherLow",
-            higher_low,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+        signed_higher_low_streak = (
+                utils.consecutive_true_count(higher_low) -
+                utils.consecutive_true_count(lower_low)
         )
 
         self._add_feature(
             df,
-            "LowerLow",
-            lower_low,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "HigherLowStreak",
-            self._state_run_length(higher_low),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "LowerLowStreak",
-            self._state_run_length(lower_low),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedHigherLowStreak",
+            signed_higher_low_streak,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 4. Higher / lower open sequences
         # ==========================================================
 
-        higher_open = self._binary_state(o > prev_o, o, prev_o)
-        lower_open = self._binary_state(o < prev_o, o, prev_o)
-
-        self._add_feature(
-            df,
-            "HigherOpenStreak",
-            self._state_run_length(higher_open),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+        signed_higher_open_streak = (
+                utils.consecutive_true_count(higher_open) -
+                utils.consecutive_true_count(lower_open)
         )
 
         self._add_feature(
             df,
-            "LowerOpenStreak",
-            self._state_run_length(lower_open),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedHigherOpenStreak",
+            signed_higher_open_streak,
+            dtype=self._config.int_dtype,
+        )
+        
+        # ==========================================================
+        # 4. Higher / lower candle sequences
+        # ==========================================================
+
+        signed_higher_candle_streak = (
+                utils.consecutive_true_count(higher_candle) -
+                utils.consecutive_true_count(lower_candle)
+        )
+
+        self._add_feature(
+            df,
+            "SignedHigherCandleStreak",
+            signed_higher_candle_streak,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 7. Market structure sequence
+        #
+        # Signed structural streak
+        #
+        # Positive = bullish structure persistence
+        # Negative = bearish structure persistence
         #
         # Higher high + higher low:
         # classical short-term rising structure
@@ -1037,193 +825,54 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # classical falling structure
         # ==========================================================
 
-        rising_structure = self._all_states(higher_high, higher_low)
+        rising_structure = (higher_high & higher_low)
+        falling_structure = (lower_high & lower_low)
 
-        falling_structure = self._all_states(lower_high, lower_low)
-
-        self._add_feature(
-            df,
-            "RisingStructure",
-            rising_structure,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+        singed_rising_structure = (
+                rising_structure.astype(self._config.int_dtype) - 
+                falling_structure.astype(self._config.int_dtype)
         )
 
-        self._add_feature(
-            df,
-            "FallingStructure",
-            falling_structure,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+        singed_rising_structure_streak = (
+                utils.consecutive_true_count(rising_structure) -
+                utils.consecutive_true_count(falling_structure)
         )
-
-        bullish_structure_streak = self._state_run_length(rising_structure)
-        bearish_structure_streak = self._state_run_length(falling_structure)
-
+        
         self._add_feature(
             df,
-            "RisingStructureStreak",
-            bullish_structure_streak,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedRisingStructure",
+            singed_rising_structure,
+            dtype=self._config.int_dtype,
         )
 
         self._add_feature(
             df,
-            "FallingStructureStreak",
-            bearish_structure_streak,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        #######################################################################
-        # Signed structural streak
-        #
-        # Positive = bullish structure persistence
-        # Negative = bearish structure persistence
-        #######################################################################
-
-        signed_structure_streak = (
-            bullish_structure_streak
-            -
-            bearish_structure_streak
-        )
-
-        self._add_feature(
-            df,
-            "SignedStructureStreak",
-            signed_structure_streak,
-            dtype=self._config.float_dtype,
-        )
-
-        # ==========================================================
-        # 8. Close + high directional agreement
-        # ==========================================================
-
-        bullish_confirmation = self._all_states(higher_close, higher_high)
-
-        bearish_confirmation = self._all_states(lower_close, lower_low)
-
-        self._add_feature(
-            df,
-            "BullishPriceConfirmation",
-            bullish_confirmation,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "BearishPriceConfirmation",
-            bearish_confirmation,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        # ==========================================================
-        # 9. Candle body direction persistence
-        # ==========================================================
-
-        candle_direction = pd.Series(
-            np.sign(c - o),
-            index=df.index,
-            dtype="float64",
-        )
-
-        previous_candle_direction = candle_direction.shift(1)
-
-        same_candle_direction = self._binary_state(
-            (candle_direction != 0) & (candle_direction == previous_candle_direction),
-            candle_direction,
-            previous_candle_direction,
-        )
-
-        self._add_feature(
-            df,
-            "SameCandleDirection",
-            same_candle_direction,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+            "SignedRisingStructureStreak",
+            singed_rising_structure_streak,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 10. Higher close + bullish candle sequence
         # ==========================================================
 
-        strong_up_sequence = self._all_states(
-            higher_close, internal_cache.bullish.astype(np.float64)
-        )
+        bullish = internal_cache.bullish
+        bearish = internal_cache.bearish
 
-        strong_down_sequence = self._all_states(
-            lower_close, internal_cache.bearish.astype(np.float64)
-        )
+        strong_up_sequence = (higher_close & bullish )
+        strong_down_sequence = (lower_close & bearish)
 
-        self._add_feature(
-            df,
-            "StrongUpSequenceStreak",
-            self._state_run_length(strong_up_sequence),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+        signed_strong_up_sequence_streak = (
+                utils.consecutive_true_count(strong_up_sequence) -
+                utils.consecutive_true_count(strong_down_sequence)
         )
 
         self._add_feature(
             df,
-            "StrongDownSequenceStreak",
-            self._state_run_length(strong_down_sequence),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedStrongUpSequenceStreak",
+            signed_strong_up_sequence_streak,
+            dtype=self._config.int_dtype,
         )
-
-        # ==========================================================
-        # 11. Monotonic close sequence over configured windows
-        #
-        # 1 means every close within the trailing window increased
-        # or decreased sequentially.
-        # ==========================================================
-
-        for window in self._config.monotonic_windows:
-            required_moves = window - 1
-
-            higher_count = higher_close.rolling(
-                required_moves,
-                min_periods=required_moves,
-            ).sum()
-
-            lower_count = lower_close.rolling(
-                required_moves,
-                min_periods=required_moves,
-            ).sum()
-
-            monotonic_up = self._binary_state(
-                higher_count == required_moves, higher_count
-            )
-
-            monotonic_down = self._binary_state(
-                lower_count == required_moves, lower_count
-            )
-
-            self._add_feature(
-                df,
-                f"MonotonicUp{window}",
-                monotonic_up,
-                dtype=self._config.float_dtype,
-                normalized=True,
-                valid_range=(0, 1),
-            )
-
-            self._add_feature(
-                df,
-                f"MonotonicDown{window}",
-                monotonic_down,
-                dtype=self._config.float_dtype,
-                normalized=True,
-                valid_range=(0, 1),
-            )
 
         return df
 
@@ -1241,109 +890,67 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         c = external_cache.close
-
+        h = external_cache.high
+        l = external_cache.low  # noqa: E741
+        
         # ==========================================================
         # 1. Range expansion / contraction streak
         # ==========================================================
+        
+        expanding_range = internal_cache.expanding_range
+        contracting_range = internal_cache.contracting_range
 
-        expanding_range = internal_cache.range_expanding
-
-        contracting_range = internal_cache.range_contracting
-
-        range_expansion_streak = self._state_run_length(expanding_range)
-
-        range_contraction_streak = self._state_run_length(contracting_range)
+        range_expansion_streak = utils.consecutive_true_count(expanding_range)
+        range_contraction_streak = utils.consecutive_true_count(contracting_range)
 
         range_expansion_state = range_expansion_streak - range_contraction_streak
 
         self._add_feature(
             df,
-            "RangeExpansionStreak",
-            range_expansion_streak,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "RangeContractionStreak",
-            range_contraction_streak,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
             "SignedRangeExpansionStreak",
             range_expansion_state,
-            dtype=self._config.float_dtype,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 2. Body expansion / contraction streak
         # ==========================================================
+        
+        expanding_body = internal_cache.expanding_body
+        contracting_body = internal_cache.contracting_body
 
-        expanding_body = internal_cache.body_expanding
-
-        contracting_body = internal_cache.body_contracting
-
-        body_expansion_streak = self._state_run_length(expanding_body)
-
-        body_contraction_streak = self._state_run_length(contracting_body)
+        body_expansion_streak = utils.consecutive_true_count(expanding_body)
+        body_contraction_streak = utils.consecutive_true_count(contracting_body)
 
         body_expansion_state = body_expansion_streak - body_contraction_streak
 
         self._add_feature(
             df,
-            "BodyExpansionStreak",
-            body_expansion_streak,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "BodyContractionStreak",
-            body_contraction_streak,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
             "SignedBodyExpansionStreak",
             body_expansion_state,
-            dtype=self._config.float_dtype,
+            dtype=self._config.int_dtype,
         )
 
         # ==========================================================
         # 3. Consecutive closes above previous midpoint
         # ==========================================================
 
-        prev_midpoint = internal_cache.midpoint.shift(1)
+        midpoint = (h + l) / 2
+        prev_midpoint = midpoint.shift(1)
 
-        close_above_prev_mid = self._binary_state(
-            c > prev_midpoint, c, prev_midpoint
-        )
+        close_above_prev_mid = ( c > prev_midpoint )
+        close_below_prev_mid = ( c < prev_midpoint)
 
-        close_below_prev_mid = self._binary_state(
-            c < prev_midpoint, c, prev_midpoint
-        )
+        close_above_prev_mid_streak = utils.consecutive_true_count(close_above_prev_mid)
+        close_below_prev_mid_streak = utils.consecutive_true_count(close_below_prev_mid)
 
-        self._add_feature(
-            df,
-            "CloseAbovePrevMidStreak",
-            self._state_run_length(close_above_prev_mid),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
+        signed_close_above_mid_streak = close_above_prev_mid_streak - close_below_prev_mid_streak
 
         self._add_feature(
             df,
-            "CloseBelowPrevMidStreak",
-            self._state_run_length(close_below_prev_mid),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+            "SignedCloseAbovePrevMidStreak",
+            signed_close_above_mid_streak,
+            dtype=self._config.int_dtype,
         )
 
         return df
@@ -1366,147 +973,59 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # -1 -> strong bearish persistence
         ########################################################################
 
-        bullish_streak = self._get_feature(df, "BullishStreak")
+        bullish_bearish_streak = self._get_feature(df, "BullishBearishStreak")
 
-        bearish_streak = self._get_feature(df, "BearishStreak")
+        signed_structure_streak = self._get_feature(df, "SignedRisingStructureStreak")
 
-        bullish_structure_streak = self._get_feature(df, "RisingStructureStreak")
-
-        bearish_structure_streak = self._get_feature(df, "FallingStructureStreak")
-
-        bullish_streak_norm = utils.signed_tanh(
-            bullish_streak, 3
+        bullish_bearish_streak_norm = utils.signed_tanh(
+            bullish_bearish_streak, 3
         )
 
-        bearish_streak_norm = utils.signed_tanh(
-            bearish_streak, 3
+        signed_structure_norm = utils.signed_tanh(
+            signed_structure_streak, 3
         )
 
-        bullish_structure_norm = utils.signed_tanh(
-            bullish_structure_streak, 3
-        )
-
-        bearish_structure_norm = utils.signed_tanh(
-            bearish_structure_streak, 3
-        )
-
-        bullish_persistence = (
-            0.5 * bullish_streak_norm
+        bullish_bearish_persistence = (
+            0.5 * bullish_bearish_streak_norm
             +
-            0.5 * bullish_structure_norm
-        )
-
-        bearish_persistence = (
-            0.5 * bearish_streak_norm
-            +
-            0.5 * bearish_structure_norm
+            0.5 * signed_structure_norm
         )
 
         self._add_feature(
             df,
-            "BullishPersistence",
-            bullish_persistence,
+            "BullishBearishPersistence",
+            bullish_bearish_persistence,
             dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        self._add_feature(
-            df,
-            "BearishPersistence",
-            bearish_persistence,
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
-        )
-
-        directional_persistence = (
-            bullish_persistence
-            -
-            bearish_persistence
-        ).clip(
-            lower=-1.0,
-            upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "DirectionalPersistence",
-            directional_persistence,
-            dtype=self._config.float_dtype,
-            valid_range=(-1.0, 1.0),
-        )
-
-        structural_persistence = (bullish_structure_norm - bearish_structure_norm).clip(
-            lower=-1.0,
-            upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "StructuralPersistence",
-            structural_persistence,
-            dtype=self._config.float_dtype,
-            valid_range=(-1.0, 1.0),
         )
 
         #######################################################################
-        # Bullish streak strength
+        # Bullish/Bearish streak strength
         #######################################################################
 
-        bullish_streak_return = self._get_feature(df, "BullishStreakReturn")
+        bullish_bearish_streak_return = self._get_feature(df, "BullishBearishStreakReturn")
 
-        bullish_body_strength = self._get_feature(df, "BullishBodyStrength")
+        bullish_bearish_body_strength = self._get_feature(df, "SignedBodyStrength")
 
-        bullish_return_strength = utils.squash_signed(bullish_streak_return, 20)
+        bullish_bearish_return_strength = utils.squash_signed(bullish_bearish_streak_return, 20)
 
         bullish_streak_strength = (
-            0.40 * bullish_streak_norm
+            0.40 * bullish_bearish_streak_norm
             +
-            0.30 * bullish_body_strength.clip(
-                lower=0.0,
+            0.30 * bullish_bearish_body_strength.clip(
+                lower=-1.0,
                 upper=1.0,
             )
             +
-            0.30 * bullish_return_strength.clip(
-                lower=0.0,
+            0.30 * bullish_bearish_return_strength.clip(
+                lower=-1.0,
                 upper=1.0,
             )
         )
 
         self._add_feature(
             df,
-            "BullishStreakStrength",
+            "BullishBearishStreakStrength",
             bullish_streak_strength,
-            dtype=self._config.float_dtype,
-        )
-
-        #######################################################################
-        # Bearish streak strength
-        #######################################################################
-
-        bearish_streak_return = self._get_feature(df, "BearishStreakReturn")
-
-        bearish_body_strength = self._get_feature(df, "BearishBodyStrength")
-
-        bearish_return_strength = utils.squash_signed(bearish_streak_return, 20)
-
-        bearish_streak_strength = (
-            0.40 * bearish_streak_norm
-            +
-            0.30 * bearish_body_strength.clip(
-                lower=0.0,
-                upper=1.0,
-            )
-            +
-            0.30 * bearish_return_strength.clip(
-                lower=0.0,
-                upper=1.0,
-            )
-        )
-
-        self._add_feature(
-            df,
-            "BearishStreakStrength",
-            bearish_streak_strength,
             dtype=self._config.float_dtype,
         )
 
@@ -1534,193 +1053,63 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             bearish
             &
             bullish.shift(1, fill_value=False)
+        ).astype(
+            dtype=self._config.int_dtype
         )
-
-        self._add_feature(
-            df,
-            "BullishToBearishReversal",
-            bullish_to_bearish_reversal,
-            dtype=self._config.int_dtype,
-        )
-
+        
         bearish_to_bullish_reversal = (
             bullish
             &
             bearish.shift(1, fill_value=False)
+        ).astype(
+            dtype=self._config.int_dtype
         )
+
+        signed_bullish_to_bearish_reversal = bullish_to_bearish_reversal - bearish_to_bullish_reversal
 
         self._add_feature(
             df,
-            "BearishToBearishReversal",
-            bearish_to_bullish_reversal,
-            dtype=self._config.int_dtype,
-        )
-        
-        #######################################################################
-        # Ended streak lengths
-        #######################################################################
-
-        bullish_streak = self._get_feature(df, "BullishStreak")
-        bearish_streak = self._get_feature(df, "BearishStreak")
-        
-        ended_bullish_streak = (
-            bullish_streak
-            .shift(1)
-            .where(
-                bullish_to_bearish_reversal,
-                0,
-            )
-            .fillna(0)
-            .astype(np.int32)
-        )
-
-        self._add_feature(
-            df,
-            "EndedBullishStreak",
-            ended_bullish_streak,
-            dtype=self._config.int_dtype,
-        )
-
-        ended_bearish_streak = (
-            bearish_streak
-            .shift(1)
-            .where(
-                bearish_to_bullish_reversal,
-                0,
-            )
-            .fillna(0)
-            .astype(np.int32)
-        )
-
-        self._add_feature(
-            df,
-            "EndedBearishStreak",
-            ended_bearish_streak,
+            "BullishToBearishReversal",
+            signed_bullish_to_bearish_reversal,
             dtype=self._config.int_dtype,
         )
 
         #######################################################################
         # Bullish exhaustion
         #######################################################################
-
-        bullish_structure_streak = self._get_feature(df, "RisingStructureStreak")
-        bullish_structure_norm = utils.signed_tanh(bullish_structure_streak, 3)
-
-        body_contracting = internal_cache.body_contracting
-
-        range_contracting = internal_cache.range_contracting
-
+        
+        bullish_bearish_streak = self._get_feature(df, "BullishBearishStreak")
         bullish_length_component = utils.signed_tanh(
-            bullish_streak, 3
+            bullish_bearish_streak, 3
         )
+
+        bullish_structure_streak = self._get_feature(df, "SignedRisingStructureStreak")
+        bullish_structure_norm = utils.signed_tanh(bullish_structure_streak, 3)
+        
+        body_contracting = internal_cache.contracting_body
+        range_contracting = internal_cache.contracting_range
 
         bullish_structure_weakening = (
             1.0
             -
-            bullish_structure_norm
+            abs(bullish_structure_norm)
         )
+        
+        candle_sign = np.sign(bullish_bearish_streak)
 
         bullish_exhaustion = (
             0.40 * bullish_length_component
             +
-            0.20 * body_contracting
+            0.20 * body_contracting * candle_sign
             +
-            0.20 * range_contracting
+            0.20 * range_contracting * candle_sign
             +
             0.20 * bullish_structure_weakening
         )
 
         bullish_exhaustion = (
             bullish_exhaustion
-            * bullish.astype(np.float64)
-        ).clip(
-            lower=0.0,
-            upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "BullishExhaustion",
-            bullish_exhaustion,
-            dtype=self._config.float_dtype,
-        )
-
-        #######################################################################
-        # Bearish exhaustion
-        #######################################################################
-
-        bearish_structure_streak = self._get_feature(df, "FallingStructureStreak")
-        bearish_structure_norm = utils.signed_tanh(bearish_structure_streak, 3)
-
-        bearish_length_component = utils.signed_tanh(
-            bearish_streak, 3
-        )
-
-        bearish_structure_weakening = (
-            1.0
-            -
-            bearish_structure_norm
-        )
-
-        bearish_exhaustion = (
-            0.40 * bearish_length_component
-            +
-            0.20 * body_contracting
-            +
-            0.20 * range_contracting
-            +
-            0.20 * bearish_structure_weakening
-        )
-
-        bearish_exhaustion = (
-            bearish_exhaustion
-            * bearish.astype(np.float64)
-        ).clip(
-            lower=0.0,
-            upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "BearishExhaustion",
-            bearish_exhaustion,
-            dtype=self._config.float_dtype,
-        )
-
-        #######################################################################
-        # Reversal pressure
-        #######################################################################
-
-        bullish_reversal_strength = (
-            bearish_to_bullish_reversal.astype(np.float64)
-            *
-            (
-                0.5
-                +
-                0.5
-                * utils.signed_tanh(
-                    ended_bearish_streak, 3
-                )
-            )
-        )
-
-        bearish_reversal_strength = (
-            bullish_to_bearish_reversal.astype(np.float64)
-            *
-            (
-                0.5
-                +
-                0.5
-                * utils.signed_tanh(
-                    ended_bullish_streak, 3
-                )
-            )
-        )
-
-        reversal_pressure = (
-            bullish_reversal_strength
-            -
-            bearish_reversal_strength
+            * (bullish + bearish).astype(np.float32)
         ).clip(
             lower=-1.0,
             upper=1.0,
@@ -1728,8 +1117,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "ReversalPressure",
-            reversal_pressure,
+            "BullishExhaustion",
+            bullish_exhaustion,
             dtype=self._config.float_dtype,
         )
 
@@ -1865,14 +1254,13 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             # Bullish / bearish structural ratios
             ###################################################################
 
-            bullish_structure = self._get_feature(df, "RisingStructure")
-            
+            bullish_structure = internal_cache.higher_high & internal_cache.higher_low
+            bearish_structure = internal_cache.lower_high & internal_cache.lower_low
+
             bullish_structure_ratio = self._rolling_ratio(
                 bullish_structure,
                 window,
             )
-
-            bearish_structure = self._get_feature(df, "FallingStructure")
 
             bearish_structure_ratio = self._rolling_ratio(
                 bearish_structure,
@@ -1957,8 +1345,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             ###################################################################
 
             body_expansion_balance = self._rolling_balance(
-                positive=internal_cache.body_expanding,
-                negative=internal_cache.body_contracting,
+                positive=internal_cache.expanding_body,
+                negative=internal_cache.contracting_body,
                 window=window,
             )
 
@@ -1975,8 +1363,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             ###################################################################
 
             range_expansion_balance = self._rolling_balance(
-                positive=internal_cache.range_expanding,
-                negative=internal_cache.range_contracting,
+                positive=internal_cache.expanding_range,
+                negative=internal_cache.contracting_range,
                 window=window,
             )
 
@@ -1991,6 +1379,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         #######################################################################
         # Multi-window directional agreement
         #######################################################################
+
+        df = self.flush_feature_batch(df, continue_batch=True)
 
         direction_columns = [
             f"DirectionalBalance{window}"
@@ -2145,10 +1535,8 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         #######################################################################
 
         structure_columns = [
-
             f"StructureBalance{window}"
             for window in self._config.directional_windows
-
         ]
 
         multi_window_structure_balance = self._get_features(df, structure_columns)
@@ -2300,7 +1688,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
                 structural_confirmation
             )
         ).astype(
-            np.float64
+            np.float32
         )
 
         trend_quality = (

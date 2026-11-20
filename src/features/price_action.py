@@ -43,6 +43,7 @@ class PriceActionConfig:
     float_dtype: str = "float32"
     int_dtype: str = "int8"
     strict_range_validation: bool = False
+    fluctuation_range: float = 0.1
     feature_prefix: str = "PA"
 
     ###########################################################################
@@ -191,6 +192,9 @@ class PriceActionFeatures(BaseFeatureGenerator):
         l = cache.low  # noqa: E741
         c = cache.close
 
+        fluctuation_range_coefficient = self._config.fluctuation_range
+        fluctuation_range = fluctuation_range_coefficient * c
+
         ################################################################
         # Basic Geometry
         ################################################################
@@ -206,6 +210,7 @@ class PriceActionFeatures(BaseFeatureGenerator):
         lower_shadow = pd.concat([o, c], axis=1).min(axis=1) - l
 
         total_shadow = upper_shadow + lower_shadow
+
         midpoint = (h + l) / 2.0
 
         ################################################################
@@ -215,52 +220,46 @@ class PriceActionFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="Body",
-            values=body
+            values=body / fluctuation_range,
         )
 
         self._add_feature(
             df=df,
             name="AbsBody",
-            values=abs_body,
+            values=abs_body / fluctuation_range,
             valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
             name="Range",
-            values=candle_range,
+            values=candle_range / fluctuation_range,
             valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
             name="UpperShadow",
-            values=upper_shadow,
+            values=upper_shadow / fluctuation_range,
             valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
             name="LowerShadow",
-            values=lower_shadow,
+            values=lower_shadow / fluctuation_range,
             valid_range=(0.0, None)
         )
 
-        self._add_feature(
-            df, "Bullish", (body > 0).astype(np.int8),
-            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
+        bullish_bearish = pd.Series(
+            np.select([body > 1.0, body < -1.0], [1, -1], default=0), index=body.index
         )
-        self._add_feature(
-            df, "Bearish", (body < 0).astype(np.int8),
-            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
-        )
+
         self._add_feature(
             df,
-            "DojiLike",
-            (abs_body <= candle_range * self._config.doji_like_body_to_range_ratio).astype(np.int8),
+            "Bullish_Bearish",
+            bullish_bearish,
             dtype=self._config.int_dtype,
-            normalized=True,
-            valid_range=(0, 1),
         )
 
         ################################################################
@@ -282,14 +281,6 @@ class PriceActionFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df=df,
-            name="BodyRatio",
-            values=body / safe_range,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
-        )
-
-        self._add_feature(
-            df=df,
             name="UpperShadowRatio",
             values=upper_shadow / safe_range,
             normalized=True,
@@ -302,24 +293,6 @@ class PriceActionFeatures(BaseFeatureGenerator):
             values=lower_shadow / safe_range,
             normalized=True,
             valid_range=(0.0, 1.0),
-        )
-
-        self._add_feature(
-            df=df,
-            name="ShadowRatio",
-            values=total_shadow / safe_range,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
-        self._add_feature(df, "Midpoint", midpoint)
-        self._add_feature(
-            df, "CloseAboveMid", (c > midpoint).astype(np.int8),
-            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
-        )
-        self._add_feature(
-            df, "OpenAboveMid", (o > midpoint).astype(np.int8),
-            dtype=self._config.int_dtype, normalized=True, valid_range=(0, 1),
         )
 
         ################################################################
@@ -350,102 +323,20 @@ class PriceActionFeatures(BaseFeatureGenerator):
             valid_range=(0.0, 1.0),
         )
 
-        # ========================================================
-        # Relative-to-price features
-        #
-        # Important when training one model across hundreds
-        # of stocks with very different absolute price levels.
-        # ========================================================
-
-        safe_close = cache.safe_close
-
-        self._add_feature(
-            df,
-            "BodyPctClose",
-            body / safe_close,
-        )
-
-        self._add_feature(
-            df,
-            "AbsBodyPctClose",
-            abs_body / safe_close,
-            valid_range=(0.0, None),
-        )
-
-        self._add_feature(
-            df,
-            "RangePctClose",
-            candle_range / safe_close,
-            valid_range=(0.0, None),
-        )
-
-        self._add_feature(
-            df,
-            "UpperShadowPctClose",
-            upper_shadow / safe_close,
-            valid_range=(0.0, None),
-        )
-
-        self._add_feature(
-            df,
-            "LowerShadowPctClose",
-            lower_shadow / safe_close,
-            valid_range=(0.0, None),
-        )
-
-        ################################################################
-        # Shadow Dominance
-        ################################################################
-
-        self._add_feature(
-            df=df,
-            name="UpperShadowDominant",
-            values=(upper_shadow > lower_shadow).astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df=df,
-            name="LowerShadowDominant",
-            values=(lower_shadow > upper_shadow).astype(np.int8),
-            dtype="int8",
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "MarubozuScore",
-            1.0 - total_shadow / safe_range,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
         ################################################################
         # Symmetry
         ################################################################
 
         shadow_symmetry = (
-            1 - np.abs(upper_shadow - lower_shadow) /
-            (total_shadow.replace(0, np.nan) + EPS)
+            1 - np.abs(upper_shadow - lower_shadow) / (total_shadow + EPS)
         )
 
         self._add_feature(
             df=df,
             name="ShadowSymmetry",
             values=shadow_symmetry,
-            normalized=True
-        )
-
-        ################################################################
-        # Wick Balance
-        ################################################################
-
-        self._add_feature(
-            df=df,
-            name="WickBalance",
-            values=(upper_shadow - lower_shadow) / safe_range,
-            valid_range=(-1.0, 1.0),
+            normalized=True,
+            valid_range=(0.0, 1.0),
         )
 
         ################################################################
@@ -456,44 +347,35 @@ class PriceActionFeatures(BaseFeatureGenerator):
             self._config.compression_window,
             min_periods=self._config.compression_min_periods,
         ).mean()
+
         rolling_body = abs_body.rolling(
             self._config.compression_window,
             min_periods=self._config.compression_min_periods,
         ).mean()
+
         rolling_shadow = total_shadow.rolling(
             self._config.compression_window,
             min_periods=self._config.compression_min_periods,
         ).mean()
+
         self._add_feature(
-            df, f"RangeVsMean{self._config.compression_window}",
-            candle_range / (rolling_range + EPS), valid_range=(0.0, None),
+            df,
+            f"RangeVsMean{self._config.compression_window}",
+            candle_range / (rolling_range + EPS),
+            valid_range=(0.0, None),
         )
+
         self._add_feature(
             df, f"BodyVsMean{self._config.compression_window}",
-            abs_body / (rolling_body + EPS), valid_range=(0.0, None),
-        )
-        self._add_feature(
-            df, f"ShadowVsMean{self._config.compression_window}",
-            total_shadow / (rolling_shadow + EPS), valid_range=(0.0, None),
-        )
-
-        fluctuation_range = candle_range / (cache.final.shift(1) + EPS)
-
-        rolling_max_fluctuation_range = (
-            fluctuation_range
-            .rolling(
-                window=self._config.compression_window,
-            )
-            .max()
+            abs_body / (rolling_body + EPS),
+            valid_range=(0.0, None),
         )
 
         self._add_feature(
-            df=df,
-            name=f"fluctuation_rangeVsMax{self._config.compression_window}",
-            values=fluctuation_range / (rolling_max_fluctuation_range + EPS ),
-            normalized=True,
-            valid_range=(0.0, 1.0),
+            df,
+            f"ShadowVsMean{self._config.compression_window}",
+            total_shadow / (rolling_shadow + EPS),
+            valid_range=(0.0, None),
         )
-
 
         return df

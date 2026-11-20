@@ -21,6 +21,8 @@ from .configuration import (
     validate_positive_integer,
 )
 
+from . import utils
+
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
 ###############################################################################
@@ -38,6 +40,8 @@ class GapConfig:
     float_dtype: str = "float32"
     strict_range_validation: bool = False
     feature_prefix: str = "GAP"
+
+    fluctuation_range: float = 0.1
 
     frequency_window: int = 5
     frequency_min_periods: int = 1
@@ -152,16 +156,16 @@ class GapFeatures(BaseFeatureGenerator):
     # public API
     ####################################################################
 
-    @staticmethod
-    def _binary_state(
-        condition: pd.Series,
-        *required: pd.Series,
-    ) -> pd.Series:
-        """Return numeric 0/1 while retaining unavailable observations."""
-        valid = pd.Series(True, index=condition.index)
-        for series in required:
-            valid &= series.notna()
-        return condition.astype(np.float64).where(valid)
+    # @staticmethod
+    # def _binary_state(
+    #     condition: pd.Series,
+    #     *required: pd.Series,
+    # ) -> pd.Series:
+    #     """Return numeric 0/1 while retaining unavailable observations."""
+    #     valid = pd.Series(True, index=condition.index)
+    #     for series in required:
+    #         valid &= series.notna()
+    #     return condition.astype(np.float64).where(valid)
 
     def transform(
         self,
@@ -210,8 +214,11 @@ class GapFeatures(BaseFeatureGenerator):
 
         prev_range = prev_h - prev_l
 
-        safe_prev_close = prev_c.replace(0, np.nan)
+        safe_close = c.replace(0, np.nan)
         safe_prev_range = prev_range.replace(0, np.nan)
+        
+        fluctuation_range_coefficient = self._config.fluctuation_range
+        fluctuation_range = fluctuation_range_coefficient * safe_close
 
         ################################################################
         # 1. Basic opening gap
@@ -225,49 +232,12 @@ class GapFeatures(BaseFeatureGenerator):
 
         open_gap = o - prev_c
 
-        open_gap_pct = open_gap / safe_prev_close
-
-        self._add_feature(
-            df,
-            "OpenGap",
-            open_gap,
-        )
+        open_gap_pct = open_gap / fluctuation_range
 
         self._add_feature(
             df,
             "OpenGapPct",
             open_gap_pct,
-            valid_range=(-1.0, None),
-        )
-
-        self._add_feature(
-            df,
-            "AbsOpenGapPct",
-            open_gap_pct.abs(),
-            valid_range=(0.0, None),
-        )
-
-        # ==========================================================
-        # 2. Gap direction
-        # ==========================================================
-
-        gap_up = self._binary_state(open_gap > 0, open_gap)
-        gap_down = self._binary_state(open_gap < 0, open_gap)
-
-        self._add_feature(
-            df,
-            "GapUp",
-            gap_up,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df,
-            "GapDown",
-            gap_down,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
         )
 
         # ==========================================================
@@ -281,79 +251,6 @@ class GapFeatures(BaseFeatureGenerator):
             df,
             "OpenGapVsPrevRange",
             open_gap / safe_prev_range,
-        )
-
-        self._add_feature(
-            df,
-            "AbsOpenGapVsPrevRange",
-            open_gap.abs() / safe_prev_range,
-            valid_range=(0.0, None),
-        )
-
-        ################################################################
-        # 4. True / full gap
-        #
-        # Full gap up:
-        # today's LOW > yesterday's HIGH
-        #
-        # Full gap down:
-        # today's HIGH < yesterday's LOW
-        ################################################################
-
-        full_gap_up = self._binary_state(l > prev_h, l, prev_h)
-        full_gap_down = self._binary_state(h < prev_l, h, prev_l)
-
-        self._add_feature(
-            df=df,
-            name="FullGapUp",
-            values=full_gap_up,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
-        )
-
-        self._add_feature(
-            df=df,
-            name="FullGapDown",
-            values=full_gap_down,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
-        )
-
-        # ==========================================================
-        # 5. Full gap magnitude
-        # ==========================================================
-
-        gap_above_prev_high = (l - prev_h).clip(lower=0)
-
-        gap_below_prev_low = (prev_l - h).clip(lower=0)
-
-        self._add_feature(
-            df,
-            "FullGapUpPct",
-            gap_above_prev_high / safe_prev_close,
-            valid_range=(0.0, None),
-        )
-
-        self._add_feature(
-            df,
-            "FullGapDownPct",
-            gap_below_prev_low / safe_prev_close,
-            valid_range=(0.0, None),
-        )
-
-        ################################################################
-        # 6. Opening location relative to previous candle
-        #
-        # 0   = at previous low
-        # 1   = at previous high
-        # >1  = above previous high
-        # <0  = below previous low
-        # ################################################################
-
-        self._add_feature(
-            df=df,
-            name="OpenVsPrevRangeLocation",
-            values= (o - prev_l) / safe_prev_range
         )
 
         # ==========================================================
@@ -380,10 +277,7 @@ class GapFeatures(BaseFeatureGenerator):
         # Gap-down uses today's high analogously.
         # ==========================================================
 
-        gap_abs = open_gap.abs().replace(
-            0,
-            np.nan,
-        )
+        gap_abs = open_gap.abs().replace(0,np.nan)
 
         gap_up_fill = (o - l) / gap_abs
 
@@ -413,49 +307,7 @@ class GapFeatures(BaseFeatureGenerator):
             "GapFillPct",
             gap_fill,
             normalized=True,
-        )
-
-        # ==========================================================
-        # 9. Gap remained open
-        #
-        # 1 means the price never returned to previous close
-        # during the current candle.
-        # ==========================================================
-
-        gap_up_unfilled = (open_gap > 0) & (l > prev_c)
-
-        gap_down_unfilled = (open_gap < 0) & (h < prev_c)
-
-        gap_unfilled = self._binary_state(
-            gap_up_unfilled | gap_down_unfilled, open_gap, l, h, prev_c
-        )
-
-        self._add_feature(
-            df,
-            "GapUnfilled",
-            gap_unfilled,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
-        )
-
-        # ==========================================================
-        # 10. Gap fully filled
-        # ==========================================================
-
-        gap_up_filled = (open_gap > 0) & (l <= prev_c)
-
-        gap_down_filled = (open_gap < 0) & (h >= prev_c)
-
-        gap_fully_filled = self._binary_state(
-            gap_up_filled | gap_down_filled, open_gap, l, h, prev_c
-        )
-
-        self._add_feature(
-            df,
-            "GapFullyFilled",
-            gap_fully_filled,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
+            valid_range=(0.0, 1.0)
         )
 
         ################################################################
@@ -472,14 +324,31 @@ class GapFeatures(BaseFeatureGenerator):
 
         candle_return = c - o
 
-        close_gap_continuation = self._binary_state((
-            ((open_gap > 0) & (candle_return > 0)) | ((open_gap < 0) & (candle_return < 0))
-        ), open_gap, candle_return)
+        close_gap_continuation = utils.binary_state(
+            (((open_gap > 0) & (candle_return > 0)) | ((open_gap < 0) & (candle_return < 0))),
+    open_gap, candle_return
+        )
 
         self._add_feature(
             df=df,
             name="CloseGapContinuation",
             values=close_gap_continuation,
+            dtype=self._config.float_dtype,
+            valid_range=(0, 1),
+        )
+
+        self._add_feature(
+            df=df,
+            name="CloseGapUpContinuationConsecutiveCount",
+            values=utils.consecutive_true_count((open_gap > 0) & (candle_return > 0)),
+            dtype=self._config.float_dtype,
+            valid_range=(0, 1),
+        )
+
+        self._add_feature(
+            df=df,
+            name="CloseGapDownContinuationConsecutiveCount",
+            values=utils.consecutive_true_count((open_gap < 0) & (candle_return < 0)),
             dtype=self._config.float_dtype,
             valid_range=(0, 1),
         )
@@ -490,9 +359,10 @@ class GapFeatures(BaseFeatureGenerator):
         # Gap exists, but candle closes in the opposite direction.
         # ==========================================================
 
-        gap_rejection = self._binary_state((
-            ((open_gap > 0) & (candle_return < 0)) | ((open_gap < 0) & (candle_return > 0))
-        ), open_gap, candle_return)
+        gap_rejection = utils.binary_state(
+            (((open_gap > 0) & (candle_return < 0)) | ((open_gap < 0) & (candle_return > 0))),
+            open_gap, candle_return
+        )
 
         self._add_feature(
             df=df,
@@ -513,7 +383,7 @@ class GapFeatures(BaseFeatureGenerator):
         # negative values indicate rejection.
         # ==========================================================
 
-        intraday_return = (c - o) / o.replace(0, np.nan)
+        intraday_return = (c - o) / fluctuation_range
 
         gap_sign = np.sign(open_gap)
 
@@ -534,7 +404,7 @@ class GapFeatures(BaseFeatureGenerator):
         # gap up + complete reversal
         # ==========================================================
 
-        close_vs_prev_close = (c - prev_c) / safe_prev_close
+        close_vs_prev_close = (c - prev_c) / fluctuation_range
 
         self._add_feature(
             df,
@@ -565,98 +435,29 @@ class GapFeatures(BaseFeatureGenerator):
         )
 
         # ==========================================================
-        # 16. Same-direction consecutive gaps
+        # 16. Count consecutive gap up and down
         # ==========================================================
 
-        gap_direction = pd.Series(
-            np.sign(open_gap),
-            index=df.index,
-        )
-
-        previous_gap_direction = gap_direction.shift(1)
-
-        same_gap_direction = self._binary_state(
-            (gap_direction != 0) & (gap_direction == previous_gap_direction),
-            gap_direction,
-            previous_gap_direction,
+        self._add_feature(
+            df,
+            "ConsecutiveGapUp",
+            utils.consecutive_true_count(open_gap > 0),
         )
 
         self._add_feature(
             df,
-            "ConsecutiveSameDirectionGap",
-            same_gap_direction,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
-        )
-
-        # ==========================================================
-        # 17. Gap reversal relative to previous day's gap
-        # ==========================================================
-
-        gap_direction_reversal = self._binary_state((
-            (gap_direction != 0)
-            & (previous_gap_direction != 0)
-            & (gap_direction != previous_gap_direction)
-        ), gap_direction, previous_gap_direction)
-
-        self._add_feature(
-            df,
-            "GapDirectionReversal",
-            gap_direction_reversal,
-            dtype=self._config.float_dtype,
-            valid_range=(0, 1),
-        )
-
-        # ==========================================================
-        # 18. Rolling gap frequency
-        # ==========================================================
-
-        has_gap = self._binary_state(open_gap.abs() > 0, open_gap)
-
-        gap_up_float = gap_up
-
-        gap_down_float = gap_down
-
-        self._add_feature(
-            df,
-            f"GapFrequency{self._config.frequency_window}",
-            has_gap.rolling(
-                self._config.frequency_window,
-                min_periods=self._config.frequency_min_periods,
-            ).mean(),
-            normalized=True,
-        )
-
-        self._add_feature(
-            df,
-            f"GapUpFrequency{self._config.frequency_window}",
-            gap_up_float.rolling(
-                self._config.frequency_window,
-                min_periods=self._config.frequency_min_periods,
-            ).mean(),
-            normalized=True,
-        )
-
-        self._add_feature(
-            df,
-            f"GapDownFrequency{self._config.frequency_window}",
-            gap_down_float.rolling(
-                self._config.frequency_window,
-                min_periods=self._config.frequency_min_periods,
-            ).mean(),
-            normalized=True,
+            "ConsecutiveGapDown",
+            utils.consecutive_true_count(open_gap < 0),
         )
 
         # ==========================================================
         # 19. Rolling mean absolute gap
         # ==========================================================
 
-        abs_gap_pct = open_gap_pct.abs()
-
         self._add_feature(
             df,
-            f"MeanAbsGapPct{self._config.short_mean_window}",
-            abs_gap_pct.rolling(
+            f"MeanGapPct{self._config.short_mean_window}",
+            open_gap_pct.rolling(
                 self._config.short_mean_window,
                 min_periods=self._config.short_mean_min_periods,
             ).mean(),
@@ -665,8 +466,8 @@ class GapFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            f"MeanAbsGapPct{self._config.long_mean_window}",
-            abs_gap_pct.rolling(
+            f"MeanGapPct{self._config.long_mean_window}",
+            open_gap_pct.rolling(
                 self._config.long_mean_window,
                 min_periods=self._config.long_mean_min_periods,
             ).mean(),
@@ -677,19 +478,7 @@ class GapFeatures(BaseFeatureGenerator):
         # 20. Gap size relative to recent gaps
         # ==========================================================
 
-        rolling_gap_mean = open_gap_pct.rolling(
-            self._config.zscore_window,
-            min_periods=self._config.zscore_min_periods,
-        ).mean()
-
-        rolling_gap_std = open_gap_pct.rolling(
-            self._config.zscore_window,
-            min_periods=self._config.zscore_min_periods,
-        ).std(ddof=0)
-
-        gap_zscore = (open_gap_pct - rolling_gap_mean) / rolling_gap_std.replace(
-            0, np.nan
-        )
+        gap_zscore = utils.rolling_zscore(open_gap_pct, self._config.zscore_window)
 
         self._add_feature(
             df,
@@ -700,6 +489,8 @@ class GapFeatures(BaseFeatureGenerator):
         # ==========================================================
         # 21. Absolute gap abnormality
         # ==========================================================
+
+        abs_gap_pct = open_gap_pct.abs()
 
         rolling_abs_gap = abs_gap_pct.rolling(
             self._config.abnormality_window,
@@ -770,12 +561,11 @@ class GapFeatures(BaseFeatureGenerator):
         # Only compute where a gap exists
         valid = open_gap_pct.notna() & (open_gap_pct != 0.0)
         if valid.any():
-            direction = np.sign(open_gap_pct.loc[valid])           # +1 or -1
-            magnitude = np.abs(open_gap_pct.loc[valid])            # size
+            open_gap = open_gap_pct.loc[valid]
             fill_penalty = 1.0 - gap_fill.loc[valid].fillna(0.0)   # unfilled = higher
             cont_boost = 1.0 + np.abs(gap_continuation.loc[valid].fillna(0.0))
 
-            raw = direction * magnitude * fill_penalty * cont_boost
+            raw = open_gap * fill_penalty * cont_boost
             score.loc[valid] = np.tanh(raw * 2.0)  # scale factor to keep reasonable range
 
         self._add_feature(

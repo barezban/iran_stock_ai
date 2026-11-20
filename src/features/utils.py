@@ -171,6 +171,17 @@ def rolling_r2(
         .astype(np.float32)
     )
 
+def binary_state(
+        condition: pd.Series,
+        *required: pd.Series,
+    ) -> pd.Series:
+        """Return numeric 0/1 while retaining unavailable observations."""
+
+        valid = pd.Series(True, index=condition.index)
+        for series in required:
+            valid &= series.notna()
+        return condition.astype(np.float64).where(valid)
+
 def consecutive_true_count(
     condition: pd.Series,
 ) -> pd.Series:

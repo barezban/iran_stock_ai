@@ -36,7 +36,7 @@ def test_completed_manifest_roundtrip_and_identical_publication(tmp_path):
     before = (root / first.manifest_path).read_bytes()
     second = store.publish(manifest)
     assert first == second == store.latest("pipeline")
-    assert store.read(first) == manifest
+    assert replace(store.read(first), created_at_utc=None) == manifest
     assert (root / first.manifest_path).read_bytes() == before
     assert len(list((root / "runs/pipeline").glob("*/manifest.json"))) == 1
 
@@ -180,7 +180,7 @@ def test_concurrent_publishers_leave_one_complete_valid_pointer(tmp_path):
         references = tuple(pool.map(store.publish, manifests))
     assert store.latest("pipeline") in references
     for reference, manifest in zip(references, manifests):
-        assert store.read(reference) == manifest
+        assert replace(store.read(reference), created_at_utc=None) == manifest
     assert not list((root / "runs/pipeline").glob(".tmp-*"))
 
 
@@ -213,3 +213,41 @@ def test_collection_rejects_disconnected_feature_source(tmp_path):
             code_version="test-v1",
             sources={"A": processed},
         )
+
+
+def test_publication_timestamp_is_utc_and_does_not_change_run_identity(tmp_path):
+    from datetime import UTC, datetime
+    root = tmp_path / 'data'
+    store = RunManifestStore(root, root / 'runs')
+    manifest = _manifest(root)
+    before = datetime.now(UTC)
+    reference = store.publish(manifest)
+    saved = store.read(reference)
+    after = datetime.now(UTC)
+    assert before <= datetime.fromisoformat(saved.created_at_utc) <= after
+    assert reference.run_id == manifest.run_id
+    assert RunManifest.from_json(json.dumps(saved.to_dict())) == saved
+    assert store.publish(replace(manifest, created_at_utc='2000-01-01T00:00:00+00:00')) == reference
+    assert store.read(reference).created_at_utc == saved.created_at_utc
+
+
+def test_legacy_run_republication_preserves_bytes_and_missing_timestamp(tmp_path):
+    from src.core.run_manifest import RunReference
+    from src.core.artifacts import sha256_file
+    root = tmp_path / 'data'
+    store = RunManifestStore(root, root / 'runs')
+    manifest = _manifest(root)
+    path = root / 'runs' / manifest.workflow / manifest.run_id / 'manifest.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(manifest.to_dict()), encoding='utf-8')
+    before = path.read_bytes()
+    reference = RunReference(manifest.run_id, manifest.workflow, str(path.relative_to(root)), sha256_file(path))
+    assert store.read(reference).created_at_utc is None
+    assert store.publish(manifest) == reference
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('value', ['bad', '2026-01-01T00:00:00', '2026-01-01T00:00:00+03:30', 123])
+def test_run_timestamp_rejects_invalid_or_non_utc_values(tmp_path, value):
+    with pytest.raises(ArtifactContractError, match='created_at_utc'):
+        replace(_manifest(tmp_path / 'data'), created_at_utc=value)

@@ -18,7 +18,8 @@ import tempfile
 import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
@@ -159,8 +160,17 @@ class RunManifest:
     configuration_fingerprint: str
     code_version: str
     details: Mapping[str, str] = field(default_factory=dict)
+    # First publication time; excluded from deterministic run identity. Legacy runs omit it.
+    created_at_utc: str | None = None
 
     def __post_init__(self) -> None:
+        if self.created_at_utc is not None:
+            try:
+                created = datetime.fromisoformat(self.created_at_utc)
+                if created.tzinfo is None or created.utcoffset() != timedelta(0):
+                    raise ValueError('Expected an aware UTC timestamp.')
+            except (TypeError, ValueError) as error:
+                raise ArtifactContractError('created_at_utc must be an ISO UTC timestamp.') from error
         _name(self.workflow)
         expected = tuple(self.expected_stages)
         stages = tuple(self.stages)
@@ -213,7 +223,10 @@ class RunManifest:
         }
 
     def to_dict(self) -> dict[str, object]:
-        return {**self._identity(), "run_id": self.run_id}
+        payload = {**self._identity(), "run_id": self.run_id}
+        if self.created_at_utc is not None:
+            payload['created_at_utc'] = self.created_at_utc
+        return payload
 
     @property
     def run_id(self) -> str:
@@ -286,8 +299,13 @@ class RunManifestStore:
         root.mkdir(parents=True, exist_ok=True)
         with self._lock(root):
             generation = root / manifest.run_id
-            payload = _json(manifest.to_dict())
             path = generation / "manifest.json"
+            if generation.exists():
+                # Preserve the first publication bytes, including legacy missing timestamps.
+                payload = path.read_text(encoding='utf-8')
+            else:
+                published = replace(manifest, created_at_utc=datetime.now(UTC).isoformat())
+                payload = _json(published.to_dict())
             reference = RunReference(
                 manifest.run_id,
                 manifest.workflow,

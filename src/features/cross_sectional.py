@@ -171,7 +171,7 @@ class CrossSectionalConfig:
     # Universe eligibility
     ###########################################################################
 
-    minimum_symbols: int = 20
+    minimum_symbols: int = 6
 
     minimum_valid_fraction: float = 0.70
 
