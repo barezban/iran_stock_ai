@@ -33,3 +33,11 @@ Use `ProductionModelBundleWriter/Reader`, `ChampionPromoter`,
 `ChampionPointerReader`, and `RollbackManager`. Promotion is never an automatic
 side effect of training/refit. Readers reject partial coverage, checksum drift,
 or incompatible lineage, and inference pins one resolved champion per run.
+
+Bundle coverage is target-schema aware. Schema v1 requires three quantile
+models, two classifiers, and one ranker per horizon; schema v2 requires four
+quantile models, two classifiers, and one ranker; schema v3 requires two
+quantile models (`Target_MaxReturn` and `Target_MaxAdverseExcursion`), two
+classifiers, and one ranker. The bundle key validates the canonical target
+identities, prohibits mixed schema versions across horizons, and must agree
+with the target dataset reference's schema version.

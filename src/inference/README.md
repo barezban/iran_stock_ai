@@ -34,6 +34,20 @@ Outputs preserve raw and corrected quantiles, raw and calibrated probabilities,
 ranking score/rank, derived risk measures, model/schema IDs, champion generation,
 and feature lineage.
 
+`DailyInferenceConfig.target_schema_version` selects exact live coverage.
+Schema v1 retains the historical maximum-drawdown output and six models per
+horizon. Schema v2 requires seven models per horizon and emits independent
+pre-peak-drawdown, maximum-adverse-excursion, and time-to-peak quantiles.
+Schema v3 requires five models per horizon and emits `MaximumReturn` and
+`MaximumAdverseExcursion` quantiles plus the calibrated maximum-adverse-excursion
+safety probability. Schema-v2 predictions use daily
+output schema version 3; the reader continues to verify immutable schema-v1
+output version 2 artifacts, while schema-v3 output uses output schema version 4
+with schema-v3-derived wide columns and lineage prefixes.
+
 Use `DailyInferenceCoordinator.run(DailyInferenceRequest(...))` or
 `python -m scripts.predict_today`. It must never generate targets, train/refit
 models, promote bundles, or repin a champion during a running invocation.
+The Python API accepts schema v3 explicitly. Operational callers must select a
+champion whose complete target-schema coverage matches the requested version;
+historical schema-v1/v2 champions remain compatibility inputs.

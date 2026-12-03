@@ -6,9 +6,11 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+from config.constants import FORECAST_HORIZONS
 from config.paths import Paths
 from config.settings import Settings
 from src.backtest import (
+    BacktestAcceptanceConfig,
     BacktestConfig,
     BacktestMetricsConfig,
     BenchmarkConfig,
@@ -28,7 +30,7 @@ from src.models.predictions import PredictionPartition
 def test_default_backtest_configuration_is_complete_and_conservative() -> None:
     config = BacktestConfig()
 
-    assert config.horizons == (5, 10)
+    assert config.horizons == FORECAST_HORIZONS
     assert config.partition is PredictionPartition.TEST
     assert config.signal.candidate_count == 10
     assert config.signal.selection_count == 3
@@ -47,6 +49,7 @@ def test_default_backtest_configuration_is_complete_and_conservative() -> None:
     assert config.liquidity.maximum_volume_participation == 0.10
     assert config.portfolio.cohort_allocation_policy == "equal_horizon_sleeves"
     assert config.metrics.annualization_policy == "observed_calendar"
+    assert config.acceptance.allow_observed_ohlcv_proxy is False
     assert len(configuration_fingerprint(config)) == 64
 
 
@@ -66,6 +69,12 @@ def test_backtest_configuration_is_derived_from_application_settings(
     assert config.signal.candidate_count == 8
     assert config.signal.selection_count == 2
     assert config.portfolio.maximum_positions == 14
+    assert config.execution.entry_order_ttl_sessions == 20
+    assert config.execution.maximum_exit_delay_sessions == 20
+    assert config.exit_policy.profit_target_return == 0.10
+    assert config.exit_policy.stop_loss_return == 0.03
+    assert config.exit_policy.trigger_price_column == "Close"
+    assert config.exit_policy.same_candle_barrier_policy == "stop_first"
 
 
 def test_configuration_is_immutable_and_deterministic() -> None:
@@ -87,6 +96,7 @@ def test_configuration_is_immutable_and_deterministic() -> None:
         lambda: SignalPolicyConfig(maximum_collision_examples=0),
         lambda: SignalPolicyConfig(forecast_score_epsilon=0.0),
         lambda: SignalPolicyConfig(ranking_score_column="Score"),
+        lambda: SignalPolicyConfig(oof_overlap_policy="latest_fold_per_date"),
         lambda: PortfolioConfig(initial_capital=0.0),
         lambda: PortfolioConfig(currency="RIAL"),
         lambda: PortfolioConfig(
@@ -106,6 +116,9 @@ def test_configuration_is_immutable_and_deterministic() -> None:
         lambda: TradingConstraintConfig(
             locked_limit_fill_policy="optimistic",
         ),
+        lambda: TradingConstraintConfig(
+            execution_metadata_policy="observed_ohlcv_proxy",
+        ),
         lambda: TradingConstraintConfig(delay_unfilled_exits=False),
         lambda: ExitPolicyConfig(policy="rank_replacement"),  # type: ignore[arg-type]
         lambda: ExitPolicyConfig(allow_early_exit=True),
@@ -116,6 +129,7 @@ def test_configuration_is_immutable_and_deterministic() -> None:
         lambda: BenchmarkConfig(minimum_constituents=0),
         lambda: BenchmarkConfig(missing_price_policy="drop"),
         lambda: BacktestMetricsConfig(annualization_policy="fixed_252"),
+        lambda: BacktestAcceptanceConfig(allow_observed_ohlcv_proxy=1),
     ),
 )
 def test_nested_configuration_rejects_unsupported_or_unsafe_values(factory) -> None:

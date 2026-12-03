@@ -14,6 +14,7 @@ import pandas as pd
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
+from src.targets import IMPLEMENTED_TARGET_SCHEMA_VERSIONS
 
 
 def _date(value: pd.Timestamp | str, name: str) -> pd.Timestamp:
@@ -460,6 +461,7 @@ class PortfolioLineage:
     configuration_fingerprint: str
     output_schema_fingerprint: str
     requested_position_count: int
+    target_schema_version: str = "1"
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -501,11 +503,23 @@ class PortfolioLineage:
             self.requested_position_count,
             "requested_position_count",
         )
+        target_schema_version = (
+            self.target_schema_version.strip()
+            if isinstance(self.target_schema_version, str)
+            else ""
+        )
+        if target_schema_version not in IMPLEMENTED_TARGET_SCHEMA_VERSIONS:
+            raise ValueError("target_schema_version is unsupported.")
         for name, value in normalized.items():
             object.__setattr__(self, name, value)
         object.__setattr__(self, "trading_date", date)
         object.__setattr__(self, "champion_generation", generation)
         object.__setattr__(self, "requested_position_count", position_count)
+        object.__setattr__(
+            self,
+            "target_schema_version",
+            target_schema_version,
+        )
         object.__setattr__(
             self,
             "data_fingerprint",
@@ -524,6 +538,7 @@ class PortfolioLineage:
                     "configuration": normalized["configuration_fingerprint"],
                     "output_schema": normalized["output_schema_fingerprint"],
                     "requested_position_count": position_count,
+                    "target_schema_version": target_schema_version,
                 }
             ),
         )
@@ -542,8 +557,9 @@ class PortfolioCandidate:
     drawdown_safety_probability: float
     downside_risk: float
     uncertainty: float
-    median_time_to_peak: float
+    median_time_to_peak: float | None
     source_row_fingerprint: str
+    downside_safety_target: str = "Target_DrawdownAtMost5Pct"
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -575,17 +591,26 @@ class PortfolioCandidate:
                 "uncertainty",
                 minimum=0.0,
             ),
-            "median_time_to_peak": _finite(
-                self.median_time_to_peak,
-                "median_time_to_peak",
-                minimum=0.0,
+            "median_time_to_peak": (
+                None
+                if self.median_time_to_peak is None
+                else _finite(
+                    self.median_time_to_peak,
+                    "median_time_to_peak",
+                    minimum=0.0,
+                )
             ),
         }
         row = _sha256(self.source_row_fingerprint, "source_row_fingerprint")
+        safety_target = _text(
+            self.downside_safety_target,
+            "downside_safety_target",
+        )
         object.__setattr__(self, "symbol", symbol)
         object.__setattr__(self, "horizon", horizon)
         object.__setattr__(self, "daily_rank", rank)
         object.__setattr__(self, "source_row_fingerprint", row)
+        object.__setattr__(self, "downside_safety_target", safety_target)
         for name, value in metrics.items():
             object.__setattr__(self, name, value)
         object.__setattr__(
@@ -598,9 +623,15 @@ class PortfolioCandidate:
                     "rank": rank,
                     "metrics": metrics,
                     "source_row": row,
+                    "downside_safety_target": safety_target,
                 }
             ),
         )
+
+    @property
+    def downside_safety_probability(self) -> float:
+        """Return the calibrated safety probability for its explicit target."""
+        return self.drawdown_safety_probability
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,6 +829,7 @@ class CombinedPortfolioCandidate:
     combined_uncertainty: float
     horizon_disagreement: float
     source_candidate_fingerprints: tuple[str, ...]
+    downside_safety_target: str = "Target_DrawdownAtMost5Pct"
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -848,9 +880,14 @@ class CombinedPortfolioCandidate:
                 minimum=0.0,
             ),
         }
+        safety_target = _text(
+            self.downside_safety_target,
+            "downside_safety_target",
+        )
         object.__setattr__(self, "symbol", symbol)
         object.__setattr__(self, "horizons", horizons)
         object.__setattr__(self, "source_candidate_fingerprints", sources)
+        object.__setattr__(self, "downside_safety_target", safety_target)
         for name, value in metrics.items():
             object.__setattr__(self, name, value)
         object.__setattr__(
@@ -862,9 +899,15 @@ class CombinedPortfolioCandidate:
                     "horizons": horizons,
                     "metrics": metrics,
                     "sources": sources,
+                    "downside_safety_target": safety_target,
                 }
             ),
         )
+
+    @property
+    def combined_downside_safety_probability(self) -> float:
+        """Return the conservative probability for its explicit safety target."""
+        return self.combined_drawdown_safety_probability
 
 
 @dataclass(frozen=True, slots=True)

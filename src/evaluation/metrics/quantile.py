@@ -9,15 +9,12 @@ from typing import TypeAlias
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_TIME_TO_PEAK,
-)
+from config.constants import TARGET_MAX_RETURN
 from src.core.exceptions import ArtifactContractError, DataValidationError
 from src.models import ModelFamily
 from src.models.predictions import DATE_COLUMN
 from src.models.quantile import quantile_label
+from src.targets import TargetConfig, TargetNameSchema
 
 from ..alignment import AlignedPredictionLabels
 from ..configuration import EvaluationConfig
@@ -240,6 +237,7 @@ class QuantileMetricEvaluator:
                 frame,
                 observed,
                 predictions[:, levels.index(0.5)],
+                target_config=observations.target_config,
             )
         self._diagnostic_metrics(metrics, diagnostics, rows)
         return EvaluationMetricSet(
@@ -355,12 +353,17 @@ class QuantileMetricEvaluator:
         frame: pd.DataFrame,
         observed: np.ndarray,
         median_prediction: np.ndarray,
+        *,
+        target_config: TargetConfig,
     ) -> None:
         groups = daily_metric_groups(
             frame,
             minimum_group_size=self.config.ranking.minimum_group_size,
         )
-        target_name = observations_target_name(frame)
+        target_name = observations_target_name(
+            frame,
+            target_config=target_config,
+        )
         ndcg_values: dict[int, list[MetricComputation]] = {
             value: [] for value in self.config.ranking.top_k_values
         }
@@ -479,19 +482,30 @@ class QuantileMetricEvaluator:
             metrics[name] = _defined_metric(name, value, direction, rows)
 
 
-def observations_target_name(frame: pd.DataFrame) -> str:
+def observations_target_name(
+    frame: pd.DataFrame,
+    *,
+    target_config: TargetConfig,
+) -> str:
     """Return the one validated target identity from an aligned metric frame."""
+    if not isinstance(target_config, TargetConfig):
+        raise TypeError("target_config must be TargetConfig.")
     if "Target" not in frame or frame.empty:
         raise DataValidationError("Quantile metric frame has no Target identity.")
     values = frame["Target"].unique()
     if len(values) != 1 or not isinstance(values[0], str):
         raise DataValidationError("Quantile metric frame must contain one target.")
     target = str(values[0])
-    if target not in (
-        TARGET_MAX_RETURN,
-        TARGET_MAX_DRAWDOWN,
-        TARGET_TIME_TO_PEAK,
-    ):
+    horizons = frame["Horizon"].unique() if "Horizon" in frame else ()
+    if len(horizons) != 1:
+        raise DataValidationError("Quantile metric frame must contain one horizon.")
+    try:
+        route = TargetNameSchema(target_config).route_for_target(
+            int(horizons[0]), target
+        )
+    except (TypeError, ValueError) as error:
+        raise DataValidationError("Quantile metric target is unsupported.") from error
+    if route != "quantile":
         raise DataValidationError("Quantile metric target is unsupported.")
     return target
 

@@ -84,15 +84,13 @@ class ModelDatasetDescriptor:
         schema = TargetNameSchema(self.target_config)
         if self.key.horizon not in self.target_config.horizons:
             raise ValueError("Dataset horizon is absent from target configuration.")
-        columns = schema.for_horizon(self.key.horizon)
-        if self.key.target_name in columns.quantile_regression:
+        task = schema.prediction_task(self.key.horizon, self.key.target_name)
+        if task == "regression":
             expected_family = ModelFamily.QUANTILE
-        elif self.key.target_name in columns.classification:
+        elif task == "classification":
             expected_family = ModelFamily.CLASSIFICATION
-        elif self.key.target_name == columns.relevance_score:
-            expected_family = ModelFamily.RANKING
         else:
-            raise ValueError("Dataset target is not trainable by the model engine.")
+            expected_family = ModelFamily.RANKING
         if family is not expected_family:
             raise ValueError("Dataset target and model family disagree.")
         if not isinstance(self.dataset_fingerprint, str) or not _SHA256.fullmatch(
@@ -303,17 +301,21 @@ class ModelDatasetInputLoader:
             raise ArtifactContractError(
                 "ModelDatasetArtifactReader returned an invalid payload type."
             )
-        schema = TargetNameSchema(target_config).for_horizon(value.key.horizon)
-        if value.key.target_name in schema.quantile_regression:
-            family = ModelFamily.QUANTILE
-        elif value.key.target_name in schema.classification:
-            family = ModelFamily.CLASSIFICATION
-        elif value.key.target_name == schema.relevance_score:
-            family = ModelFamily.RANKING
-        else:
+        schema = TargetNameSchema(target_config)
+        try:
+            task = schema.prediction_task(
+                value.key.horizon, value.key.target_name
+            )
+        except (TypeError, ValueError) as error:
             raise ArtifactContractError(
                 f"Unsupported persisted model target: {value.key.target_name!r}."
-            )
+            ) from error
+        if task == "regression":
+            family = ModelFamily.QUANTILE
+        elif task == "classification":
+            family = ModelFamily.CLASSIFICATION
+        else:
+            family = ModelFamily.RANKING
         return ModelDatasetDescriptor(
             key=value.key,
             reference=reference,

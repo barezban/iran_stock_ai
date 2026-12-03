@@ -64,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Restrict scoring to a symbol. Repeat this option for multiple symbols.",
     )
     parser.add_argument(
+        "--target-schema-version",
+        choices=("1", "2"),
+        default="1",
+        help=(
+            "Target schema expected from the promoted champion. Schema 1 requires "
+            "3+2+1 models per horizon; schema 2 requires 4+2+1."
+        ),
+    )
+    parser.add_argument(
         "--project-root",
         type=Path,
         default=None,
@@ -89,13 +98,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def config_from_settings(settings: Settings) -> DailyInferenceConfig:
+def config_from_settings(
+    settings: Settings,
+    *,
+    target_schema_version: str = "1",
+) -> DailyInferenceConfig:
     """Create the inference-owned policy from operational horizon settings."""
     if not isinstance(settings, Settings):
         raise TypeError("settings must be Settings.")
     return DailyInferenceConfig(
         horizons=settings.forecast_horizons,
         quantiles=settings.quantiles,
+        target_schema_version=target_schema_version,
     )
 
 
@@ -119,13 +133,17 @@ def predict_today(
     settings: Settings,
     code_version: str | None = None,
     coordinator: DailyInferenceCoordinator | None = None,
+    target_schema_version: str = "1",
 ) -> DailyInferenceResult:
     """Score one explicit daily feature artifact through the inference coordinator."""
     if not isinstance(request, DailyInferenceRequest):
         raise TypeError("request must be DailyInferenceRequest.")
     if not isinstance(paths, Paths):
         raise TypeError("paths must be Paths.")
-    config = config_from_settings(settings)
+    config = config_from_settings(
+        settings,
+        target_schema_version=target_schema_version,
+    )
     engine = coordinator or DailyInferenceCoordinator(paths, config=config)
     if engine.config != config:
         raise ValueError("Injected coordinator configuration differs from settings.")
@@ -182,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             paths=paths,
             settings=settings,
             code_version=args.code_version,
+            target_schema_version=args.target_schema_version,
         )
     except Exception:
         logger.exception("Daily inference failed.")

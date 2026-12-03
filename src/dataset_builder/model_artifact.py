@@ -15,7 +15,6 @@ from typing import Iterator
 import joblib
 
 from config.paths import DEFAULT_PATHS, Paths
-from config.constants import TARGET_RELEVANCE
 from src.targets import TARGET_RELEVANCE_GRADE
 from src.core.artifacts import (
     ArtifactColumn,
@@ -353,8 +352,11 @@ class ModelDatasetArtifactReader:
         reference = ArtifactReference.from_json(latest.read_text(encoding="utf-8"))
         manifest = reference.load(Path(self.paths.data_dir))
         attributes = manifest.attributes
-        model_target = (TARGET_RELEVANCE_GRADE if schema.target_name == TARGET_RELEVANCE
-                        else schema.target_name)
+        model_target = (
+            TARGET_RELEVANCE_GRADE
+            if schema.prediction_task == "ranking"
+            else schema.target_name
+        )
         if (
             manifest.stage != ArtifactStage.DATASETS
             or manifest.schema_version != MODEL_DATASET_SCHEMA_VERSION

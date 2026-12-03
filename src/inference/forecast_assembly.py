@@ -7,23 +7,14 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_RELEVANCE,
-    TARGET_TIME_TO_PEAK,
-)
+from config.constants import TARGET_RELEVANCE
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.models.contracts import ModelFamily
 from src.refit import ProductionModelKey
 
 from .classifier_predictor import ClassifierPredictionBatch
-from .configuration import (
-    DRAWDOWN_CLASSIFICATION_TARGET,
-    RETURN_CLASSIFICATION_TARGET,
-    DailyInferenceConfig,
-)
+from .configuration import DailyInferenceConfig
 from .contracts import AssembledForecastResult, ResolvedInferenceInput
 from .quantile_predictor import QuantilePredictionBatch
 from .ranking_predictor import RankingPredictionBatch
@@ -43,15 +34,6 @@ _QUANTILE_INPUT_VALUES = (
     "RawQ90",
     "Q90",
     "QuantileCrossingCorrected",
-)
-_QUANTILE_TARGETS = (
-    (TARGET_MAX_RETURN, "MaximumReturn"),
-    (TARGET_MAX_DRAWDOWN, "MaximumDrawdown"),
-    (TARGET_TIME_TO_PEAK, "TimeToPeak"),
-)
-_CLASSIFIER_TARGETS = (
-    (RETURN_CLASSIFICATION_TARGET, "ReturnAtLeast10Pct"),
-    (DRAWDOWN_CLASSIFICATION_TARGET, "DrawdownAtMost5Pct"),
 )
 _FAMILY_COLUMNS = {
     ModelFamily.QUANTILE: (
@@ -147,13 +129,13 @@ class DailyForecastAssembler:
         for horizon in self.config.horizons:
             result = identity.copy(deep=True)
             result["Horizon"] = horizon
-            for target, prefix in _QUANTILE_TARGETS:
+            for target, prefix in self.config.quantile_target_routes:
                 key = self._key(ModelFamily.QUANTILE, target, horizon)
                 model = self._model_slice(quantiles.dataframe, identity, key, lineage)
                 for name in _QUANTILE_INPUT_VALUES:
                     result[f"{prefix}{name}"] = model[name].to_numpy(copy=True)
                 self._add_model_lineage(result, model, lineage, key, prefix)
-            for target, prefix in _CLASSIFIER_TARGETS:
+            for target, prefix in self.config.classification_target_routes:
                 key = self._key(ModelFamily.CLASSIFICATION, target, horizon)
                 model = self._model_slice(classifiers.dataframe, identity, key, lineage)
                 result[f"{prefix}RawProbability"] = model["RawProbability"].to_numpy(
@@ -162,17 +144,12 @@ class DailyForecastAssembler:
                 result[f"{prefix}CalibratedProbability"] = model[
                     "CalibratedProbability"
                 ].to_numpy(copy=True)
-                lineage_prefix = (
-                    "ReturnClassifier"
-                    if target == RETURN_CLASSIFICATION_TARGET
-                    else "DrawdownClassifier"
-                )
                 self._add_model_lineage(
                     result,
                     model,
                     lineage,
                     key,
-                    lineage_prefix,
+                    self.config.lineage_prefix(key),
                 )
             ranking_key = self._key(ModelFamily.RANKING, TARGET_RELEVANCE, horizon)
             ranking_model = self._model_slice(

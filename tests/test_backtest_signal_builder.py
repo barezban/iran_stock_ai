@@ -12,6 +12,8 @@ from config.constants import TARGET_RELEVANCE
 from src.backtest import (
     CREATED_AFTER_CLOSE,
     EARLIEST_EXECUTION_DATE,
+    ExecutionConfig,
+    ExecutionEvent,
     ExecutionModel,
     EventDrivenPortfolioSimulator,
     FORECAST_SCORE,
@@ -32,6 +34,7 @@ from src.backtest import (
     PASS_QUANTILE_WIDTH,
     PASS_RETURN_PROBABILITY,
     PASS_TIME_TO_PEAK,
+    PortfolioConfig,
     SECTOR,
     SELECTED,
     SELECTION_RANK,
@@ -63,6 +66,7 @@ from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError, DataValidationError
 from src.core.provenance import configuration_fingerprint
+from src.utils.progress import ProgressStatus
 from src.evaluation import AcceptanceStatus, EvaluationRunReference
 from src.evaluation import DiagnosticContextFrame
 from src.models import ModelFamily, ModelKey, ModelStage
@@ -507,6 +511,204 @@ def test_event_simulator_supports_overlapping_cohorts_and_is_future_causal() -> 
     )
 
 
+def test_event_simulator_reports_session_state_and_elapsed_time() -> None:
+    config = replace(
+        _config(),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+    )
+    panel = _two_date_signal_panel()
+    market = _market_panel(
+        panel.key,
+        sessions=tuple(
+            pd.date_range("2025-01-02", periods=9, freq="D").strftime("%Y-%m-%d")
+        ),
+    )
+    events = []
+
+    class Reporter:
+        def report(self, event):
+            events.append(event)
+
+    signals = SignalBuilder(config).build(panel, market)
+    EventDrivenPortfolioSimulator(config, progress=Reporter()).simulate(signals, market)
+
+    assert events[0].status is ProgressStatus.STARTED
+    assert events[-1].status is ProgressStatus.COMPLETED
+    assert events[-1].completed == len(market.calendar.sessions)
+    assert events[-1].operation == "session=2025-01-10"
+    assert "open_positions=" in events[-1].message
+    assert "pending_orders=" in events[-1].message
+    assert "fills=" in events[-1].message
+    assert events[-1].elapsed_seconds >= 0.0
+
+
+def test_expired_exit_is_reissued_until_the_symbol_becomes_tradable() -> None:
+    config = replace(
+        _config(),
+        execution=ExecutionConfig(maximum_exit_delay_sessions=1),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+    )
+    panel = _signal_panel()
+    sessions = tuple(
+        pd.date_range("2025-01-02", periods=10, freq="D").strftime("%Y-%m-%d")
+    )
+    market = _market_panel(panel.key, sessions=sessions)
+    values = market.values.copy(deep=True)
+    selected = values["Symbol"].isin(("A", "G", "H"))
+    blocked_dates = values["Date"].isin(
+        (pd.Timestamp("2025-01-07"), pd.Timestamp("2025-01-08"))
+    )
+    blocked = selected & blocked_dates
+    for column in ("Open", "High", "Low", "Close", "Final"):
+        values.loc[blocked, column] = 90.0
+    values.loc[blocked, LOWER_PRICE_LIMIT] = 90.0
+    values.loc[blocked, UPPER_PRICE_LIMIT] = 90.0
+    market = replace(
+        market,
+        values=values,
+        report=replace(market.report, output_fingerprint=fingerprint(values)),
+    )
+    signals = SignalBuilder(config).build(panel, market)
+
+    result = EventDrivenPortfolioSimulator(config).simulate(signals, market)
+
+    exit_orders = tuple(
+        order for order in result.orders if order.kind.value == "exit"
+    )
+    successors = tuple(
+        order
+        for order in exit_orders
+        if order.execution_event is ExecutionEvent.DELAYED_EXIT
+    )
+    assert len(exit_orders) == 6
+    assert len(successors) == 3
+    assert {order.created_date for order in successors} == {
+        pd.Timestamp("2025-01-08")
+    }
+    assert {order.earliest_execution_date for order in successors} == {
+        pd.Timestamp("2025-01-09")
+    }
+    assert all(order.reference_price is None for order in successors)
+    assert result.report.final_open_positions == 0
+    assert result.report.unresolved_exit_position_ids == ()
+    assert any(
+        fill.order.order_id in {order.order_id for order in successors}
+        and fill.execution_date == pd.Timestamp("2025-01-09")
+        for fill in result.fills
+    )
+
+
+def test_reissued_exit_requests_only_the_partial_remainder() -> None:
+    config = replace(
+        _config(),
+        execution=ExecutionConfig(maximum_exit_delay_sessions=1),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+    )
+    panel = _signal_panel()
+    sessions = tuple(
+        pd.date_range("2025-01-02", periods=10, freq="D").strftime("%Y-%m-%d")
+    )
+    market = _market_panel(panel.key, sessions=sessions)
+    values = market.values.copy(deep=True)
+    selected = values["Symbol"].isin(("A", "G", "H"))
+    partial_dates = values["Date"].isin(
+        (pd.Timestamp("2025-01-07"), pd.Timestamp("2025-01-08"))
+    )
+    partial = selected & partial_dates
+    values.loc[partial, "Volume"] = 1_000.0
+    values.loc[partial, "Value"] = 100_000.0
+    market = replace(
+        market,
+        values=values,
+        report=replace(market.report, output_fingerprint=fingerprint(values)),
+    )
+    signals = SignalBuilder(config).build(panel, market)
+
+    result = EventDrivenPortfolioSimulator(config).simulate(signals, market)
+
+    original = tuple(
+        order
+        for order in result.orders
+        if order.kind.value == "exit"
+        and order.execution_event is not ExecutionEvent.DELAYED_EXIT
+    )
+    successors = tuple(
+        order
+        for order in result.orders
+        if order.kind.value == "exit"
+        and order.execution_event is ExecutionEvent.DELAYED_EXIT
+    )
+    assert len(original) == len(successors) == 3
+    by_cohort = {order.cohort_id: order for order in original}
+    assert all(
+        successor.requested_quantity
+        < by_cohort[successor.cohort_id].requested_quantity
+        for successor in successors
+    )
+    assert result.report.final_open_positions == 0
+
+
+def test_event_simulator_does_not_activate_entries_beyond_position_cap() -> None:
+    config = replace(
+        _config(),
+        portfolio=PortfolioConfig(maximum_positions=3),
+        liquidity=LiquidityConfig(
+            lookback_sessions=2,
+            minimum_history_sessions=1,
+            maximum_volume_participation=0.10,
+            maximum_value_participation=0.10,
+        ),
+    )
+    panel = _two_date_signal_panel()
+    values = panel.values.copy(deep=True)
+    second_date = values["Date"].max()
+    second = values["Date"].eq(second_date)
+    values.loc[second & values["Symbol"].eq("I"), "RankingScore"] = 300.0
+    values.loc[second & values["Symbol"].eq("J"), "RankingScore"] = 200.0
+    values.loc[second, "Rank"] = (
+        values.loc[second, "RankingScore"]
+        .rank(method="first", ascending=False)
+        .astype(int)
+    )
+    panel = replace(
+        panel,
+        values=values,
+        report=replace(panel.report, output_fingerprint=fingerprint(values)),
+    )
+    market = _market_panel(
+        panel.key,
+        sessions=tuple(
+            pd.date_range("2025-01-02", periods=9, freq="D").strftime("%Y-%m-%d")
+        ),
+    )
+    built = SignalBuilder(config).build(panel, market)
+
+    result = EventDrivenPortfolioSimulator(config).simulate(built, market)
+
+    assert max(
+        len({position.symbol for position in snapshot.positions})
+        for snapshot in result.snapshots
+    ) <= config.portfolio.maximum_positions
+    assert not any(
+        order.symbol in {"I", "J"}
+        for order in result.orders
+        if order.created_date == second_date
+    )
 def test_backtest_analytics_cover_portfolio_trade_execution_capacity_and_slices() -> None:
     config = replace(
         _config(),
@@ -676,10 +878,20 @@ def test_backtest_coordinator_runs_complete_workflow_and_releases_memory() -> No
             )
 
     class Writer:
-        def publish(self, received, simulation, analytics, *, code_version):
+        def publish(
+            self,
+            received,
+            simulation,
+            analytics,
+            *,
+            code_version,
+            acceptance=None,
+        ):
             assert received == inputs
             assert code_version == "coordinator-v1"
             assert analytics.metrics.simulation_fingerprint == simulation.data_fingerprint
+            assert acceptance is not None
+            assert acceptance.simulation_fingerprint == simulation.data_fingerprint
             events.append("persistence")
             return BacktestRunReference(
                 received.key,

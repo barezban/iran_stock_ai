@@ -9,6 +9,7 @@ import pytest
 
 from src.backtest import (
     TransactionCostConfig,
+    TransactionExecutionEvent,
     TransactionCostModel,
     TransactionCostRequest,
     TransactionCostSchedule,
@@ -43,6 +44,9 @@ def _request(
     price: float = 100.0,
     quantity: float = 1_000.0,
     currency: str = "IRR",
+    execution_event: TransactionExecutionEvent | str = (
+        TransactionExecutionEvent.GENERIC
+    ),
 ) -> TransactionCostRequest:
     return TransactionCostRequest(
         transaction_id=transaction_id,
@@ -51,6 +55,7 @@ def _request(
         reference_price=price,
         quantity=quantity,
         currency=currency,
+        execution_event=execution_event,
     )
 
 
@@ -92,6 +97,35 @@ def test_sell_costs_apply_sell_side_tax_and_adverse_slippage() -> None:
     assert result.explicit_cost == pytest.approx(649.545)
     assert result.total_cost == pytest.approx(719.545)
     assert result.net_cash_flow == pytest.approx(99_280.455)
+
+
+def test_sell_slippage_is_selected_by_execution_event() -> None:
+    schedule = _schedule(
+        stop_loss_sell_slippage_bps=25.0,
+        take_profit_sell_slippage_bps=0.0,
+        timeout_sell_slippage_bps=9.0,
+        delayed_exit_sell_slippage_bps=40.0,
+    )
+    model = TransactionCostModel(TransactionCostConfig(schedules=(schedule,)))
+
+    observed = {
+        event: model.calculate(
+            _request(side=TransactionSide.SELL, execution_event=event)
+        ).slippage_bps
+        for event in (
+            TransactionExecutionEvent.STOP_LOSS,
+            TransactionExecutionEvent.TAKE_PROFIT,
+            TransactionExecutionEvent.TIMEOUT_CLOSE,
+            TransactionExecutionEvent.DELAYED_EXIT,
+        )
+    }
+
+    assert observed == {
+        TransactionExecutionEvent.STOP_LOSS: 25.0,
+        TransactionExecutionEvent.TAKE_PROFIT: 0.0,
+        TransactionExecutionEvent.TIMEOUT_CLOSE: 9.0,
+        TransactionExecutionEvent.DELAYED_EXIT: 40.0,
+    }
 
 
 def test_minimum_brokerage_is_applied_per_transaction() -> None:

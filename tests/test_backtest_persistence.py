@@ -173,6 +173,11 @@ def _payloads() -> BacktestArtifactPayloads:
             "execution": {},
             "capacity": {},
             "execution_reasons": [],
+            "acceptance": {
+                "status": "not_evaluated",
+                "rules": [],
+                "data_fingerprint": None,
+            },
             "lineage": {},
         },
         diagnostics={"regime": [], "sector": [], "lineage": {}},

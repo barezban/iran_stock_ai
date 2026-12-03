@@ -12,10 +12,12 @@ from config.constants import CLOSE, DATE_COLUMN, HIGH, LOW, OPEN
 from config.paths import Paths
 from src.core.exceptions import TargetGenerationError
 from src.targets import (
+    TARGET_DATASET_FORMAT_VERSION,
     PartitionedTargetDatasetWriter,
     PartitionedTargetDatasetReader,
     PartitionedTargetWriterConfig,
     TargetConfig,
+    TargetDatasetManifest,
     TargetDatasetFilter,
     TargetGenerator,
     UniverseTargetAssembler,
@@ -35,8 +37,13 @@ def _frame(boost: float = 0.0) -> pd.DataFrame:
     )
 
 
-def _universe_targets():
-    config = TargetConfig(horizons=(2, 3), relevance_grade_count=8)
+def _universe_targets(*, schema_version: str = "1"):
+    config = TargetConfig(
+        horizons=(2, 3),
+        relevance_grade_count=8,
+        schema_version=schema_version,
+        relevance_formula_version="3" if schema_version == "3" else "2",
+    )
     target_sets = {
         "A": TargetGenerator(config).generate(_frame(), symbol="A"),
         "B": TargetGenerator(config).generate(_frame(20.0), symbol="B"),
@@ -133,6 +140,72 @@ def test_content_addressed_write_is_idempotent(tmp_path) -> None:
     assert first.manifest == second.manifest
     assert first.reused is False
     assert second.reused is True
+
+
+def test_v1_and_v2_publications_are_distinct_and_remain_readable(tmp_path) -> None:
+    paths = Paths(project_root=tmp_path)
+    writer = PartitionedTargetDatasetWriter(paths)
+
+    v1 = writer.write(_universe_targets(schema_version="1"))
+    v2 = writer.write(_universe_targets(schema_version="2"))
+    latest = json.loads((writer.root / "LATEST.json").read_text(encoding="utf-8"))
+    reader = PartitionedTargetDatasetReader(paths)
+    v1_reference = reader.reference(v1.manifest_path)
+    v2_reference = reader.reference(v2.manifest_path)
+
+    assert TARGET_DATASET_FORMAT_VERSION == "1"
+    assert v1.manifest.format_version == v2.manifest.format_version == "1"
+    assert v1.manifest.schema_version == v1_reference.schema_version == "1"
+    assert v2.manifest.schema_version == v2_reference.schema_version == "2"
+    assert v1.manifest.dataset_id != v2.manifest.dataset_id
+    assert v1.dataset_dir.is_dir()
+    assert v2.dataset_dir.is_dir()
+    assert latest["dataset_id"] == v2.manifest.dataset_id
+    assert "Target_MaxDrawdown" in v1.manifest.columns
+    assert "Target_MaxDrawdown" not in v2.manifest.columns
+    assert "Target_PrePeakDrawdown" in v2.manifest.columns
+    assert "Target_MaxAdverseExcursion" in v2.manifest.columns
+    assert reader.read_reference(v1_reference).validation.schema_version == "1"
+    assert reader.read_reference(v2_reference).validation.schema_version == "2"
+
+
+def test_v3_publication_persists_schema_and_formula_versions(tmp_path) -> None:
+    writer = PartitionedTargetDatasetWriter(Paths(project_root=tmp_path))
+
+    result = writer.write(_universe_targets(schema_version="3"))
+    reader = PartitionedTargetDatasetReader(Paths(project_root=tmp_path))
+    reference = reader.reference(result.manifest_path)
+    restored = reference.load(Paths(project_root=tmp_path).data_dir)
+
+    assert result.manifest.schema_version == "3"
+    assert result.manifest.relevance_formula_version == "3"
+    assert result.manifest.target_config["schema_version"] == "3"
+    assert result.manifest.target_config["relevance_formula_version"] == "3"
+    assert restored.relevance_formula_version == "3"
+    assert reader.read_reference(reference).validation.schema_version == "3"
+
+
+def test_manifest_rejects_schema_version_inconsistent_with_target_config(
+    tmp_path,
+) -> None:
+    writer = PartitionedTargetDatasetWriter(Paths(project_root=tmp_path))
+    written = writer.write(_universe_targets(schema_version="2"))
+    payload = json.loads(written.manifest.to_json())
+    payload["schema_version"] = "1"
+
+    with pytest.raises(TargetGenerationError, match="schema is inconsistent"):
+        TargetDatasetManifest.from_json(json.dumps(payload))
+
+
+def test_manifest_without_formula_version_is_loaded_as_legacy(tmp_path) -> None:
+    writer = PartitionedTargetDatasetWriter(Paths(project_root=tmp_path))
+    written = writer.write(_universe_targets(schema_version="2"))
+    payload = json.loads(written.manifest.to_json())
+    del payload["target_config"]["relevance_formula_version"]
+
+    restored = TargetDatasetManifest.from_json(json.dumps(payload))
+
+    assert restored.target_config["relevance_formula_version"] == "1"
 
 
 def test_writer_can_publish_available_only_training_rows_when_requested(tmp_path) -> None:

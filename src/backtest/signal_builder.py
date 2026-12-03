@@ -18,6 +18,7 @@ from src.models.predictions import (
     PARTITION_COLUMN,
 )
 from src.targets import TargetConfig
+from src.targets import TargetNameSchema
 
 from .configuration import BacktestConfig, SignalPolicyConfig
 from .contracts import BacktestKey
@@ -523,18 +524,29 @@ class SignalBuilder:
             if policy.maximum_quantile_width is None
             else frame[FORECAST_UNCERTAINTY].le(policy.maximum_quantile_width)
         )
-        frame[PASS_TIME_TO_PEAK] = (
-            True
-            if policy.maximum_median_time_to_peak is None
-            else frame["TimeToPeak_Q50"].le(policy.maximum_median_time_to_peak)
+        target_columns = TargetNameSchema(target_config).for_horizon(
+            int(frame[HORIZON_COLUMN].iloc[0])
         )
-        filter_columns = (
+        filter_columns = [
             PASS_RETURN_PROBABILITY,
             PASS_DRAWDOWN_SAFETY,
             PASS_PESSIMISTIC_RETURN,
             PASS_QUANTILE_WIDTH,
-            PASS_TIME_TO_PEAK,
-        )
+        ]
+        if "Target_TimeToPeak" in target_columns.quantile_regression:
+            frame[PASS_TIME_TO_PEAK] = (
+                True
+                if policy.maximum_median_time_to_peak is None
+                else frame["TimeToPeak_Q50"].le(
+                    policy.maximum_median_time_to_peak
+                )
+            )
+            filter_columns.append(PASS_TIME_TO_PEAK)
+        elif policy.maximum_median_time_to_peak is not None:
+            raise ArtifactContractError(
+                "maximum_median_time_to_peak is unavailable for target schema "
+                f"{target_config.schema_version!r}."
+            )
         decision = frame.loc[:, filter_columns].all(axis=1)
         if policy.require_complete_forecasts:
             decision &= frame[FORECAST_COMPLETE]
@@ -602,8 +614,26 @@ def candidate_columns(
     return (
         *SIGNAL_IDENTITY_COLUMNS,
         *signal_prediction_columns(target_config, horizon),
-        *SIGNAL_DERIVED_COLUMNS,
+        *signal_derived_columns(target_config, horizon),
     )
+
+
+def signal_derived_columns(
+    target_config: TargetConfig,
+    horizon: int,
+) -> tuple[str, ...]:
+    """Return derived candidate columns valid for the target schema.
+
+    Schema v3 removes the time-to-peak forecast and therefore also removes its
+    candidate decision flag.  The legacy constant remains available for v1/v2
+    consumers, while new schemas receive only fields that can be computed from
+    their persisted signal panel.
+    """
+    columns = TargetNameSchema(target_config).for_horizon(horizon)
+    values = list(SIGNAL_DERIVED_COLUMNS)
+    if "Target_TimeToPeak" not in columns.quantile_regression:
+        values.remove(PASS_TIME_TO_PEAK)
+    return tuple(values)
 
 
 def _validated_candidates(
@@ -632,16 +662,17 @@ def _validated_candidates(
         ordered.loc[:, (DATE_COLUMN, SYMBOL_COLUMN)]
     ):
         raise DataValidationError("Candidates are not canonically ordered.")
-    flag_columns = (
+    flag_columns = [
         FORECAST_COMPLETE,
         PASS_RETURN_PROBABILITY,
         PASS_DRAWDOWN_SAFETY,
         PASS_PESSIMISTIC_RETURN,
         PASS_QUANTILE_WIDTH,
-        PASS_TIME_TO_PEAK,
         PASS_RISK_FILTERS,
         SELECTED,
-    )
+    ]
+    if PASS_TIME_TO_PEAK in frame:
+        flag_columns.insert(5, PASS_TIME_TO_PEAK)
     if any(not pd.api.types.is_bool_dtype(frame[name].dtype) for name in flag_columns):
         raise DataValidationError("Candidate decision flags must be boolean.")
     if (frame[SELECTED] & ~frame[PASS_RISK_FILTERS]).any():
@@ -712,29 +743,27 @@ def _validate_candidate_semantics(
             if policy.maximum_quantile_width is None
             else uncertainty <= policy.maximum_quantile_width
         ),
-        PASS_TIME_TO_PEAK: (
+    }
+    if PASS_TIME_TO_PEAK in frame:
+        expected_flags[PASS_TIME_TO_PEAK] = (
             np.ones(len(frame), dtype=bool)
             if policy.maximum_median_time_to_peak is None
             else frame["TimeToPeak_Q50"].to_numpy(dtype=np.float64)
             <= policy.maximum_median_time_to_peak
-        ),
-    }
+        )
     for name, expected in expected_flags.items():
         if not np.array_equal(frame[name].to_numpy(dtype=bool), expected):
             raise DataValidationError(f"Candidate filter field {name!r} is invalid.")
 
-    combined = np.logical_and.reduce(
-        tuple(
-            expected_flags[name]
-            for name in (
-                PASS_RETURN_PROBABILITY,
-                PASS_DRAWDOWN_SAFETY,
-                PASS_PESSIMISTIC_RETURN,
-                PASS_QUANTILE_WIDTH,
-                PASS_TIME_TO_PEAK,
-            )
-        )
-    )
+    filter_names = [
+        PASS_RETURN_PROBABILITY,
+        PASS_DRAWDOWN_SAFETY,
+        PASS_PESSIMISTIC_RETURN,
+        PASS_QUANTILE_WIDTH,
+    ]
+    if PASS_TIME_TO_PEAK in frame:
+        filter_names.append(PASS_TIME_TO_PEAK)
+    combined = np.logical_and.reduce(tuple(expected_flags[name] for name in filter_names))
     if policy.require_complete_forecasts:
         combined &= complete
     if not np.array_equal(frame[PASS_RISK_FILTERS].to_numpy(dtype=bool), combined):
@@ -921,6 +950,7 @@ __all__ = [
     "SELECTED",
     "SELECTION_RANK",
     "SIGNAL_DERIVED_COLUMNS",
+    "signal_derived_columns",
     "SKEWNESS_PROXY",
     "UPSIDE_POTENTIAL",
     "DailySignalSummary",

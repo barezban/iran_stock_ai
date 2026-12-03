@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pandas as pd
 
-from config.constants import TARGET_RELEVANCE
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
@@ -567,11 +566,7 @@ class SupervisedFeatureSelectionCoordinator:
     def _prediction_task(
         schema: TargetNameSchema, horizon: int, target_name: str
     ) -> PredictionTask:
-        if target_name == TARGET_RELEVANCE:
-            return "ranking"
-        if target_name in set(schema.for_horizon(horizon).classification):
-            return "classification"
-        return "regression"
+        return schema.prediction_task(horizon, target_name)
 
     @staticmethod
     def _implementation_fingerprint() -> str:

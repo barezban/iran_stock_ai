@@ -36,6 +36,27 @@ The requested safe-position count comes from `PortfolioDecisionRequest`. If too
 few candidates are safe, policy fails closed or retains cash; unsafe names are
 never forced into the portfolio.
 
+## Target-schema routing
+
+`PortfolioConfig.target_schema_version` is an explicit compatibility boundary.
+Schema v1 continues to consume the historical `Target_MaxDrawdown` quantiles and
+`Target_DrawdownAtMost5Pct` safety classifier. Schema v2 requires both
+`Target_PrePeakDrawdown` and `Target_MaxAdverseExcursion` quantile forecasts and
+uses `Target_MaxAdverseExcursionAtMost5Pct` for the calibrated safety gate. A
+schema-v3 portfolio removes pre-peak-drawdown and time-to-peak forecasts from
+selection and audit contracts, uses only maximum-return and maximum-adverse-
+excursion quantiles, and retains `Target_MaxAdverseExcursionAtMost5Pct` as the
+safety gate. Its output schema is version 3, and time-to-peak risk policies are
+rejected. A v1 prediction artifact cannot satisfy a v2/v3 portfolio run, and
+vice versa.
+
+Candidate, combined-signal, lineage, portfolio-manifest, and decision-audit
+contracts retain the canonical downside-safety target identity. Audit schema v2
+stores pre-peak drawdown and maximum adverse excursion separately, including
+raw/corrected quantiles and crossing-correction flags; schema-v1 runs leave the
+MAE audit values empty rather than reinterpreting historical drawdown values;
+schema-v3 runs leave both removed pre-peak/time-to-peak audit groups empty.
+
 ## Public API and outputs
 
 Use `PortfolioDecisionCoordinator.run(...)` with explicit prediction and
@@ -45,3 +66,7 @@ result contains the artifact reference, selected symbols, counts, and lineage.
 Currently the atomic writer payloads are `decisions.joblib` and
 `order_intents.joblib`; callers needing the audit must assemble/store it
 explicitly until it is added to that persistence contract.
+
+The Python API accepts schema v3 explicitly. The prediction artifact, portfolio
+configuration, and audit contract must all record the same target-schema
+version; no historical route can stand in for a removed v3 target.

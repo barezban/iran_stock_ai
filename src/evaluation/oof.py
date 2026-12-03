@@ -10,11 +10,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_integer_dtype
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_TIME_TO_PEAK,
-)
+from config.constants import TARGET_MAX_RETURN, TARGET_TIME_TO_PEAK
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError, DataValidationError
 from src.models import ModelFamily
@@ -277,22 +273,23 @@ class OutOfFoldPredictionLabels:
             raise ArtifactContractError(
                 "OOF horizon is absent from the target configuration."
             )
-        target_columns = schema.for_horizon(self.key.horizon)
-        route_is_valid = (
-            (
-                self.key.family is ModelFamily.QUANTILE
-                and expected_label in target_columns.quantile_regression
-            )
-            or (
-                self.key.family is ModelFamily.CLASSIFICATION
-                and expected_label in target_columns.classification
-            )
-            or (
-                self.key.family is ModelFamily.RANKING
-                and expected_label == TARGET_RELEVANCE_GRADE
-            )
+        try:
+            route = schema.route_for_target(self.key.horizon, self.key.target_name)
+        except (TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "OOF target is absent from the target configuration."
+            ) from error
+        expected_route = {
+            ModelFamily.QUANTILE: "quantile",
+            ModelFamily.CLASSIFICATION: "classification",
+            ModelFamily.RANKING: "ranking",
+        }[self.key.family]
+        expected_routed_label = (
+            TARGET_RELEVANCE_GRADE
+            if self.key.family is ModelFamily.RANKING
+            else self.key.target_name
         )
-        if not route_is_valid:
+        if route != expected_route or expected_label != expected_routed_label:
             raise ArtifactContractError(
                 "OOF model family and target configuration route disagree."
             )
@@ -677,12 +674,15 @@ def _validate_pooled_identity(
     ):
         raise DataValidationError("OOF ranking labels are invalid relevance grades.")
     if key.family is ModelFamily.QUANTILE:
+        target_columns = schema.for_horizon(key.horizon)
         if key.target_name == TARGET_MAX_RETURN and (labels <= -1.0).any():
             raise DataValidationError("OOF maximum-return labels must exceed -1.")
-        if key.target_name == TARGET_MAX_DRAWDOWN and (
+        if key.target_name in target_columns.loss_magnitude_targets and (
             (labels < 0.0).any() or (labels > 1.0).any()
         ):
-            raise DataValidationError("OOF drawdown labels must lie in [0, 1].")
+            raise DataValidationError(
+                "OOF loss-magnitude labels must lie in [0, 1]."
+            )
         if key.target_name == TARGET_TIME_TO_PEAK and (
             (labels < 1.0).any()
             or (labels > key.horizon).any()

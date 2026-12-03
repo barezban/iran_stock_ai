@@ -8,7 +8,11 @@ from hashlib import sha256
 import pandas as pd
 import pytest
 
-from config.constants import TARGET_MAX_RETURN
+from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
+    TARGET_MAX_RETURN,
+    TARGET_PRE_PEAK_DRAWDOWN,
+)
 from config.paths import Paths
 from src.core.artifacts import (
     ArtifactManifest,
@@ -49,20 +53,30 @@ def _reference(stage: ArtifactStage, name: str, marker: str) -> ArtifactReferenc
     )
 
 
-def _target_reference() -> TargetDatasetReference:
+def _target_reference(schema_version: str = "1") -> TargetDatasetReference:
+    marker = "targets" if schema_version == "1" else "targets-v2"
     return TargetDatasetReference(
-        dataset_id=_digest("targets"),
+        dataset_id=_digest(marker),
         dataset_name="market_targets",
         manifest_path="targets/market_targets/manifest.json",
-        manifest_sha256=_digest("target-manifest"),
-        schema_version="1",
-        data_fingerprint=_digest("target-data"),
+        manifest_sha256=_digest(f"{marker}-manifest"),
+        schema_version=schema_version,
+        data_fingerprint=_digest(f"{marker}-data"),
     )
 
 
-def _key(family: ModelFamily = ModelFamily.QUANTILE) -> ModelKey:
+def _key(
+    family: ModelFamily = ModelFamily.QUANTILE,
+    *,
+    target: str | None = None,
+) -> ModelKey:
     target = (
-        TARGET_MAX_RETURN if family is not ModelFamily.RANKING else "Target_Relevance"
+        target
+        or (
+            TARGET_MAX_RETURN
+            if family is not ModelFamily.RANKING
+            else "Target_Relevance"
+        )
     )
     return ModelKey(
         ModelStage.STAGE_B if family is ModelFamily.RANKING else ModelStage.STAGE_A,
@@ -195,8 +209,10 @@ def _align(
     *,
     model_key: ModelKey | None = None,
     target_frame: pd.DataFrame | None = None,
+    target_config: TargetConfig | None = None,
 ):
     key = model_key or _key()
+    target_config = target_config or TargetConfig()
     evaluation_key = EvaluationKey(key, PredictionPartition.VALIDATION)
     aligner = PredictionLabelAligner(Paths(project_root=tmp_path))
     return aligner.align_loaded(
@@ -204,8 +220,8 @@ def _align(
         _prediction_set(key),
         target_frame if target_frame is not None else _targets(),
         prediction_reference=_prediction_reference(key),
-        target_reference=_target_reference(),
-        target_config=TargetConfig(),
+        target_reference=_target_reference(target_config.schema_version),
+        target_config=target_config,
     )
 
 
@@ -221,6 +237,38 @@ def test_quantile_predictions_align_by_exact_identity_and_partition(tmp_path) ->
     assert aligned.report.unused_target_rows == 1
     assert tuple(aligned.predictions.columns) == expected_prediction_columns(_key())
     assert len(aligned.data_fingerprint) == 64
+
+
+@pytest.mark.parametrize(
+    "target",
+    (TARGET_PRE_PEAK_DRAWDOWN, TARGET_MAX_ADVERSE_EXCURSION),
+)
+def test_schema_v2_downside_quantiles_align_with_loss_bounds(
+    tmp_path,
+    target: str,
+) -> None:
+    target_config = TargetConfig(horizons=(5,), schema_version="2")
+    key = _key(target=target)
+
+    aligned = _align(
+        tmp_path,
+        model_key=key,
+        target_frame=_targets(label=target),
+        target_config=target_config,
+    )
+
+    assert aligned.label_column == target
+    assert aligned.target_config == target_config
+
+    invalid = _targets(label=target)
+    invalid.loc[0, target] = 1.01
+    with pytest.raises(DataValidationError, match="Loss-magnitude labels"):
+        _align(
+            tmp_path,
+            model_key=key,
+            target_frame=invalid,
+            target_config=target_config,
+        )
 
 
 def test_ranking_predictions_route_to_relevance_grade(tmp_path) -> None:

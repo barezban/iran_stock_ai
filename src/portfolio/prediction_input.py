@@ -12,27 +12,12 @@ import pandas as pd
 from pandas.api.types import is_bool_dtype, is_datetime64_dtype, is_integer_dtype
 from pandas.api.types import is_numeric_dtype
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_RELEVANCE,
-    TARGET_TIME_TO_PEAK,
-)
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
-from src.inference.artifact_writer import (
-    DAILY_INFERENCE_SCHEMA_VERSION,
-    DailyPredictionArtifactReader,
-    LoadedDailyArtifact,
-)
-from src.inference.configuration import (
-    DRAWDOWN_CLASSIFICATION_TARGET,
-    RETURN_CLASSIFICATION_TARGET,
-    DailyInferenceConfig,
-)
-from src.models.contracts import ModelFamily
+from src.inference.artifact_writer import DailyPredictionArtifactReader, LoadedDailyArtifact
+from src.inference.configuration import DailyInferenceConfig
 from src.refit import ProductionModelKey
 
 from .configuration import PortfolioConfig
@@ -62,25 +47,13 @@ def _positive_integer(value: object, name: str) -> int:
     return value
 
 
-def _model_lineage_columns(key: ProductionModelKey) -> tuple[str, str]:
-    if key.family is ModelFamily.QUANTILE:
-        prefixes = {
-            TARGET_MAX_RETURN: "MaximumReturn",
-            TARGET_MAX_DRAWDOWN: "MaximumDrawdown",
-            TARGET_TIME_TO_PEAK: "TimeToPeak",
-        }
-    elif key.family is ModelFamily.CLASSIFICATION:
-        prefixes = {
-            RETURN_CLASSIFICATION_TARGET: "ReturnClassifier",
-            DRAWDOWN_CLASSIFICATION_TARGET: "DrawdownClassifier",
-        }
-    elif key.family is ModelFamily.RANKING:
-        prefixes = {TARGET_RELEVANCE: "Ranking"}
-    else:
-        prefixes = {}
+def _model_lineage_columns(
+    key: ProductionModelKey,
+    config: DailyInferenceConfig,
+) -> tuple[str, str]:
     try:
-        prefix = prefixes[key.target_name]
-    except KeyError as error:
+        prefix = config.lineage_prefix(key)
+    except (TypeError, ValueError) as error:
         raise ArtifactContractError(
             f"Unsupported prediction model lineage key: {key.name}."
         ) from error
@@ -174,14 +147,25 @@ class PortfolioPredictionInputValidator:
             raise TypeError("paths must be Paths.")
         self.paths = paths
         self.config = config or PortfolioConfig()
-        self.inference_config = inference_config or DailyInferenceConfig()
+        self.inference_config = inference_config or DailyInferenceConfig.from_target_config(
+            self.config.target_config
+        )
         if not isinstance(self.config, PortfolioConfig):
             raise TypeError("config must be PortfolioConfig.")
         if not isinstance(self.inference_config, DailyInferenceConfig):
             raise TypeError("inference_config must be DailyInferenceConfig.")
-        if self.inference_config.horizons != self.config.horizons:
+        if (
+            self.inference_config.horizons != self.config.horizons
+            or self.inference_config.target_schema_version
+            != self.config.target_schema_version
+            or self.inference_config.return_threshold
+            != self.config.return_threshold
+            or self.inference_config.maximum_drawdown_threshold
+            != self.config.maximum_drawdown_threshold
+        ):
             raise ValueError(
-                "Portfolio and inference configurations must use identical horizons."
+                "Portfolio and inference configurations must use identical target "
+                "schema, thresholds, and horizons."
             )
         self.prediction_reader = prediction_reader or DailyPredictionArtifactReader(
             paths
@@ -215,9 +199,11 @@ class PortfolioPredictionInputValidator:
             raise ArtifactContractError(
                 "Prediction columns differ from the exact daily inference schema."
             )
+        assert self.inference_config.output is not None
         if (
-            manifest.schema_version != DAILY_INFERENCE_SCHEMA_VERSION
-            or manifest.schema_version != self.inference_config.output.schema_version
+            manifest.schema_version != self.inference_config.output.schema_version
+            or manifest.attributes.get("output_schema_version")
+            != self.inference_config.output.schema_version
         ):
             raise ArtifactContractError(
                 "Prediction schema version is unsupported by portfolio construction."
@@ -225,6 +211,8 @@ class PortfolioPredictionInputValidator:
         if (
             manifest.attributes.get("inference_configuration_fingerprint")
             != manifest.configuration_fingerprint
+            or manifest.configuration_fingerprint
+            != self.inference_config.configuration_fingerprint
         ):
             raise ArtifactContractError(
                 "Prediction inference-configuration lineage is inconsistent."
@@ -271,6 +259,7 @@ class PortfolioPredictionInputValidator:
             configuration_fingerprint=self.config.configuration_fingerprint,
             output_schema_fingerprint=self.config.output_schema_fingerprint,
             requested_position_count=request.position_count,
+            target_schema_version=self.config.target_schema_version,
         )
         return ValidatedPortfolioPredictionInput(
             request=request,
@@ -493,7 +482,10 @@ class PortfolioPredictionInputValidator:
             )
         model_ids: list[str] = []
         for key in expected_keys:
-            model_column, schema_column = _model_lineage_columns(key)
+            model_column, schema_column = _model_lineage_columns(
+                key,
+                self.inference_config,
+            )
             model_id = _sha256(
                 attributes.get(f"model_artifact_id:{key.name}"),
                 f"model_artifact_id:{key.name}",

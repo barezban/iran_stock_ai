@@ -37,6 +37,10 @@ from src.backtest import (
     BacktestInputBundle,
     BacktestKey,
     BacktestMarketDataReader,
+    BacktestMarketLookup,
+    BacktestMetricsConfig,
+    PortfolioConfig,
+    TradingConstraintConfig,
     TradingSessionCalendar,
 )
 from src.core import ArtifactReference, ArtifactStage, StockData
@@ -191,6 +195,11 @@ def test_reader_constructs_complete_non_fabricated_market_panel(
     assert a_coverage.missing_observations == 2
     assert a_coverage.tradable_observations == 2
 
+    lookup = BacktestMarketLookup(result)
+    assert lookup.row("2025-01-03", "A")[CLOSE] == first.loc[2, CLOSE]
+    assert tuple(lookup.history("B").index) == tuple(calendar.sessions)
+    assert len(lookup.history("A", start="2025-01-02", end="2025-01-03")) == 2
+
 
 def test_reader_rejects_missing_execution_metadata(tmp_path, calendar) -> None:
     paths = Paths(project_root=tmp_path)
@@ -205,6 +214,38 @@ def test_reader_rejects_missing_execution_metadata(tmp_path, calendar) -> None:
         BacktestMarketDataReader(calendar, config, paths).read(
             _inputs(config, {"A": reference})
         )
+
+
+def test_reader_can_use_explicit_observed_ohlcv_proxy_policy(tmp_path, calendar) -> None:
+    paths = Paths(project_root=tmp_path)
+    config = BacktestConfig(
+        horizons=(5,),
+        constraints=TradingConstraintConfig(
+            require_explicit_tradability=False,
+            corporate_action_policy="unavailable",
+            execution_metadata_policy="observed_ohlcv_proxy",
+        ),
+        portfolio=PortfolioConfig(maximum_sector_weight=1.0),
+        metrics=BacktestMetricsConfig(include_sector_diagnostics=False),
+    )
+    reference = _publish(
+        paths,
+        "A",
+        _frame(("2025-01-01", "2025-01-03"), include_execution_fields=False),
+    )
+
+    result = BacktestMarketDataReader(calendar, config, paths).read(
+        _inputs(config, {"A": reference})
+    )
+
+    observed = result.values.loc[result.values[IS_OBSERVED]]
+    assert observed[IS_TRADABLE].eq(True).all()
+    assert observed[IS_SUSPENDED].eq(False).all()
+    assert observed[IS_PRICE_ADJUSTED].eq(False).all()
+    assert observed[HAS_CORPORATE_ACTION].eq(False).all()
+    assert observed[LOWER_PRICE_LIMIT].eq(observed[LOW]).all()
+    assert observed[UPPER_PRICE_LIMIT].eq(observed[HIGH]).all()
+    assert observed[SECTOR].eq("UNAVAILABLE").all()
 
 
 @pytest.mark.parametrize(

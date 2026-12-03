@@ -8,6 +8,13 @@ from typing import Any, Literal
 
 from config.constants import FORECAST_HORIZONS, RANDOM_STATE, TOP_K
 from src.core.cache import fingerprint
+from src.targets import (
+    LEGACY_TARGET_SCHEMA_VERSION,
+    RELEVANCE_FORMULA_V3_VERSION,
+    TARGET_SCHEMA_V3_VERSION,
+    TargetConfig,
+    TargetNameSchema,
+)
 
 
 DrawdownProbabilitySemantic = Literal["safety_probability"]
@@ -508,12 +515,28 @@ class PortfolioOutputSchema:
         """Return the deterministic identity of both persisted schemas."""
         return fingerprint(self)
 
+    @classmethod
+    def from_target_config(cls, target: TargetConfig) -> PortfolioOutputSchema:
+        """Return the portfolio artifact schema paired with a target schema."""
+        if not isinstance(target, TargetConfig):
+            raise TypeError("target must be TargetConfig.")
+        return cls(
+            schema_version=(
+                "1"
+                if target.schema_version == LEGACY_TARGET_SCHEMA_VERSION
+                else "2" if target.schema_version != TARGET_SCHEMA_V3_VERSION else "3"
+            )
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class PortfolioConfig:
     """Complete versioned policy for prediction-to-order-intent decisions."""
 
     horizons: tuple[int, ...] = FORECAST_HORIZONS
+    target_schema_version: str = LEGACY_TARGET_SCHEMA_VERSION
+    return_threshold: float = 0.10
+    maximum_drawdown_threshold: float = 0.05
     candidate_selection: CandidateSelectionConfig = field(
         default_factory=CandidateSelectionConfig
     )
@@ -527,7 +550,7 @@ class PortfolioConfig:
     objective: PortfolioObjectiveConfig = field(
         default_factory=PortfolioObjectiveConfig
     )
-    output: PortfolioOutputSchema = field(default_factory=PortfolioOutputSchema)
+    output: PortfolioOutputSchema | None = None
 
     def __post_init__(self) -> None:
         horizons = tuple(self.horizons)
@@ -535,20 +558,111 @@ class PortfolioConfig:
             raise ValueError(
                 f"Portfolio horizons must be the production horizons {FORECAST_HORIZONS}."
             )
+        target = TargetConfig(
+            horizons=horizons,
+            schema_version=self.target_schema_version,
+            relevance_formula_version=(
+                RELEVANCE_FORMULA_V3_VERSION
+                if self.target_schema_version == TARGET_SCHEMA_V3_VERSION
+                else "2"
+            ),
+            return_threshold=self.return_threshold,
+            maximum_drawdown_threshold=self.maximum_drawdown_threshold,
+        )
+        output = self.output or PortfolioOutputSchema.from_target_config(target)
         expected_types = {
             "candidate_selection": CandidateSelectionConfig,
             "risk_filter": RiskFilterConfig,
             "horizon_combination": HorizonCombinationConfig,
             "constraints": PortfolioConstraintConfig,
             "objective": PortfolioObjectiveConfig,
-            "output": PortfolioOutputSchema,
         }
         for name, expected in expected_types.items():
             if not isinstance(getattr(self, name), expected):
                 raise TypeError(f"{name} must be {expected.__name__}.")
+        if not isinstance(output, PortfolioOutputSchema):
+            raise TypeError("output must be PortfolioOutputSchema.")
+        if (
+            target.schema_version == TARGET_SCHEMA_V3_VERSION
+            and self.risk_filter.maximum_time_to_peak is not None
+        ):
+            raise ValueError(
+                "maximum_time_to_peak is unavailable for target schema v3."
+            )
+        if output != PortfolioOutputSchema.from_target_config(target):
+            raise ValueError("output must match the configured target schema.")
         if len(self.horizon_combination.weights) != len(horizons):
             raise ValueError("One horizon weight is required for every horizon.")
         object.__setattr__(self, "horizons", horizons)
+        object.__setattr__(self, "target_schema_version", target.schema_version)
+        object.__setattr__(self, "return_threshold", target.return_threshold)
+        object.__setattr__(
+            self,
+            "maximum_drawdown_threshold",
+            target.maximum_drawdown_threshold,
+        )
+        object.__setattr__(self, "output", output)
+
+    @property
+    def target_config(self) -> TargetConfig:
+        """Return the target identity required from daily inference."""
+        return TargetConfig(
+            horizons=self.horizons,
+            schema_version=self.target_schema_version,
+            relevance_formula_version=(
+                RELEVANCE_FORMULA_V3_VERSION
+                if self.target_schema_version == TARGET_SCHEMA_V3_VERSION
+                else "2"
+            ),
+            return_threshold=self.return_threshold,
+            maximum_drawdown_threshold=self.maximum_drawdown_threshold,
+        )
+
+    @property
+    def target_columns(self):
+        """Return canonical target columns for the portfolio's first horizon."""
+        return TargetNameSchema(self.target_config).for_horizon(self.horizons[0])
+
+    @property
+    def return_event_target(self) -> str:
+        return self.target_columns.classification[0]
+
+    @property
+    def downside_safety_target(self) -> str:
+        return self.target_columns.classification[1]
+
+    @classmethod
+    def from_target_config(
+        cls,
+        target: TargetConfig,
+        **overrides: object,
+    ) -> PortfolioConfig:
+        """Build portfolio selection and audit policy for one target schema."""
+        if not isinstance(target, TargetConfig):
+            raise TypeError("target must be TargetConfig.")
+        if target.horizons != FORECAST_HORIZONS:
+            raise ValueError(
+                f"Portfolio horizons must be the production horizons {FORECAST_HORIZONS}."
+            )
+        if any(
+            name in overrides
+            for name in (
+                "horizons",
+                "target_schema_version",
+                "return_threshold",
+                "maximum_drawdown_threshold",
+                "output",
+            )
+        ):
+            raise TypeError("Target-derived portfolio fields cannot be overridden.")
+        return cls(
+            horizons=target.horizons,
+            target_schema_version=target.schema_version,
+            return_threshold=target.return_threshold,
+            maximum_drawdown_threshold=target.maximum_drawdown_threshold,
+            output=PortfolioOutputSchema.from_target_config(target),
+            **overrides,
+        )
 
     @property
     def configuration_fingerprint(self) -> str:
@@ -558,6 +672,7 @@ class PortfolioConfig:
     @property
     def output_schema_fingerprint(self) -> str:
         """Return the independent persisted-schema fingerprint."""
+        assert self.output is not None
         return self.output.data_fingerprint
 
 

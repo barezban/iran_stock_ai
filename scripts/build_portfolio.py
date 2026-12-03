@@ -106,6 +106,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Version recorded in the atomic manifest; defaults to a source hash.",
     )
     parser.add_argument(
+        "--target-schema-version",
+        choices=("1", "2"),
+        default="1",
+        help=(
+            "Target schema required from the immutable prediction artifact; "
+            "schema 2 uses pre-peak drawdown plus maximum adverse excursion."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
         default="INFO",
@@ -113,11 +122,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def config_from_settings(settings: Settings) -> PortfolioConfig:
+def config_from_settings(
+    settings: Settings,
+    *,
+    target_schema_version: str = "1",
+) -> PortfolioConfig:
     """Create the portfolio-owned runtime policy."""
     if not isinstance(settings, Settings):
         raise TypeError("settings must be Settings.")
-    return PortfolioConfig(horizons=settings.forecast_horizons)
+    return PortfolioConfig(
+        horizons=settings.forecast_horizons,
+        target_schema_version=target_schema_version,
+    )
 
 
 def portfolio_implementation_fingerprint() -> str:
@@ -331,6 +347,7 @@ def build_portfolio(
     trading_sessions: Sequence[pd.Timestamp | str] | None = None,
     code_version: str | None = None,
     coordinator: PortfolioDecisionCoordinator | None = None,
+    target_schema_version: str = "1",
 ) -> PortfolioDecisionResult:
     """Run one explicit portfolio request through the decision coordinator."""
     if not isinstance(request, PortfolioDecisionRequest):
@@ -339,7 +356,10 @@ def build_portfolio(
         raise TypeError("tradability must be TradabilitySnapshot.")
     if not isinstance(paths, Paths):
         raise TypeError("paths must be Paths.")
-    config = config_from_settings(settings)
+    config = config_from_settings(
+        settings,
+        target_schema_version=target_schema_version,
+    )
     engine = coordinator or PortfolioDecisionCoordinator(paths, config=config)
     if engine.config != config:
         raise ValueError("Injected coordinator configuration differs from settings.")
@@ -375,6 +395,7 @@ def result_payload(result: PortfolioDecisionResult) -> dict[str, object]:
         "champion_event_id": lineage.champion_event_id,
         "champion_generation": lineage.champion_generation,
         "configuration_fingerprint": lineage.configuration_fingerprint,
+        "target_schema_version": lineage.target_schema_version,
         "decision_artifact_id": generation.artifact_id,
         "decision_fingerprint": result.data_fingerprint,
         "decision_reference": generation.to_dict(),
@@ -431,6 +452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             paths=paths,
             settings=settings,
             code_version=args.code_version,
+            target_schema_version=args.target_schema_version,
         )
     except Exception:
         logger.exception("Portfolio construction failed.")

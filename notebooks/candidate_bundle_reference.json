@@ -1,0 +1,74 @@
+{
+  "bundle_reference": {
+    "bundle_fingerprint": "b539998fe7235a9c16e844558ca43402d4841166edb500ba6efb1f4c5c94626f",
+    "data_fingerprint": "68fb7f0beb22a4439495fe3497313fc21ed2c158a6622f095599ce188a490997",
+    "key": {
+      "data_fingerprint": "ba061dbdc63a385b9c3be4d2b148c7a7826344736987e80343e4425ea40059a5",
+      "refit_key": {
+        "as_of_date": "2026-07-08T00:00:00",
+        "configuration_fingerprint": "b04c929d64d251b7eed3466b9f284853472a2690bcbaefad8f86ddfd93ed2c49",
+        "data_fingerprint": "f2a39f26bc1fd01f379c3bd96e2c44b165947a46ab8c1388d076a945a63c98fd",
+        "feature_artifact_id": "8d2966d4048cbdd303b33c5f7ed1ec1025ff90c5afb6910cfda505e5cb688bb0",
+        "target_dataset_id": "ecc1352fad0e1c2159f8a466ea03e22bbf4c9faa8373d49e4ebf911f2351e424"
+      },
+      "required_model_keys": [
+        {
+          "backend": "xgboost",
+          "data_fingerprint": "7eeb9ef6d52857853f86b4531c067478fe79d3aabdd1dcead2b5e0df8138d0f7",
+          "family": "classification",
+          "horizon": 10,
+          "quantiles": [],
+          "target_name": "Target_MaxAdverseExcursionAtMost5Pct"
+        },
+        {
+          "backend": "xgboost",
+          "data_fingerprint": "19a80ebb7e33be6b42ac2b86269148a27e49840cae39d69ce120fb8b006814a2",
+          "family": "classification",
+          "horizon": 10,
+          "quantiles": [],
+          "target_name": "Target_ReturnAtLeast10Pct"
+        },
+        {
+          "backend": "xgboost",
+          "data_fingerprint": "1d8e610dce1b8b49f475917685f52340cf781b56e81e32d3169997c33ff4ba37",
+          "family": "quantile",
+          "horizon": 10,
+          "quantiles": [
+            0.1,
+            0.5,
+            0.9
+          ],
+          "target_name": "Target_MaxAdverseExcursion"
+        },
+        {
+          "backend": "xgboost",
+          "data_fingerprint": "207765b6bb1f7fa30f1cf5ce2c4d03daf5f80fe901b0640fa555d0c99bd42b10",
+          "family": "quantile",
+          "horizon": 10,
+          "quantiles": [
+            0.1,
+            0.5,
+            0.9
+          ],
+          "target_name": "Target_MaxReturn"
+        },
+        {
+          "backend": "xgboost",
+          "data_fingerprint": "95588c04f199ed363027329c13439dacbda61373aff7324917d25717c286e441",
+          "family": "ranking",
+          "horizon": 10,
+          "quantiles": [],
+          "target_name": "Target_Relevance"
+        }
+      ]
+    },
+    "reference": {
+      "artifact_id": "572ff7bc3927560567c650a3b5338468d5a2122850d77abc7f6b49d23860f105",
+      "manifest_path": "models/registry/bundles/candidate-production-refit-2026-07-08-f2a39f26bc1f-ba061dbdc63a/572ff7bc3927560567c650a3b5338468d5a2122850d77abc7f6b49d23860f105/manifest.json",
+      "manifest_sha256": "a5ed3e39697fe0ed8f7e067a290581cae791a088147a997ed0596a7cf4d8022a",
+      "name": "production_bundle:candidate-production-refit-2026-07-08-f2a39f26bc1f-ba061dbdc63a",
+      "schema_version": "2",
+      "stage": "models"
+    }
+  }
+}

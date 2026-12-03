@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from time import monotonic
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -14,11 +15,18 @@ from config.constants import DATE_COLUMN, SYMBOL_COLUMN
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError, DataValidationError
 from src.core.provenance import configuration_fingerprint
+from src.utils.progress import (
+    NullProgressReporter,
+    ProgressEvent,
+    ProgressReporter,
+    ProgressStatus,
+)
 
 from .configuration import BacktestConfig
 from .contracts import BacktestKey
 from .execution_model import (
     ExecutionAttempt,
+    ExecutionEvent,
     ExecutionFill,
     ExecutionModel,
     ExecutionOrder,
@@ -29,6 +37,7 @@ from .exit_policy import (
     ExitDecision,
     ExitPolicyEngine,
     ExitPosition,
+    ExitPositionState,
     RankReplacementPanel,
 )
 from .market_data import (
@@ -37,6 +46,7 @@ from .market_data import (
     IS_OBSERVED,
     SECTOR,
     BacktestMarketPanel,
+    BacktestMarketLookup,
 )
 from .position_tracker import (
     CorporateActionEvent,
@@ -243,12 +253,16 @@ class EventDrivenPortfolioSimulator:
         *,
         execution_model: ExecutionModel | None = None,
         exit_engine: ExitPolicyEngine | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         self.config = config or BacktestConfig()
         if not isinstance(self.config, BacktestConfig):
             raise TypeError("config must be BacktestConfig.")
         self.execution_model = execution_model or ExecutionModel(self.config)
         self.exit_engine = exit_engine or ExitPolicyEngine(self.config)
+        self.progress = progress if progress is not None else NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.report")
         if self.execution_model.config != self.config or self.exit_engine.config != self.config:
             raise ArtifactContractError("Simulator component configurations differ.")
 
@@ -261,12 +275,16 @@ class EventDrivenPortfolioSimulator:
         corporate_actions: tuple[CorporateActionEvent, ...] = (),
     ) -> PortfolioSimulationResult:
         """Run a causal daily replay over the complete market calendar."""
-        self._validate_inputs(signals, market, rankings, corporate_actions)
+        market_lookup = BacktestMarketLookup(market)
+        self._validate_inputs(
+            signals, market, market_lookup, rankings, corporate_actions
+        )
         ledger = PortfolioLedger(self.config)
         pending_entries: dict[str, _PendingEntry] = {}
         pending_exits: dict[str, _PendingExit] = {}
         open_positions: dict[str, ExitPosition] = {}
         exit_requested: set[str] = set()
+        exit_states: dict[str, ExitPositionState] = {}
         all_orders: list[ExecutionOrder] = []
         decisions: list[ExitDecision] = []
         fills: list[ExecutionFill] = []
@@ -277,16 +295,52 @@ class EventDrivenPortfolioSimulator:
         ordinal_by_date = {
             date: ordinal for ordinal, date in enumerate(market.calendar.sessions)
         }
-        rows = market.values.set_index([DATE_COLUMN, SYMBOL_COLUMN], drop=False)
+        rows = market_lookup.by_identity
+        rank_lookup = (
+            None
+            if rankings is None
+            else rankings.values.set_index([DATE_COLUMN, SYMBOL_COLUMN], drop=False)
+        )
         signals_by_date = {
             pd.Timestamp(date): group.sort_values(SELECTION_RANK, kind="stable")
             for date, group in signals.orders.groupby(SIGNAL_DATE, sort=False)
         }
+        signal_prefix_by_date: dict[pd.Timestamp, str] = {}
+        signal_prefix = fingerprint(
+            {"signal_key": signals.key.data_fingerprint, "date_groups": ()}
+        )
+        for signal_date in sorted(signals_by_date):
+            signal_prefix = fingerprint(
+                {
+                    "previous": signal_prefix,
+                    "date": signal_date,
+                    "rows": fingerprint(signals_by_date[signal_date]),
+                }
+            )
+            signal_prefix_by_date[signal_date] = signal_prefix
         actions_by_date: dict[pd.Timestamp, list[CorporateActionEvent]] = {}
         for action in corporate_actions:
             actions_by_date.setdefault(action.effective_date, []).append(action)
 
-        for date in market.calendar.sessions:
+        run_id = fingerprint(
+            {
+                "signals": signals.data_fingerprint,
+                "market": market.data_fingerprint,
+                "configuration": configuration_fingerprint(self.config),
+            }
+        )
+        started = monotonic()
+        total_sessions = len(market.calendar.sessions)
+        self.progress.report(
+            ProgressEvent(
+                run_id=run_id, stage="backtest", task_id="portfolio-simulation",
+                status=ProgressStatus.STARTED, total=total_sessions, unit="sessions",
+                operation="initializing chronological simulation", elapsed_seconds=0.0,
+            )
+        )
+
+        for session_number, date in enumerate(market.calendar.sessions, start=1):
+            consumed_capacity: dict[str, tuple[float, float]] = {}
             self._apply_actions(
                 date,
                 actions_by_date.get(date, ()),
@@ -296,17 +350,7 @@ class EventDrivenPortfolioSimulator:
                 pending_exits,
                 last_marks,
                 all_orders,
-            )
-            self._schedule_exits(
-                date,
-                "scheduled",
-                market,
-                rankings,
-                open_positions,
-                exit_requested,
-                pending_exits,
-                decisions,
-                all_orders,
+                exit_states,
             )
             session_requests = self._session_requests(
                 date,
@@ -320,6 +364,93 @@ class EventDrivenPortfolioSimulator:
                     session_requests,
                     market,
                     date,
+                    consumed_capacity=consumed_capacity,
+                    market_lookup=market_lookup,
+                )
+                attempts.extend(session.attempts)
+                fills.extend(session.fills)
+                self._apply_fills(
+                    session.fills,
+                    ledger,
+                    market.key.horizon,
+                    open_positions,
+                    pending_entries,
+                    pending_exits,
+                )
+            self._advance_exit_states(
+                date,
+                market_lookup,
+                open_positions,
+                exit_requested,
+                exit_states,
+            )
+            intraday_order_ids = self._schedule_exits(
+                date,
+                "intraday",
+                market,
+                rankings,
+                open_positions,
+                exit_requested,
+                pending_exits,
+                decisions,
+                all_orders,
+                exit_states,
+                rank_lookup,
+            )
+            intraday_requests = self._session_requests(
+                date,
+                ordinal_by_date,
+                rows,
+                pending_entries,
+                pending_exits,
+                order_ids=intraday_order_ids,
+            )
+            if intraday_requests:
+                session = self.execution_model.execute_session(
+                    intraday_requests,
+                    market,
+                    date,
+                    consumed_capacity=consumed_capacity,
+                    market_lookup=market_lookup,
+                )
+                attempts.extend(session.attempts)
+                fills.extend(session.fills)
+                self._apply_fills(
+                    session.fills,
+                    ledger,
+                    market.key.horizon,
+                    open_positions,
+                    pending_entries,
+                    pending_exits,
+                )
+            timeout_order_ids = self._schedule_exits(
+                date,
+                "scheduled",
+                market,
+                rankings,
+                open_positions,
+                exit_requested,
+                pending_exits,
+                decisions,
+                all_orders,
+                exit_states,
+                rank_lookup,
+            )
+            timeout_requests = self._session_requests(
+                date,
+                ordinal_by_date,
+                rows,
+                pending_entries,
+                pending_exits,
+                order_ids=timeout_order_ids,
+            )
+            if timeout_requests:
+                session = self.execution_model.execute_session(
+                    timeout_requests,
+                    market,
+                    date,
+                    consumed_capacity=consumed_capacity,
+                    market_lookup=market_lookup,
                 )
                 attempts.extend(session.attempts)
                 fills.extend(session.fills)
@@ -334,11 +465,15 @@ class EventDrivenPortfolioSimulator:
             self._expire_orders(
                 date,
                 ordinal_by_date,
+                market.calendar.sessions,
                 ledger,
                 pending_entries,
                 pending_exits,
+                all_orders,
             )
-            mark_prices = self._mark_prices(date, market, open_positions, last_marks)
+            mark_prices = self._mark_prices(
+                date, market_lookup, open_positions, last_marks
+            )
             pre_signal_snapshot = ledger.snapshot(date, mark_prices)
             self._schedule_exits(
                 date,
@@ -350,6 +485,8 @@ class EventDrivenPortfolioSimulator:
                 pending_exits,
                 decisions,
                 all_orders,
+                exit_states,
+                rank_lookup,
             )
             signal_rows = signals_by_date.get(date)
             if signal_rows is not None:
@@ -362,8 +499,27 @@ class EventDrivenPortfolioSimulator:
                     ledger,
                     pending_entries,
                     all_orders,
+                    signal_prefix_by_date[date],
                 )
             snapshots.append(ledger.snapshot(date, mark_prices))
+            self.progress.report(
+                ProgressEvent(
+                    run_id=run_id, stage="backtest", task_id="portfolio-simulation",
+                    status=(
+                        ProgressStatus.COMPLETED
+                        if session_number == total_sessions
+                        else ProgressStatus.RUNNING
+                    ),
+                    completed=session_number, total=total_sessions, unit="sessions",
+                    operation=f"session={date.date().isoformat()}",
+                    message=(
+                        f"open_positions={len(open_positions)}; "
+                        f"pending_orders={len(pending_entries) + len(pending_exits)}; "
+                        f"fills={len(fills)}"
+                    ),
+                    elapsed_seconds=monotonic() - started,
+                )
+            )
 
         unresolved_entries = tuple(sorted(pending_entries))
         unresolved_exits = tuple(sorted(open_positions))
@@ -407,9 +563,10 @@ class EventDrivenPortfolioSimulator:
         self,
         signals: SignalBuildResult,
         market: BacktestMarketPanel,
+        market_lookup: BacktestMarketLookup,
         rankings: RankReplacementPanel | None,
         actions: tuple[CorporateActionEvent, ...],
-    ) -> None:
+    ) -> set[str]:
         if not isinstance(signals, SignalBuildResult):
             raise TypeError("signals must be SignalBuildResult.")
         if not isinstance(market, BacktestMarketPanel):
@@ -436,10 +593,7 @@ class EventDrivenPortfolioSimulator:
         for action in actions:
             if action.symbol not in symbols or not market.calendar.contains(action.effective_date):
                 raise DataValidationError("A corporate action lies outside the market panel.")
-            row = market.values.loc[
-                market.values[DATE_COLUMN].eq(action.effective_date)
-                & market.values[SYMBOL_COLUMN].eq(action.symbol)
-            ].iloc[0]
+            row = market_lookup.row(action.effective_date, action.symbol)
             if not bool(row[HAS_CORPORATE_ACTION]):
                 raise DataValidationError(
                     "Every supplied corporate action must match a flagged market row."
@@ -463,6 +617,7 @@ class EventDrivenPortfolioSimulator:
         ledger: PortfolioLedger,
         pending: dict[str, _PendingEntry],
         orders: list[ExecutionOrder],
+        signal_prefix: str,
     ) -> None:
         sleeve = self.config.portfolio.initial_capital / signals.key.horizon
         count = len(signal_rows)
@@ -472,6 +627,8 @@ class EventDrivenPortfolioSimulator:
         planned_symbol = Counter(
             {value.symbol: value.market_value for value in snapshot.positions}
         )
+        planned_symbols = {value.symbol for value in snapshot.positions}
+        planned_symbols.update(value.order.symbol for value in pending.values())
         planned_sector = Counter()
         for position in snapshot.positions:
             sector = str(market_rows.loc[(date, position.symbol), SECTOR])
@@ -482,6 +639,11 @@ class EventDrivenPortfolioSimulator:
             if order_id in pending:
                 raise DataValidationError("Signal order was already activated.")
             symbol = str(row[SYMBOL_COLUMN])
+            if (
+                symbol not in planned_symbols
+                and len(planned_symbols) >= self.config.portfolio.maximum_positions
+            ):
+                continue
             market_row = market_rows.loc[(date, symbol)]
             if not bool(market_row[IS_OBSERVED]) or not bool(market_row[IS_LISTED]):
                 continue
@@ -518,9 +680,7 @@ class EventDrivenPortfolioSimulator:
             )
             source = fingerprint(
                 {
-                    "signal_prefix": fingerprint(
-                        signals.orders.loc[signals.orders[SIGNAL_DATE].le(date)]
-                    ),
+                    "signal_prefix": signal_prefix,
                     "signal_key": signals.key.data_fingerprint,
                     "signal_configuration": signals.report.configuration_fingerprint,
                     "signal_row": fingerprint(row.to_dict()),
@@ -542,6 +702,7 @@ class EventDrivenPortfolioSimulator:
                 time_to_live_sessions=self.config.execution.entry_order_ttl_sessions,
                 currency=self.config.portfolio.currency,
                 source_fingerprint=source,
+                execution_event=ExecutionEvent.ENTRY_OPEN,
             )
             ledger.reserve_cash(
                 order_id,
@@ -554,11 +715,12 @@ class EventDrivenPortfolioSimulator:
             available -= estimated
             planned_symbol[symbol] += estimated
             planned_sector[sector] += estimated
+            planned_symbols.add(symbol)
 
     def _schedule_exits(
         self,
         date: pd.Timestamp,
-        timing: Literal["scheduled", "after_close"],
+        timing: Literal["intraday", "scheduled", "after_close"],
         market: BacktestMarketPanel,
         rankings: RankReplacementPanel | None,
         positions: dict[str, ExitPosition],
@@ -566,21 +728,23 @@ class EventDrivenPortfolioSimulator:
         pending: dict[str, _PendingExit],
         decisions: list[ExitDecision],
         orders: list[ExecutionOrder],
-    ) -> None:
+        states: dict[str, ExitPositionState],
+        rank_lookup: pd.DataFrame | None,
+    ) -> set[str]:
         candidates = tuple(
             value for key, value in positions.items() if key not in requested
         )
         if not candidates:
-            return
-        result = self.exit_engine.generate(
-            candidates,
-            market,
-            rankings,
-            through_date=date,
-            timing=timing,
-        )
-        for decision in result.decisions:
-            if decision.observation_date != date:
+            return set()
+        created: set[str] = set()
+        for position in candidates:
+            state = states.get(position.position_id)
+            if state is None or state.last_session_date != date:
+                continue
+            decision = self.exit_engine.decision_for_timing(
+                position, state, market, rank_lookup, timing=timing
+            )
+            if decision is None:
                 continue
             position_id = decision.position.position_id
             requested.add(position_id)
@@ -593,6 +757,30 @@ class EventDrivenPortfolioSimulator:
             )
             decisions.append(decision)
             orders.append(decision.order)
+            created.add(decision.order.order_id)
+        return created
+
+    def _advance_exit_states(
+        self,
+        date: pd.Timestamp,
+        market_lookup: BacktestMarketLookup,
+        positions: dict[str, ExitPosition],
+        requested: set[str],
+        states: dict[str, ExitPositionState],
+    ) -> None:
+        """Advance every eligible open lot exactly once for the current date."""
+        for position_id in tuple(states):
+            if position_id not in positions:
+                states.pop(position_id)
+        for position_id, position in positions.items():
+            if position_id in requested:
+                continue
+            state = states.setdefault(
+                position_id, ExitPositionState.for_position(position)
+            )
+            self.exit_engine.advance_state(
+                position, state, market_lookup.row(date, position.symbol)
+            )
 
     def _session_requests(
         self,
@@ -601,10 +789,14 @@ class EventDrivenPortfolioSimulator:
         market_rows: pd.DataFrame,
         entries: dict[str, _PendingEntry],
         exits: dict[str, _PendingExit],
+        *,
+        order_ids: set[str] | None = None,
     ) -> tuple[SessionExecutionRequest, ...]:
         requests: list[SessionExecutionRequest] = []
         for state in (*entries.values(), *exits.values()):
             order = state.order
+            if order_ids is not None and order.order_id not in order_ids:
+                continue
             expiry = (
                 ordinals[order.earliest_execution_date]
                 + order.time_to_live_sessions
@@ -687,9 +879,11 @@ class EventDrivenPortfolioSimulator:
         self,
         date: pd.Timestamp,
         ordinals: dict[pd.Timestamp, int],
+        sessions: tuple[pd.Timestamp, ...],
         ledger: PortfolioLedger,
         entries: dict[str, _PendingEntry],
         exits: dict[str, _PendingExit],
+        orders: list[ExecutionOrder],
     ) -> None:
         for order_id, state in tuple(entries.items()):
             expiry = (
@@ -708,7 +902,70 @@ class EventDrivenPortfolioSimulator:
                 - 1
             )
             if ordinals[date] >= expiry:
+                if ordinals[date] >= len(sessions) - 1:
+                    # Preserve the final unresolved obligation for reporting; a
+                    # fill beyond the available historical calendar is unknown.
+                    continue
                 exits.pop(order_id)
+                successor = self._reissued_exit_order(
+                    state,
+                    created_date=date,
+                    earliest_execution_date=sessions[ordinals[date] + 1],
+                )
+                exits[successor.order.order_id] = successor
+                orders.append(successor.order)
+
+    def _reissued_exit_order(
+        self,
+        state: _PendingExit,
+        *,
+        created_date: pd.Timestamp,
+        earliest_execution_date: pd.Timestamp,
+    ) -> _PendingExit:
+        """Renew one durable exit obligation for its exact unsold quantity."""
+        previous = state.order
+        remaining = state.remaining_quantity
+        source = fingerprint(
+            {
+                "previous_order": previous.data_fingerprint,
+                "position_id": state.position_id,
+                "remaining_quantity": remaining,
+                "created_date": created_date,
+                "earliest_execution_date": earliest_execution_date,
+                "event": ExecutionEvent.DELAYED_EXIT.value,
+            }
+        )
+        order_id = sha256(
+            (
+                f"{previous.order_id}|delayed-exit|{created_date.isoformat()}|"
+                f"{earliest_execution_date.isoformat()}|{remaining:.17g}"
+            ).encode("utf-8")
+        ).hexdigest()
+        order = ExecutionOrder(
+            order_id=order_id,
+            symbol=previous.symbol,
+            cohort_id=previous.cohort_id,
+            kind=ExecutionOrderKind.EXIT,
+            side=TransactionSide.SELL,
+            created_date=created_date,
+            earliest_execution_date=earliest_execution_date,
+            requested_quantity=remaining,
+            price_column=self.config.execution.exit_price_column,
+            time_to_live_sessions=(
+                self.config.execution.maximum_exit_delay_sessions + 1
+            ),
+            currency=previous.currency,
+            source_fingerprint=source,
+            execution_event=ExecutionEvent.DELAYED_EXIT,
+            reference_price=None,
+        )
+        return _PendingExit(
+            position_id=state.position_id,
+            decision=state.decision,
+            order=order,
+            remaining_quantity=remaining,
+            input_priority=state.input_priority,
+        )
 
     @staticmethod
     def _release_reservation(
@@ -725,16 +982,13 @@ class EventDrivenPortfolioSimulator:
     def _mark_prices(
         self,
         date: pd.Timestamp,
-        market: BacktestMarketPanel,
+        market_lookup: BacktestMarketLookup,
         positions: dict[str, ExitPosition],
         last_marks: dict[str, float],
     ) -> dict[str, float]:
         open_symbols = {value.symbol for value in positions.values()}
         for symbol in open_symbols:
-            row = market.values.loc[
-                market.values[DATE_COLUMN].eq(date)
-                & market.values[SYMBOL_COLUMN].eq(symbol)
-            ].iloc[0]
+            row = market_lookup.row(date, symbol)
             if bool(row[IS_OBSERVED]):
                 value = float(row[self.config.execution.valuation_price_column])
                 if math.isfinite(value) and value > 0.0:
@@ -753,6 +1007,7 @@ class EventDrivenPortfolioSimulator:
         exits: dict[str, _PendingExit],
         last_marks: dict[str, float],
         orders: list[ExecutionOrder],
+        exit_states: dict[str, ExitPositionState],
     ) -> None:
         for action in actions:
             ledger.apply_corporate_action(action)
@@ -771,6 +1026,8 @@ class EventDrivenPortfolioSimulator:
                         quantity=position.quantity * factor,
                         entry_price=position.entry_price / factor,
                     )
+                    if position_id in exit_states:
+                        exit_states[position_id].running_peak /= factor
             for state in (*entries.values(), *exits.values()):
                 if state.order.symbol != action.symbol:
                     continue

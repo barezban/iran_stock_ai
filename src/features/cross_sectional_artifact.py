@@ -656,7 +656,17 @@ class CrossSectionalArtifactReader:
             observed_schema = tuple((str(column), str(value[column].dtype)) for column in value)
             if len(value) != partition.rows or observed_schema != expected_schema:
                 raise ArtifactContractError("Cross-sectional payload validation failed.")
-            if single_file and fingerprint(value) != manifest.data_fingerprint:
+            # Joblib preserves the exact pandas representation hashed by the
+            # writer.  A Parquet round trip may canonicalize equivalent values
+            # (for example NaN payload bits or signed zero), so its pre-write
+            # DataFrame fingerprint is not a stable read-time integrity check.
+            # Parquet integrity has already been established here by the
+            # manifest checksum, partition SHA-256, footer, row count, and schema.
+            if (
+                single_file
+                and manifest.storage_format == "joblib"
+                and fingerprint(value) != manifest.data_fingerprint
+            ):
                 raise ArtifactContractError("Cross-sectional data fingerprint is invalid.")
             total_rows += len(value)
             mask = pd.Series(True, index=value.index)

@@ -193,6 +193,47 @@ def test_custom_target_configuration_propagates_horizons_and_grade_count() -> No
     assert len(config.expected_model_keys()) == 6
 
 
+def test_schema_v2_refit_configuration_expands_exact_bundle_coverage() -> None:
+    target = TargetConfig(horizons=(5, 10), schema_version="2")
+
+    config = ProductionRefitConfig.from_target_config(target)
+    keys = config.expected_model_keys()
+
+    assert len(keys) == 14
+    for horizon in config.horizons:
+        horizon_keys = tuple(key for key in keys if key.horizon == horizon)
+        assert len(horizon_keys) == 7
+        assert sum(key.family is ModelFamily.QUANTILE for key in horizon_keys) == 4
+        assert (
+            sum(key.family is ModelFamily.CLASSIFICATION for key in horizon_keys) == 2
+        )
+        assert sum(key.family is ModelFamily.RANKING for key in horizon_keys) == 1
+
+
+def test_schema_v3_refit_configuration_uses_two_quantiles_and_no_time_target() -> None:
+    target = TargetConfig(
+        horizons=(5, 10),
+        schema_version="3",
+        relevance_formula_version="3",
+    )
+
+    config = ProductionRefitConfig.from_target_config(target)
+    keys = config.expected_model_keys()
+
+    assert len(keys) == 10
+    assert config.quantile_targets == (
+        "Target_MaxReturn",
+        "Target_MaxAdverseExcursion",
+    )
+    assert "Target_TimeToPeak" not in {key.target_name for key in keys}
+    for horizon in config.horizons:
+        horizon_keys = tuple(key for key in keys if key.horizon == horizon)
+        assert len(horizon_keys) == 5
+        assert sum(key.family is ModelFamily.QUANTILE for key in horizon_keys) == 2
+        assert sum(key.family is ModelFamily.CLASSIFICATION for key in horizon_keys) == 2
+        assert sum(key.family is ModelFamily.RANKING for key in horizon_keys) == 1
+
+
 def test_refit_configuration_rejects_inconsistent_ranking_grade_contract() -> None:
     with pytest.raises(ValueError, match="maximum_relevance_grade"):
         ProductionRefitConfig(

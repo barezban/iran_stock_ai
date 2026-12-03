@@ -21,9 +21,16 @@ observations.
 ```text
 accepted fold evidence -> parameters + frozen schemas
 canonical features/targets -> mature observations + calibration splits
-                            -> 6 production models per horizon
+                            -> versioned production model coverage
                             -> immutable ProductionModelReference values
 ```
+
+Coverage is derived from `TargetNameSchema`: schema v1 refits `3 + 2 + 1`
+models per horizon, schema v2 refits `4 + 2 + 1`, and schema v3 refits
+`2 + 2 + 1` (maximum return, maximum adverse excursion, two classifiers, and
+the relevance ranker). In v3, no pre-peak-drawdown or time-to-peak estimator is
+created. A partial or mixed-schema refit fails before candidate-bundle
+publication.
 
 Inputs are explicit evaluation-derived fold evidence, canonical feature/target
 references, an as-of date, and `ProductionRefitConfig`. Outputs are production

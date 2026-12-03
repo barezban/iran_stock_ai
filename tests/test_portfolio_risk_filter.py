@@ -52,6 +52,7 @@ def _lineage(config: PortfolioConfig) -> PortfolioLineage:
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
         requested_position_count=3,
+        target_schema_version=config.target_schema_version,
     )
 
 
@@ -66,6 +67,7 @@ def _candidate(
     downside_risk: float = 0.04,
     uncertainty: float = 0.10,
     median_time_to_peak: float = 3.0,
+    downside_safety_target: str = "Target_DrawdownAtMost5Pct",
 ) -> PortfolioCandidate:
     return PortfolioCandidate(
         symbol=symbol,
@@ -79,6 +81,7 @@ def _candidate(
         uncertainty=uncertainty,
         median_time_to_peak=median_time_to_peak,
         source_row_fingerprint=_digest(f"row:{symbol}:{horizon}"),
+        downside_safety_target=downside_safety_target,
     )
 
 
@@ -136,7 +139,10 @@ def test_records_every_rejection_reason_without_short_circuiting() -> None:
     assert result.accepted == ()
     assert len(result.rejected) == 1
     assert set(result.rejected[0].reason_codes) == {
-        reason.value for reason in RiskRejectionReason
+        reason.value
+        for reason in RiskRejectionReason
+        if reason
+        is not RiskRejectionReason.MAX_ADVERSE_EXCURSION_SAFETY_PROBABILITY_BELOW_MINIMUM
     }
     assert result.rejected[0].source_candidate_fingerprint == failed.data_fingerprint
     assert result.rejected[0].horizons == (5,)
@@ -236,6 +242,32 @@ def test_production_filter_rejects_raw_quantile_policy() -> None:
     )
 
     with pytest.raises(ArtifactContractError, match="crossing-corrected"):
+        PortfolioRiskFilter(config).apply(
+            _selection(config, _candidate("AAA", 5, 1))
+        )
+
+
+def test_schema_v2_emits_mae_specific_safety_rejection() -> None:
+    config = PortfolioConfig(target_schema_version="2")
+    candidate = _candidate(
+        "AAA",
+        5,
+        1,
+        drawdown_safety_probability=0.10,
+        downside_safety_target=config.downside_safety_target,
+    )
+
+    result = PortfolioRiskFilter(config).apply(_selection(config, candidate))
+
+    assert result.rejected[0].reason_codes == (
+        RiskRejectionReason.MAX_ADVERSE_EXCURSION_SAFETY_PROBABILITY_BELOW_MINIMUM.value,
+    )
+
+
+def test_risk_filter_rejects_cross_schema_safety_target() -> None:
+    config = PortfolioConfig(target_schema_version="2")
+
+    with pytest.raises(ArtifactContractError, match="downside-safety target"):
         PortfolioRiskFilter(config).apply(
             _selection(config, _candidate("AAA", 5, 1))
         )

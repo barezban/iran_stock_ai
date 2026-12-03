@@ -14,6 +14,11 @@ import pandas as pd
 
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
+from src.inference import DailyInferenceConfig
+from src.targets import (
+    IMPLEMENTED_TARGET_SCHEMA_VERSIONS,
+    LEGACY_TARGET_SCHEMA_VERSION,
+)
 
 from .contracts import (
     CandidateSelectionResult,
@@ -141,6 +146,7 @@ class HorizonDecisionAuditRecord:
     status: HorizonDecisionStatus
     risk_filter_passed: bool
     reason_codes: tuple[str, ...]
+    target_schema_version: str
     maximum_return_raw_q10: float
     maximum_return_raw_q50: float
     maximum_return_raw_q90: float
@@ -148,24 +154,33 @@ class HorizonDecisionAuditRecord:
     maximum_return_q50: float
     maximum_return_q90: float
     maximum_return_crossing_corrected: bool
-    maximum_drawdown_raw_q10: float
-    maximum_drawdown_raw_q50: float
-    maximum_drawdown_raw_q90: float
-    maximum_drawdown_q10: float
-    maximum_drawdown_q50: float
-    maximum_drawdown_q90: float
-    maximum_drawdown_crossing_corrected: bool
-    time_to_peak_raw_q10: float
-    time_to_peak_raw_q50: float
-    time_to_peak_raw_q90: float
-    time_to_peak_q10: float
-    time_to_peak_q50: float
-    time_to_peak_q90: float
-    time_to_peak_crossing_corrected: bool
+    pre_peak_drawdown_raw_q10: float | None
+    pre_peak_drawdown_raw_q50: float | None
+    pre_peak_drawdown_raw_q90: float | None
+    pre_peak_drawdown_q10: float | None
+    pre_peak_drawdown_q50: float | None
+    pre_peak_drawdown_q90: float | None
+    pre_peak_drawdown_crossing_corrected: bool | None
+    maximum_adverse_excursion_raw_q10: float | None
+    maximum_adverse_excursion_raw_q50: float | None
+    maximum_adverse_excursion_raw_q90: float | None
+    maximum_adverse_excursion_q10: float | None
+    maximum_adverse_excursion_q50: float | None
+    maximum_adverse_excursion_q90: float | None
+    maximum_adverse_excursion_crossing_corrected: bool | None
+    time_to_peak_raw_q10: float | None
+    time_to_peak_raw_q50: float | None
+    time_to_peak_raw_q90: float | None
+    time_to_peak_q10: float | None
+    time_to_peak_q50: float | None
+    time_to_peak_q90: float | None
+    time_to_peak_crossing_corrected: bool | None
+    return_event_target: str
     return_raw_probability: float
     return_calibrated_probability: float
-    drawdown_raw_probability: float
-    drawdown_calibrated_safety_probability: float
+    downside_safety_target: str
+    downside_safety_raw_probability: float
+    downside_calibrated_safety_probability: float
     expected_return: float
     upside_potential: float
     downside_risk: float
@@ -190,6 +205,9 @@ class HorizonDecisionAuditRecord:
         ):
             raise TypeError("Selection and risk flags must be boolean.")
         reasons = _reasons(self.reason_codes)
+        version = _text(self.target_schema_version, "target_schema_version")
+        if version not in IMPLEMENTED_TARGET_SCHEMA_VERSIONS:
+            raise ValueError("Unsupported target schema version in horizon audit.")
         expected_status = (
             HorizonDecisionStatus.NOT_IN_TOP_K
             if not self.top_k_selected
@@ -205,7 +223,7 @@ class HorizonDecisionAuditRecord:
             raise ArtifactContractError(
                 "Approved horizon rows cannot have reasons and rejected rows require them."
             )
-        numeric_names = (
+        numeric_names = [
             "ranking_score",
             "maximum_return_raw_q10",
             "maximum_return_raw_q50",
@@ -213,31 +231,112 @@ class HorizonDecisionAuditRecord:
             "maximum_return_q10",
             "maximum_return_q50",
             "maximum_return_q90",
-            "maximum_drawdown_raw_q10",
-            "maximum_drawdown_raw_q50",
-            "maximum_drawdown_raw_q90",
-            "maximum_drawdown_q10",
-            "maximum_drawdown_q50",
-            "maximum_drawdown_q90",
-            "time_to_peak_raw_q10",
-            "time_to_peak_raw_q50",
-            "time_to_peak_raw_q90",
-            "time_to_peak_q10",
-            "time_to_peak_q50",
-            "time_to_peak_q90",
             "expected_return",
             "upside_potential",
             "downside_risk",
             "uncertainty",
             "skewness_proxy",
             "risk_adjusted_forecast_score",
-        )
+        ]
+        if version in {"1", "2"}:
+            numeric_names.extend(
+                (
+                    "pre_peak_drawdown_raw_q10",
+                    "pre_peak_drawdown_raw_q50",
+                    "pre_peak_drawdown_raw_q90",
+                    "pre_peak_drawdown_q10",
+                    "pre_peak_drawdown_q50",
+                    "pre_peak_drawdown_q90",
+                )
+            )
+        if version in {"1", "2"}:
+            numeric_names.extend(
+                (
+                    "time_to_peak_raw_q10",
+                    "time_to_peak_raw_q50",
+                    "time_to_peak_raw_q90",
+                    "time_to_peak_q10",
+                    "time_to_peak_q50",
+                    "time_to_peak_q90",
+                )
+            )
         metrics = {name: _number(getattr(self, name), name) for name in numeric_names}
+        maximum_adverse_excursion_names = (
+            "maximum_adverse_excursion_raw_q10",
+            "maximum_adverse_excursion_raw_q50",
+            "maximum_adverse_excursion_raw_q90",
+            "maximum_adverse_excursion_q10",
+            "maximum_adverse_excursion_q50",
+            "maximum_adverse_excursion_q90",
+        )
+        maximum_adverse_excursion = {
+            name: _optional_number(getattr(self, name), name)
+            for name in maximum_adverse_excursion_names
+        }
+        if version == LEGACY_TARGET_SCHEMA_VERSION:
+            if any(value is not None for value in maximum_adverse_excursion.values()):
+                raise ArtifactContractError(
+                    "Schema-v1 audit cannot contain maximum-adverse-excursion quantiles."
+                )
+            if self.maximum_adverse_excursion_crossing_corrected is not None:
+                raise ArtifactContractError(
+                    "Schema-v1 audit cannot contain an MAE crossing flag."
+                )
+        elif version == "2":
+            if any(value is None for value in maximum_adverse_excursion.values()):
+                raise ArtifactContractError(
+                    "Schema-v2 audit requires complete maximum-adverse-excursion quantiles."
+                )
+            if not isinstance(
+                self.maximum_adverse_excursion_crossing_corrected,
+                bool,
+            ):
+                raise TypeError("Schema-v2 MAE crossing flag must be boolean.")
+            metrics.update(
+                {
+                    name: value
+                    for name, value in maximum_adverse_excursion.items()
+                    if value is not None
+                }
+            )
+        else:
+            if any(
+                getattr(self, name) is not None
+                for name in (
+                    "pre_peak_drawdown_raw_q10",
+                    "pre_peak_drawdown_raw_q50",
+                    "pre_peak_drawdown_raw_q90",
+                    "pre_peak_drawdown_q10",
+                    "pre_peak_drawdown_q50",
+                    "pre_peak_drawdown_q90",
+                )
+            ) or self.pre_peak_drawdown_crossing_corrected is not None:
+                raise ArtifactContractError(
+                    "Schema-v3 audit cannot contain pre-peak-drawdown quantiles."
+                )
+            if any(getattr(self, name) is not None for name in (
+                "time_to_peak_raw_q10", "time_to_peak_raw_q50",
+                "time_to_peak_raw_q90", "time_to_peak_q10",
+                "time_to_peak_q50", "time_to_peak_q90",
+            )) or self.time_to_peak_crossing_corrected is not None:
+                raise ArtifactContractError(
+                    "Schema-v3 audit cannot contain time-to-peak quantiles."
+                )
+            if any(value is None for value in maximum_adverse_excursion.values()):
+                raise ArtifactContractError(
+                    "Schema-v3 audit requires complete maximum-adverse-excursion quantiles."
+                )
+            if not isinstance(self.maximum_adverse_excursion_crossing_corrected, bool):
+                raise TypeError("Schema-v3 MAE crossing flag must be boolean.")
+            metrics.update(
+                {name: value for name, value in maximum_adverse_excursion.items()
+                 if value is not None}
+            )
         for name in (
             "return_raw_probability",
             "return_calibrated_probability",
-            "drawdown_raw_probability",
-            "drawdown_calibrated_safety_probability",
+            "downside_safety_raw_probability",
+            "downside_calibrated_safety_probability",
         ):
             metrics[name] = _number(
                 getattr(self, name),
@@ -245,7 +344,12 @@ class HorizonDecisionAuditRecord:
                 minimum=0.0,
                 maximum=1.0,
             )
-        for prefix in ("maximum_return", "maximum_drawdown", "time_to_peak"):
+        prefixes = ["maximum_return"]
+        if version in {"1", "2"}:
+            prefixes.extend(("pre_peak_drawdown", "time_to_peak"))
+        if version in {"2", "3"}:
+            prefixes.append("maximum_adverse_excursion")
+        for prefix in prefixes:
             if not (
                 metrics[f"{prefix}_q10"]
                 <= metrics[f"{prefix}_q50"]
@@ -287,16 +391,31 @@ class HorizonDecisionAuditRecord:
             raise ArtifactContractError(
                 "Horizon audit metrics differ from corrected return quantiles."
             )
-        crossing = {
-            name: getattr(self, name)
-            for name in (
-                "maximum_return_crossing_corrected",
-                "maximum_drawdown_crossing_corrected",
-                "time_to_peak_crossing_corrected",
-            )
-        }
+        crossing = {"maximum_return_crossing_corrected": self.maximum_return_crossing_corrected}
+        if version in {"1", "2"}:
+            crossing.update({
+                "pre_peak_drawdown_crossing_corrected": self.pre_peak_drawdown_crossing_corrected,
+                "time_to_peak_crossing_corrected": self.time_to_peak_crossing_corrected,
+            })
         if any(not isinstance(value, bool) for value in crossing.values()):
             raise TypeError("Quantile-crossing audit flags must be boolean.")
+        if version in {"2", "3"}:
+            crossing["maximum_adverse_excursion_crossing_corrected"] = (
+                self.maximum_adverse_excursion_crossing_corrected
+            )
+        return_target = _text(self.return_event_target, "return_event_target")
+        safety_target = _text(self.downside_safety_target, "downside_safety_target")
+        if not return_target.startswith("Target_ReturnAtLeast"):
+            raise ArtifactContractError("Horizon audit return target is invalid.")
+        expected_safety_prefix = (
+            "Target_DrawdownAtMost"
+            if version == LEGACY_TARGET_SCHEMA_VERSION
+            else "Target_MaxAdverseExcursionAtMost"
+        )
+        if not safety_target.startswith(expected_safety_prefix):
+            raise ArtifactContractError(
+                "Horizon audit downside-safety target differs from its schema."
+            )
         source = _fingerprints((self.source_row_fingerprint,))[0]
         object.__setattr__(self, "trading_date", date)
         object.__setattr__(self, "symbol", symbol)
@@ -304,7 +423,12 @@ class HorizonDecisionAuditRecord:
         object.__setattr__(self, "daily_rank", rank)
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "reason_codes", reasons)
+        object.__setattr__(self, "target_schema_version", version)
+        object.__setattr__(self, "return_event_target", return_target)
+        object.__setattr__(self, "downside_safety_target", safety_target)
         object.__setattr__(self, "source_row_fingerprint", source)
+        for name, value in maximum_adverse_excursion.items():
+            object.__setattr__(self, name, value)
         for name, value in metrics.items():
             object.__setattr__(self, name, value)
         object.__setattr__(
@@ -320,12 +444,25 @@ class HorizonDecisionAuditRecord:
                     "status": status.value,
                     "risk_filter_passed": self.risk_filter_passed,
                     "reasons": reasons,
+                    "target_schema_version": version,
+                    "return_event_target": return_target,
+                    "downside_safety_target": safety_target,
                     "metrics": metrics,
                     "crossing": crossing,
                     "source_row": source,
                 }
             ),
         )
+
+    @property
+    def maximum_drawdown_q50(self) -> float:
+        """Compatibility alias for schema-v1 pre-peak drawdown."""
+        return self.pre_peak_drawdown_q50
+
+    @property
+    def drawdown_calibrated_safety_probability(self) -> float:
+        """Compatibility alias; target identity is carried separately."""
+        return self.downside_calibrated_safety_probability
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +482,7 @@ class SymbolDecisionAuditRecord:
     combined_ranking_score: float | None
     combined_expected_return: float | None
     combined_return_probability: float | None
+    downside_safety_target: str
     combined_drawdown_safety_probability: float | None
     combined_downside_risk: float | None
     combined_uncertainty: float | None
@@ -389,6 +527,7 @@ class SymbolDecisionAuditRecord:
                 "Risk-approved horizons must be part of the top-k set."
             )
         reasons = _reasons(self.reason_codes)
+        safety_target = _text(self.downside_safety_target, "downside_safety_target")
         if not isinstance(self.optimizer_eligible, bool) or not isinstance(
             self.selected,
             bool,
@@ -527,6 +666,7 @@ class SymbolDecisionAuditRecord:
         object.__setattr__(self, "top_k_horizons", top_k)
         object.__setattr__(self, "risk_approved_horizons", approved)
         object.__setattr__(self, "reason_codes", reasons)
+        object.__setattr__(self, "downside_safety_target", safety_target)
         object.__setattr__(self, "final_rank", final_rank)
         object.__setattr__(self, "sector", sector)
         object.__setattr__(self, "order_intent_id", intent)
@@ -550,6 +690,7 @@ class SymbolDecisionAuditRecord:
                     "selected": self.selected,
                     "final_rank": final_rank,
                     "combined": combined,
+                    "downside_safety_target": safety_target,
                     "sector": sector,
                     "market": market,
                     "tradable": self.tradable,
@@ -563,7 +704,7 @@ class SymbolDecisionAuditRecord:
         )
 
 
-DECISION_AUDIT_SCHEMA_VERSION = "1"
+DECISION_AUDIT_SCHEMA_VERSION = "2"
 HORIZON_DECISION_AUDIT_COLUMNS = tuple(
     value.name
     for value in fields(HorizonDecisionAuditRecord)
@@ -660,6 +801,21 @@ class PortfolioDecisionAudit:
         ):
             raise ArtifactContractError(
                 "Audit record dates differ from decision lineage."
+            )
+        if any(
+            value.target_schema_version != self.lineage.target_schema_version
+            for value in horizons
+        ):
+            raise ArtifactContractError(
+                "Horizon audit target schema differs from decision lineage."
+            )
+        if any(
+            value.downside_safety_target
+            != horizons[0].downside_safety_target
+            for value in (*horizons, *symbols)
+        ):
+            raise ArtifactContractError(
+                "Audit records do not share one downside-safety target."
             )
         if any(
             value.requested_position_count
@@ -811,7 +967,11 @@ class PortfolioDecisionAuditAssembler:
             if not isinstance(value, expected):
                 raise TypeError(f"{name} must be {expected.__name__}.")
         lineage = predictions.lineage
-        if lineage.configuration_fingerprint != self.config.configuration_fingerprint:
+        if (
+            lineage.configuration_fingerprint
+            != self.config.configuration_fingerprint
+            or lineage.target_schema_version != self.config.target_schema_version
+        ):
             raise ArtifactContractError(
                 "Decision audit inputs use a different portfolio configuration."
             )
@@ -854,12 +1014,23 @@ class PortfolioDecisionAuditAssembler:
         ):
             raise ArtifactContractError("Decision audit tradability lineage differs.")
 
-    @staticmethod
     def _horizon_records(
+        self,
         predictions: ValidatedPortfolioPredictionInput,
         selection: CandidateSelectionResult,
         risk_filter: RiskFilterResult,
     ) -> tuple[HorizonDecisionAuditRecord, ...]:
+        inference = DailyInferenceConfig.from_target_config(self.config.target_config)
+        classifier_routes = inference.classification_target_routes
+        return_target, return_prefix = classifier_routes[0]
+        safety_target, safety_prefix = classifier_routes[1]
+        version = self.config.target_schema_version
+        pre_peak_prefix = (
+            "MaximumDrawdown" if version == LEGACY_TARGET_SCHEMA_VERSION
+            else "PrePeakDrawdown" if version == "2" else None
+        )
+        mae_prefix = None if version == LEGACY_TARGET_SCHEMA_VERSION else "MaximumAdverseExcursion"
+        time_prefix = "TimeToPeak" if version in {"1", "2"} else None
         selected = {
             (value.symbol, value.horizon): value for value in selection.candidates
         }
@@ -906,6 +1077,7 @@ class PortfolioDecisionAuditAssembler:
                     status=status,
                     risk_filter_passed=risk_passed,
                     reason_codes=reasons,
+                    target_schema_version=self.config.target_schema_version,
                     maximum_return_raw_q10=float(row["MaximumReturnRawQ10"]),
                     maximum_return_raw_q50=float(row["MaximumReturnRawQ50"]),
                     maximum_return_raw_q90=float(row["MaximumReturnRawQ90"]),
@@ -915,41 +1087,70 @@ class PortfolioDecisionAuditAssembler:
                     maximum_return_crossing_corrected=bool(
                         row["MaximumReturnQuantileCrossingCorrected"]
                     ),
-                    maximum_drawdown_raw_q10=float(
-                        row["MaximumDrawdownRawQ10"]
+                    pre_peak_drawdown_raw_q10=(
+                        None if pre_peak_prefix is None else float(row[f"{pre_peak_prefix}RawQ10"])
                     ),
-                    maximum_drawdown_raw_q50=float(
-                        row["MaximumDrawdownRawQ50"]
+                    pre_peak_drawdown_raw_q50=(
+                        None if pre_peak_prefix is None else float(row[f"{pre_peak_prefix}RawQ50"])
                     ),
-                    maximum_drawdown_raw_q90=float(
-                        row["MaximumDrawdownRawQ90"]
+                    pre_peak_drawdown_raw_q90=(
+                        None if pre_peak_prefix is None else float(row[f"{pre_peak_prefix}RawQ90"])
                     ),
-                    maximum_drawdown_q10=float(row["MaximumDrawdownQ10"]),
-                    maximum_drawdown_q50=float(row["MaximumDrawdownQ50"]),
-                    maximum_drawdown_q90=float(row["MaximumDrawdownQ90"]),
-                    maximum_drawdown_crossing_corrected=bool(
-                        row["MaximumDrawdownQuantileCrossingCorrected"]
+                    pre_peak_drawdown_q10=(
+                        None if pre_peak_prefix is None else float(row[f"{pre_peak_prefix}Q10"])
                     ),
-                    time_to_peak_raw_q10=float(row["TimeToPeakRawQ10"]),
-                    time_to_peak_raw_q50=float(row["TimeToPeakRawQ50"]),
-                    time_to_peak_raw_q90=float(row["TimeToPeakRawQ90"]),
-                    time_to_peak_q10=float(row["TimeToPeakQ10"]),
-                    time_to_peak_q50=float(row["TimeToPeakQ50"]),
-                    time_to_peak_q90=float(row["TimeToPeakQ90"]),
-                    time_to_peak_crossing_corrected=bool(
-                        row["TimeToPeakQuantileCrossingCorrected"]
+                    pre_peak_drawdown_q50=(
+                        None if pre_peak_prefix is None else float(row[f"{pre_peak_prefix}Q50"])
                     ),
-                    return_raw_probability=float(
-                        row["ReturnAtLeast10PctRawProbability"]
+                    pre_peak_drawdown_q90=(
+                        None if pre_peak_prefix is None else float(row[f"{pre_peak_prefix}Q90"])
                     ),
+                    pre_peak_drawdown_crossing_corrected=(
+                        None if pre_peak_prefix is None else bool(row[f"{pre_peak_prefix}QuantileCrossingCorrected"])
+                    ),
+                    maximum_adverse_excursion_raw_q10=(
+                        None if mae_prefix is None else float(row[f"{mae_prefix}RawQ10"])
+                    ),
+                    maximum_adverse_excursion_raw_q50=(
+                        None if mae_prefix is None else float(row[f"{mae_prefix}RawQ50"])
+                    ),
+                    maximum_adverse_excursion_raw_q90=(
+                        None if mae_prefix is None else float(row[f"{mae_prefix}RawQ90"])
+                    ),
+                    maximum_adverse_excursion_q10=(
+                        None if mae_prefix is None else float(row[f"{mae_prefix}Q10"])
+                    ),
+                    maximum_adverse_excursion_q50=(
+                        None if mae_prefix is None else float(row[f"{mae_prefix}Q50"])
+                    ),
+                    maximum_adverse_excursion_q90=(
+                        None if mae_prefix is None else float(row[f"{mae_prefix}Q90"])
+                    ),
+                    maximum_adverse_excursion_crossing_corrected=(
+                        None
+                        if mae_prefix is None
+                        else bool(row[f"{mae_prefix}QuantileCrossingCorrected"])
+                    ),
+                    time_to_peak_raw_q10=(None if time_prefix is None else float(row["TimeToPeakRawQ10"])),
+                    time_to_peak_raw_q50=(None if time_prefix is None else float(row["TimeToPeakRawQ50"])),
+                    time_to_peak_raw_q90=(None if time_prefix is None else float(row["TimeToPeakRawQ90"])),
+                    time_to_peak_q10=(None if time_prefix is None else float(row["TimeToPeakQ10"])),
+                    time_to_peak_q50=(None if time_prefix is None else float(row["TimeToPeakQ50"])),
+                    time_to_peak_q90=(None if time_prefix is None else float(row["TimeToPeakQ90"])),
+                    time_to_peak_crossing_corrected=(
+                        None if time_prefix is None else bool(row["TimeToPeakQuantileCrossingCorrected"])
+                    ),
+                    return_event_target=return_target,
+                    return_raw_probability=float(row[f"{return_prefix}RawProbability"]),
                     return_calibrated_probability=float(
-                        row["ReturnAtLeast10PctCalibratedProbability"]
+                        row[f"{return_prefix}CalibratedProbability"]
                     ),
-                    drawdown_raw_probability=float(
-                        row["DrawdownAtMost5PctRawProbability"]
+                    downside_safety_target=safety_target,
+                    downside_safety_raw_probability=float(
+                        row[f"{safety_prefix}RawProbability"]
                     ),
-                    drawdown_calibrated_safety_probability=float(
-                        row["DrawdownAtMost5PctCalibratedProbability"]
+                    downside_calibrated_safety_probability=float(
+                        row[f"{safety_prefix}CalibratedProbability"]
                     ),
                     expected_return=float(row["ExpectedReturn"]),
                     upside_potential=float(row["UpsidePotential"]),
@@ -1106,6 +1307,7 @@ class PortfolioDecisionAuditAssembler:
                         if combined_value is None
                         else combined_value.combined_return_probability
                     ),
+                    downside_safety_target=self.config.downside_safety_target,
                     combined_drawdown_safety_probability=(
                         None
                         if combined_value is None

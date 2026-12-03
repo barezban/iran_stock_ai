@@ -10,12 +10,6 @@ import joblib
 import pandas as pd
 import pytest
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_RELEVANCE,
-    TARGET_TIME_TO_PEAK,
-)
 from config.paths import Paths
 from src.core.artifacts import (
     ArtifactColumn,
@@ -29,13 +23,9 @@ from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.inference import (
     DAILY_INFERENCE_FORMAT_VERSION,
-    DAILY_INFERENCE_SCHEMA_VERSION,
     DAILY_PREDICTION_PAYLOAD,
-    DRAWDOWN_CLASSIFICATION_TARGET,
-    RETURN_CLASSIFICATION_TARGET,
     DailyInferenceConfig,
 )
-from src.models.contracts import ModelFamily
 from src.portfolio import (
     DECISION_AUDIT_SCHEMA_FINGERPRINT,
     DECISION_AUDIT_SCHEMA_VERSION,
@@ -86,22 +76,8 @@ def _reference(stage: ArtifactStage, name: str) -> ArtifactReference:
     )
 
 
-def _lineage_columns(key) -> tuple[str, str]:
-    if key.family is ModelFamily.QUANTILE:
-        prefix = {
-            TARGET_MAX_RETURN: "MaximumReturn",
-            TARGET_MAX_DRAWDOWN: "MaximumDrawdown",
-            TARGET_TIME_TO_PEAK: "TimeToPeak",
-        }[key.target_name]
-    elif key.family is ModelFamily.CLASSIFICATION:
-        prefix = {
-            RETURN_CLASSIFICATION_TARGET: "ReturnClassifier",
-            DRAWDOWN_CLASSIFICATION_TARGET: "DrawdownClassifier",
-        }[key.target_name]
-    else:
-        assert key.family is ModelFamily.RANKING
-        assert key.target_name == TARGET_RELEVANCE
-        prefix = "Ranking"
+def _lineage_columns(key, config: DailyInferenceConfig) -> tuple[str, str]:
+    prefix = config.lineage_prefix(key)
     return f"{prefix}ModelArtifactId", f"{prefix}FeatureSchemaFingerprint"
 
 
@@ -149,9 +125,10 @@ def _prediction_artifact(
     symbols: tuple[str, ...] = SYMBOLS,
     horizons: tuple[int, ...] = (5, 10),
     overrides: dict[tuple[str, int], dict[str, float]] | None = None,
+    target_schema_version: str = "1",
 ) -> tuple[ArtifactReference, dict[str, object]]:
     """Publish one inference-compatible prediction generation for integration tests."""
-    inference = DailyInferenceConfig()
+    inference = DailyInferenceConfig(target_schema_version=target_schema_version)
     score_by_horizon = _scores(symbols)
     override_values = overrides or {}
     rows: list[dict[str, object]] = []
@@ -187,13 +164,6 @@ def _prediction_artifact(
                 "MaximumReturnQ50": q50,
                 "MaximumReturnQ90": q90,
                 "MaximumReturnQuantileCrossingCorrected": False,
-                "MaximumDrawdownRawQ10": 0.01,
-                "MaximumDrawdownRawQ50": 0.03,
-                "MaximumDrawdownRawQ90": 0.05,
-                "MaximumDrawdownQ10": 0.01,
-                "MaximumDrawdownQ50": 0.03,
-                "MaximumDrawdownQ90": 0.05,
-                "MaximumDrawdownQuantileCrossingCorrected": False,
                 "TimeToPeakRawQ10": max(values["time_to_peak"] - 1.0, 0.0),
                 "TimeToPeakRawQ50": values["time_to_peak"],
                 "TimeToPeakRawQ90": values["time_to_peak"] + 1.0,
@@ -201,16 +171,6 @@ def _prediction_artifact(
                 "TimeToPeakQ50": values["time_to_peak"],
                 "TimeToPeakQ90": values["time_to_peak"] + 1.0,
                 "TimeToPeakQuantileCrossingCorrected": False,
-                "ReturnAtLeast10PctRawProbability": values["return_probability"],
-                "ReturnAtLeast10PctCalibratedProbability": values[
-                    "return_probability"
-                ],
-                "DrawdownAtMost5PctRawProbability": values[
-                    "drawdown_safety_probability"
-                ],
-                "DrawdownAtMost5PctCalibratedProbability": values[
-                    "drawdown_safety_probability"
-                ],
                 "RankingScore": score_by_horizon[horizon][symbol],
                 "DailyRank": ranks[symbol],
                 "ExpectedReturn": q50,
@@ -220,6 +180,29 @@ def _prediction_artifact(
                 "SkewnessProxy": (q90 - q50) - (q50 - q10),
                 "RiskAdjustedForecastScore": q50 / (q90 - q10 + 1e-8),
             }
+            pre_peak_prefix = (
+                "MaximumDrawdown"
+                if target_schema_version == "1"
+                else "PrePeakDrawdown"
+            )
+            downside_routes = [(pre_peak_prefix, (0.01, 0.03, 0.05))]
+            if target_schema_version == "2":
+                downside_routes.append(
+                    ("MaximumAdverseExcursion", (0.02, 0.06, 0.10))
+                )
+            for prefix, quantiles in downside_routes:
+                for level, value in zip((10, 50, 90), quantiles, strict=True):
+                    row[f"{prefix}RawQ{level}"] = value
+                    row[f"{prefix}Q{level}"] = value
+                row[f"{prefix}QuantileCrossingCorrected"] = False
+            for _, prefix in inference.classification_target_routes:
+                probability = (
+                    values["return_probability"]
+                    if prefix.startswith("ReturnAtLeast")
+                    else values["drawdown_safety_probability"]
+                )
+                row[f"{prefix}RawProbability"] = probability
+                row[f"{prefix}CalibratedProbability"] = probability
             rows.append(row)
     frame = pd.DataFrame(rows)
 
@@ -263,7 +246,7 @@ def _prediction_artifact(
     for key in inference.expected_model_keys():
         model = _reference(ArtifactStage.MODELS, f"model:{key.name}")
         schema = _digest(f"schema:{key.name}")
-        model_column, schema_column = _lineage_columns(key)
+        model_column, schema_column = _lineage_columns(key, inference)
         if model_column not in frame:
             frame[model_column] = model.artifact_id
             frame[schema_column] = schema
@@ -294,7 +277,7 @@ def _prediction_artifact(
     manifest = ArtifactManifest.create(
         stage=ArtifactStage.PREDICTIONS,
         name=f"daily_champion_predictions:{DATE.date().isoformat()}",
-        schema_version=DAILY_INFERENCE_SCHEMA_VERSION,
+        schema_version=inference.output.schema_version,
         storage_format="joblib",
         format_version=DAILY_INFERENCE_FORMAT_VERSION,
         producer="portfolio-end-to-end-test",
@@ -331,8 +314,9 @@ def _config(
     top_k: int = 3,
     constraints: PortfolioConstraintConfig | None = None,
     objective: PortfolioObjectiveConfig | None = None,
+    target_schema_version: str = "1",
 ) -> PortfolioConfig:
-    base = PortfolioConfig()
+    base = PortfolioConfig(target_schema_version=target_schema_version)
     return replace(
         base,
         candidate_selection=CandidateSelectionConfig(top_k=top_k),
@@ -635,6 +619,12 @@ def test_complete_two_horizon_funnel_is_deterministic_and_auditable(
     )
     assert horizon_by_identity[("AAA", 5)].return_raw_probability == 0.80
     assert horizon_by_identity[("AAA", 5)].return_calibrated_probability == 0.80
+    assert horizon_by_identity[("AAA", 5)].pre_peak_drawdown_q50 == 0.03
+    assert horizon_by_identity[("AAA", 5)].maximum_adverse_excursion_q50 is None
+    assert (
+        horizon_by_identity[("AAA", 5)].downside_safety_target
+        == "Target_DrawdownAtMost5Pct"
+    )
     symbol_by_name = {value.symbol: value for value in audit.symbol_records}
     assert symbol_by_name["AAA"].status is SymbolDecisionStatus.SELECTED
     assert symbol_by_name["DDD"].status is SymbolDecisionStatus.NOT_IN_TOP_K
@@ -642,6 +632,56 @@ def test_complete_two_horizon_funnel_is_deterministic_and_auditable(
     assert symbol_by_name["AAA"].sector == "Shared"
     assert symbol_by_name["AAA"].estimated_capacity == 150_000.0
     assert symbol_by_name["AAA"].order_intent_id is not None
+
+
+def test_schema_v2_portfolio_audit_keeps_pre_peak_and_mae_evidence(
+    tmp_path,
+) -> None:
+    paths = Paths(project_root=tmp_path)
+    config = _config(top_k=3, target_schema_version="2")
+    prediction, _ = _prediction_artifact(
+        paths,
+        target_schema_version="2",
+    )
+    request = PortfolioDecisionRequest(
+        prediction,
+        _holdings(),
+        position_count=2,
+    )
+    tradability = _tradability()
+    probe = _PipelineProbe(config)
+
+    result = _coordinator(paths, config, probe=probe).run(
+        request,
+        tradability=tradability,
+        code_version="schema-v2-test",
+    )
+    assert result.generation_reference is not None
+    loaded = PortfolioArtifactReader(paths).read(result.generation_reference)
+    audit = _audit(
+        paths,
+        config,
+        request,
+        tradability,
+        probe,
+        result.generation_reference,
+    )
+
+    assert loaded.manifest.schema_version == "2"
+    assert loaded.manifest.attributes["target_schema_version"] == "2"
+    assert audit.lineage.target_schema_version == "2"
+    assert audit.horizon_records
+    record = audit.horizon_records[0]
+    assert record.pre_peak_drawdown_q50 == pytest.approx(0.03)
+    assert record.maximum_adverse_excursion_q50 == pytest.approx(0.06)
+    assert (
+        record.downside_safety_target
+        == "Target_MaxAdverseExcursionAtMost5Pct"
+    )
+    assert record.downside_calibrated_safety_probability == pytest.approx(0.85)
+    assert {
+        value.downside_safety_target for value in audit.symbol_records
+    } == {"Target_MaxAdverseExcursionAtMost5Pct"}
 
 
 @pytest.mark.parametrize("position_count", (1, 2, 4))

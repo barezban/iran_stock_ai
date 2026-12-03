@@ -4,6 +4,7 @@ from .combined import (
     CombinedForecastEvaluationContext,
     CombinedForecastEvaluationResult,
     CombinedForecastEvaluator,
+    expected_evaluation_routes,
 )
 from .baselines import (
     BaselineEvaluationResult,
@@ -153,6 +154,7 @@ __all__ = [
     "CombinedForecastEvaluationResult",
     "CombinedForecastEvaluationContext",
     "CombinedForecastEvaluator",
+    "expected_evaluation_routes",
     "ComparisonOperator",
     "DiagnosticContextFrame",
     "DiagnosticContextLoader",

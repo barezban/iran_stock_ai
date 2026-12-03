@@ -7,6 +7,7 @@ an error, never permission to silently substitute an older generation.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
@@ -25,16 +26,47 @@ T = TypeVar("T")
 
 def pin_symbol_collection(
     paths: Paths, *, root: Path, workflow: str, stage: ArtifactStage,
+    run_id: str | None = None,
 ) -> tuple[RunReference, tuple[ArtifactReference, ...]]:
     """Retain the exact run identity used to resolve a symbol collection.
 
     Passing the pinned reference prevents a concurrent publication from making
     the displayed run ID differ from the artifacts actually consumed.
+    When ``run_id`` is supplied, resolve that exact immutable collection without
+    reading the latest-completed pointer.
     """
-    from src.core.run_manifest import RunManifestStore
+    from src.core.artifacts import sha256_file
+    from src.core.run_manifest import RunManifestStore, RunReference
 
     store = RunManifestStore(paths.data_dir, root)
-    reference = store.latest(workflow)
+    if run_id is None:
+        reference = store.latest(workflow)
+    else:
+        if (
+            not isinstance(workflow, str)
+            or re.fullmatch(r"[a-z][a-z0-9_]*", workflow) is None
+        ):
+            raise ValueError("workflow must be a safe lowercase identifier.")
+        if (
+            not isinstance(run_id, str)
+            or re.fullmatch(r"[0-9a-f]{64}", run_id) is None
+        ):
+            raise ValueError(
+                "run_id must be a full 64-character lowercase hexadecimal "
+                "collection-run ID."
+            )
+        manifest_path = store.root / workflow / run_id / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f"Completed {workflow} collection-run manifest not found: "
+                f"{manifest_path}"
+            )
+        reference = RunReference(
+            run_id=run_id,
+            workflow=workflow,
+            manifest_path=manifest_path.relative_to(paths.data_dir).as_posix(),
+            manifest_sha256=sha256_file(manifest_path),
+        )
     return reference, store.collection(workflow, stage, reference=reference)
 
 

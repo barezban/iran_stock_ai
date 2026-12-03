@@ -9,11 +9,21 @@ import numpy as np
 
 from config.constants import FORECAST_HORIZONS, HIGH, LOW, OPEN
 
+from .versioning import (
+    LEGACY_RELEVANCE_FORMULA_VERSION as LEGACY_RELEVANCE_FORMULA_VERSION,
+    RELEVANCE_FORMULA_V2_VERSION,
+    RELEVANCE_FORMULA_V3_VERSION,
+    RELEVANCE_FORMULA_VERSION,
+    SUPPORTED_RELEVANCE_FORMULA_VERSIONS as SUPPORTED_RELEVANCE_FORMULA_VERSIONS,
+    validate_target_relevance_versions,
+)
+
 if TYPE_CHECKING:
     from config.settings import Settings
 
 
 SUPPORTED_TARGET_FLOAT_DTYPES = frozenset({"float32", "float64"})
+PERCENTAGE_POINTS_PER_RATIO = 100.0
 
 
 def _positive_integer(name: str, value: Any) -> int:
@@ -81,9 +91,10 @@ class TargetConfig:
     maximum_drawdown_threshold: float = 0.05
 
     relevance_return_power: float = 1.5
-    relevance_time_decay: float = 0.05
-    relevance_drawdown_weight: float = 1.0
+    relevance_time_decay: float = 0.001
+    relevance_drawdown_weight: float = 0.2
     relevance_grade_count: int = 32
+    relevance_formula_version: str = RELEVANCE_FORMULA_VERSION
 
     float_dtype: str = "float32"
     schema_version: str = "1"
@@ -180,6 +191,15 @@ class TargetConfig:
         )
         if self.relevance_grade_count < 2:
             raise ValueError("relevance_grade_count must be at least 2.")
+        relevance_formula_version = _column_name(
+            "relevance_formula_version",
+            self.relevance_formula_version,
+        )
+        object.__setattr__(
+            self,
+            "relevance_formula_version",
+            relevance_formula_version,
+        )
 
         try:
             float_dtype = np.dtype(self.float_dtype)
@@ -189,11 +209,12 @@ class TargetConfig:
             choices = ", ".join(sorted(SUPPORTED_TARGET_FLOAT_DTYPES))
             raise ValueError(f"float_dtype must be one of: {choices}.")
         object.__setattr__(self, "float_dtype", float_dtype.name)
-        object.__setattr__(
-            self,
-            "schema_version",
-            _column_name("schema_version", self.schema_version),
+        schema_version = _column_name("schema_version", self.schema_version)
+        validate_target_relevance_versions(
+            schema_version,
+            relevance_formula_version,
         )
+        object.__setattr__(self, "schema_version", schema_version)
 
     @classmethod
     def from_settings(cls, settings: Settings, **overrides: Any) -> TargetConfig:
@@ -217,3 +238,18 @@ class TargetConfig:
             self.peak_price_column,
             self.drawdown_price_column,
         )
+
+    @property
+    def relevance_input_scale(self) -> float:
+        """Return the ratio-to-formula scale for relevance inputs.
+
+        Formula v1 consumed decimal return ratios directly. Formula v2 converts
+        maximum return and pre-peak drawdown to percentage-point numbers. Formula
+        v3 uses the same scale for maximum return and maximum adverse excursion.
+        """
+        if self.relevance_formula_version in {
+            RELEVANCE_FORMULA_V2_VERSION,
+            RELEVANCE_FORMULA_V3_VERSION,
+        }:
+            return PERCENTAGE_POINTS_PER_RATIO
+        return 1.0

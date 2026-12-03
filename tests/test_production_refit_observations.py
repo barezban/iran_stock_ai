@@ -29,7 +29,7 @@ from src.refit import (
     ProductionRefitKey,
     ProductionRefitObservationBuilder,
 )
-from src.features import FeatureSet
+from src.features import FeatureProjection, FeatureSet
 from src.features.cross_sectional_artifact import CROSS_SECTIONAL_ARTIFACT_NAME
 from src.models import ModelFamily
 from src.targets import (
@@ -160,6 +160,20 @@ class _FeatureReader:
         return self.value
 
 
+class _ProjectingFeatureReader(_FeatureReader):
+    def __init__(self, value: FeatureSet) -> None:
+        super().__init__(value)
+        self.projections: list[FeatureProjection] = []
+
+    def read_projected(self, request: FeatureProjection) -> pd.DataFrame:
+        self.references.append(request.reference)
+        self.projections.append(request)
+        columns = request.columns or tuple(self.value.feature_columns)
+        return self.value.dataframe.loc[
+            :, [DATE_COLUMN, SYMBOL_COLUMN, *columns]
+        ].copy(deep=True)
+
+
 class _TargetReader:
     def __init__(self, value) -> None:
         self.value = value
@@ -233,6 +247,35 @@ def test_build_all_reads_explicit_artifacts_once_and_materializes_frozen_columns
     assert "sample_weight" in classifier_frame
     classifier_frame.loc[:, "FeatureA"] = -999.0
     assert not result.for_key(classifier).X["FeatureA"].eq(-999.0).any()
+
+
+def test_build_all_projects_only_union_of_frozen_production_features() -> None:
+    fixture = _fixture()
+    config, features, targets, feature_reference, target_reference, refit_key = fixture
+    quantile = _key(config, ModelFamily.QUANTILE)
+    classifier = _key(config, ModelFamily.CLASSIFICATION)
+    reader = _ProjectingFeatureReader(features)
+    builder = ProductionRefitObservationBuilder(
+        config,
+        feature_reader=reader,
+        target_reader=_TargetReader(targets),
+    )
+
+    result = builder.build_all(
+        refit_key=refit_key,
+        feature_schemas=(
+            _schema(quantile, ("FeatureB", "FeatureA")),
+            _schema(classifier, ("FeatureA",)),
+        ),
+        feature_reference=feature_reference,
+        target_reference=target_reference,
+    )
+
+    assert len(result.observations) == 2
+    assert reader.references == [feature_reference]
+    assert len(reader.projections) == 1
+    assert reader.projections[0].columns == ("FeatureA", "FeatureB")
+    assert "UnusedFeature" not in reader.projections[0].columns
 
 
 def test_as_of_filter_excludes_future_signals_and_labels_not_yet_known() -> None:
@@ -320,6 +363,14 @@ def test_request_rejects_implicit_or_disconnected_lineage() -> None:
             feature_schemas=(schema,),
             feature_reference=feature_reference,
             target_reference=wrong_target,
+        )
+    wrong_target_schema = replace(target_reference, schema_version="2")
+    with pytest.raises(ValueError, match="configured target schema"):
+        builder.build_all(
+            refit_key=refit_key,
+            feature_schemas=(schema,),
+            feature_reference=feature_reference,
+            target_reference=wrong_target_schema,
         )
     wrong_refit = replace(refit_key, configuration_fingerprint="f" * 64)
     with pytest.raises(ValueError, match="configuration fingerprint"):

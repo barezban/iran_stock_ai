@@ -23,9 +23,21 @@ explicit fold datasets -> validate/route -> temporal search -> family training
                        -> UnifiedModelTrainingRun
 ```
 
-Required coverage is three joint quantile models, two calibrated classifiers,
-and one ranker per horizon/fold. Inputs retain dataset and feature-selection
+Coverage is target-schema-driven. Schema v1 requires three joint quantile
+models, two calibrated classifiers, and one ranker per horizon/fold. Explicit
+schema v2 requires four joint quantile models, two calibrated classifiers, and
+one ranker. Schema v3 requires two joint quantile models
+(`Target_MaxReturn` and `Target_MaxAdverseExcursion`), two calibrated
+classifiers, and one ranker. Inputs retain dataset and feature-selection
 lineage; outputs are lightweight model/prediction references and reports.
+
+The frozen [target schema v2 contract](../../docs/target_schema_v2.md) expands
+coverage to four joint quantile models by treating
+`Target_PrePeakDrawdown` and `Target_MaxAdverseExcursion` as separate required
+routes. Generic offline routing supports all three schema versions; the target
+artifact's pinned configuration selects which complete route set is valid. V3
+removes pre-peak drawdown and time-to-peak routes rather than emitting
+placeholder models for them.
 
 ## Public API
 

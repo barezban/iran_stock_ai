@@ -122,6 +122,29 @@ def test_configuration_controls_threshold_names_and_formula() -> None:
     assert "Target_Relevance" in target_set.dataframe
 
 
+def test_schema_v2_generator_uses_mae_for_the_downside_classifier() -> None:
+    frame = _frame()
+    frame.loc[pd.Timestamp("2024-01-04"), LOW] = 70.0
+    config = TargetConfig(horizons=(3,), schema_version="2")
+    generator = TargetGenerator(config)
+
+    result = generator.generate_with_report(frame, symbol="TEST")
+    target_set = result.target_set
+    first = target_set.dataframe.iloc[0]
+
+    assert target_set.schema.dataset_columns == tuple(target_set.dataframe.columns)
+    assert first["Target_PrePeakDrawdown"] == pytest.approx(0.05)
+    assert first["Target_MaxAdverseExcursion"] == pytest.approx(0.30)
+    assert first["Target_MaxAdverseExcursionAtMost5Pct"] == 0
+    assert "Target_MaxDrawdown" not in target_set.dataframe
+    assert "Target_DrawdownAtMost5Pct" not in target_set.dataframe
+    assert result.report.schema_version == "2"
+    assert result.report.stages[1].columns_added == (
+        "Target_ReturnAtLeast10Pct",
+        "Target_MaxAdverseExcursionAtMost5Pct",
+    )
+
+
 def test_generation_is_deterministic() -> None:
     generator = TargetGenerator(TargetConfig(horizons=(2, 3)))
 

@@ -6,8 +6,10 @@ import pandas as pd
 import pytest
 
 from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
     TARGET_MAX_DRAWDOWN,
     TARGET_MAX_RETURN,
+    TARGET_PRE_PEAK_DRAWDOWN,
     TARGET_RELEVANCE,
     TARGET_TIME_TO_PEAK,
 )
@@ -41,8 +43,12 @@ def _artifact(stage: ArtifactStage, digit: str) -> ArtifactReference:
     )
 
 
-def _fixture():
-    config = DailyInferenceConfig(horizons=(5,), risk_score_epsilon=0.01)
+def _fixture(target_schema_version: str = "1"):
+    config = DailyInferenceConfig(
+        horizons=(5,),
+        risk_score_epsilon=0.01,
+        target_schema_version=target_schema_version,
+    )
     keys = config.expected_model_keys()
     models = {}
     schemas = {}
@@ -107,6 +113,16 @@ def _fixture():
     corrected = {
         TARGET_MAX_RETURN: ([0.30, 0.01], [0.40, 0.02], [0.70, 0.05]),
         TARGET_MAX_DRAWDOWN: ([0.01, 0.02], [0.03, 0.04], [0.05, 0.06]),
+        TARGET_PRE_PEAK_DRAWDOWN: (
+            [0.01, 0.02],
+            [0.03, 0.04],
+            [0.05, 0.06],
+        ),
+        TARGET_MAX_ADVERSE_EXCURSION: (
+            [0.08, 0.09],
+            [0.12, 0.13],
+            [0.18, 0.19],
+        ),
         TARGET_TIME_TO_PEAK: ([1.0, 2.0], [3.0, 4.0], [5.0, 6.0]),
     }
     for key in keys:
@@ -245,6 +261,34 @@ def test_forecast_assembly_is_wide_complete_and_uses_corrected_mr_quantiles() ->
     assert set(result.dataframe["MaximumReturnFeatureSchemaFingerprint"]) == {
         bundle.schemas[return_key].data_fingerprint
     }
+
+
+def test_schema_v2_forecast_assembly_preserves_both_downside_routes() -> None:
+    config, _, lineage, quantiles, classifiers, ranking = _fixture("2")
+
+    result = DailyForecastAssembler(config).assemble(
+        quantiles=quantiles,
+        classifiers=classifiers,
+        ranking=ranking,
+        lineage=lineage,
+    )
+
+    frame = result.dataframe.set_index("Symbol")
+    assert tuple(result.dataframe.columns) == config.output.columns
+    assert frame.loc["AAA", "PrePeakDrawdownQ50"] == pytest.approx(0.03)
+    assert frame.loc["AAA", "MaximumAdverseExcursionQ50"] == pytest.approx(0.12)
+    assert (
+        frame.loc[
+            "AAA",
+            "MaxAdverseExcursionAtMost5PctCalibratedProbability",
+        ]
+        == pytest.approx(0.30)
+    )
+    assert "PrePeakDrawdownModelArtifactId" in frame.columns
+    assert "MaximumAdverseExcursionModelArtifactId" in frame.columns
+    assert "MaxAdverseExcursionClassifierModelArtifactId" in frame.columns
+    assert "MaximumDrawdownQ50" not in frame.columns
+    assert "DrawdownAtMost5PctRawProbability" not in frame.columns
 
 
 def test_forecast_assembly_rejects_missing_model_rows() -> None:

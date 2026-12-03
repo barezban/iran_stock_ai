@@ -37,6 +37,7 @@ from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.evaluation import AcceptanceStatus
 
+from .acceptance import BacktestAcceptanceResult
 from .contracts import (
     BACKTEST_ARTIFACT_SCHEMA_VERSION,
     BACKTEST_PAYLOAD_NAMES,
@@ -78,6 +79,8 @@ ORDER_COLUMNS = (
     "PriceColumn",
     "TimeToLiveSessions",
     "Currency",
+    "ExecutionEvent",
+    "PinnedReferencePrice",
     "SourceFingerprint",
     "OrderFingerprint",
 )
@@ -88,6 +91,7 @@ FILL_COLUMNS = (
     "CohortId",
     "Kind",
     "Side",
+    "ExecutionEvent",
     "ExecutionDate",
     "Quantity",
     "ReferencePrice",
@@ -246,6 +250,7 @@ class BacktestArtifactPayloads:
             "execution",
             "capacity",
             "execution_reasons",
+            "acceptance",
             "lineage",
         }:
             raise ArtifactContractError("metrics payload has an invalid schema.")
@@ -269,6 +274,7 @@ class BacktestArtifactPayloads:
         cls,
         simulation: PortfolioSimulationResult,
         analytics: BacktestAnalyticsResult,
+        acceptance: BacktestAcceptanceResult | None = None,
     ) -> BacktestArtifactPayloads:
         """Materialize the canonical publication payloads from engine outputs."""
         if not isinstance(simulation, PortfolioSimulationResult):
@@ -286,7 +292,7 @@ class BacktestArtifactPayloads:
             trades=analytics.metrics.trade_records,
             positions=_positions_frame(simulation),
             exposures=_exposures_frame(simulation),
-            metrics=_metrics_payload(analytics),
+            metrics=_metrics_payload(analytics, acceptance),
             diagnostics=_diagnostics_payload(analytics),
         )
 
@@ -376,6 +382,7 @@ class BacktestArtifactWriter:
         analytics: BacktestAnalyticsResult,
         *,
         code_version: str,
+        acceptance: BacktestAcceptanceResult | None = None,
     ) -> BacktestRunReference:
         """Assemble, publish, and return only the lightweight run reference."""
         if not isinstance(inputs, BacktestInputBundle):
@@ -384,6 +391,11 @@ class BacktestArtifactWriter:
             raise TypeError("simulation must be PortfolioSimulationResult.")
         if not isinstance(analytics, BacktestAnalyticsResult):
             raise TypeError("analytics must be BacktestAnalyticsResult.")
+        if acceptance is not None and not isinstance(
+            acceptance,
+            BacktestAcceptanceResult,
+        ):
+            raise TypeError("acceptance must be BacktestAcceptanceResult.")
         if inputs.key != simulation.key or inputs.key != analytics.key:
             raise ArtifactContractError(
                 "Backtest inputs, simulation and analytics keys differ."
@@ -403,7 +415,17 @@ class BacktestArtifactWriter:
             raise ArtifactContractError(
                 "Backtest inputs, simulation and analytics lineage differ."
             )
-        payloads = BacktestArtifactPayloads.from_results(simulation, analytics)
+        if acceptance is not None and (
+            acceptance.key != inputs.key
+            or acceptance.analytics_fingerprint != analytics.data_fingerprint
+            or acceptance.simulation_fingerprint != simulation.data_fingerprint
+        ):
+            raise ArtifactContractError("Backtest acceptance lineage differs.")
+        payloads = BacktestArtifactPayloads.from_results(
+            simulation,
+            analytics,
+            acceptance,
+        )
         run = create_backtest_run(inputs, payloads)
         return self.write(run, payloads, code_version=code_version).reference
 
@@ -834,6 +856,8 @@ def _orders_frame(simulation: PortfolioSimulationResult) -> pd.DataFrame:
             "PriceColumn": value.price_column,
             "TimeToLiveSessions": value.time_to_live_sessions,
             "Currency": value.currency,
+            "ExecutionEvent": value.execution_event.value,
+            "PinnedReferencePrice": value.reference_price,
             "SourceFingerprint": value.source_fingerprint,
             "OrderFingerprint": value.data_fingerprint,
         }
@@ -854,6 +878,7 @@ def _fills_frame(simulation: PortfolioSimulationResult) -> pd.DataFrame:
                 "CohortId": value.order.cohort_id,
                 "Kind": value.order.kind.value,
                 "Side": value.order.side.value,
+                "ExecutionEvent": cost.request.execution_event.value,
                 "ExecutionDate": value.execution_date,
                 "Quantity": value.quantity,
                 "ReferencePrice": value.reference_price,
@@ -929,7 +954,10 @@ def _exposures_frame(simulation: PortfolioSimulationResult) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=EXPOSURE_COLUMNS)
 
 
-def _metrics_payload(analytics: BacktestAnalyticsResult) -> dict[str, object]:
+def _metrics_payload(
+    analytics: BacktestAnalyticsResult,
+    acceptance: BacktestAcceptanceResult | None = None,
+) -> dict[str, object]:
     metrics = analytics.metrics
     return {
         "portfolio": _contract_payload(metrics.portfolio),
@@ -938,6 +966,26 @@ def _metrics_payload(analytics: BacktestAnalyticsResult) -> dict[str, object]:
         "capacity": _contract_payload(metrics.capacity),
         "execution_reasons": cast(
             list[object], _json_value(metrics.execution_reasons.to_dict("records"))
+        ),
+        "acceptance": (
+            {
+                "status": "not_evaluated",
+                "rules": [],
+                "data_fingerprint": None,
+            }
+            if acceptance is None
+            else {
+                "status": acceptance.status.value,
+                "rules": [
+                    _contract_payload(value) for value in acceptance.rules
+                ],
+                "configuration_fingerprint": (
+                    acceptance.configuration_fingerprint
+                ),
+                "analytics_fingerprint": acceptance.analytics_fingerprint,
+                "simulation_fingerprint": acceptance.simulation_fingerprint,
+                "data_fingerprint": acceptance.data_fingerprint,
+            }
         ),
         "lineage": {
             "simulation_fingerprint": metrics.simulation_fingerprint,

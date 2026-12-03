@@ -414,6 +414,9 @@ class ProductionCandidateAcceptanceGate:
             loaded = self.backtest_reader.read(reference)
             portfolio = self._mapping(loaded.payloads.metrics.get("portfolio"))
             trades = self._mapping(loaded.payloads.metrics.get("trades"))
+            recorded_acceptance = self._mapping(
+                loaded.payloads.metrics.get("acceptance")
+            )
             values = {
                 "sessions": loaded.run.sessions,
                 "closed_trades": self._integer(trades.get("closed_trades")),
@@ -422,6 +425,9 @@ class ProductionCandidateAcceptanceGate:
                 "sharpe_ratio": self._optional_number(portfolio.get("sharpe_ratio")),
                 "information_ratio": self._optional_number(
                     portfolio.get("information_ratio")
+                ),
+                "recorded_acceptance_status": str(
+                    recorded_acceptance.get("status")
                 ),
             }
             evidence.append(
@@ -434,6 +440,10 @@ class ProductionCandidateAcceptanceGate:
             )
             if loaded.run.inputs.evaluation_reference != bundle.evaluation_reference:
                 failures.append(f"h{reference.key.horizon}: evaluation lineage differs")
+            if values["recorded_acceptance_status"] != "pass":
+                failures.append(
+                    f"h{reference.key.horizon}: recorded backtest gate is not pass"
+                )
             if (
                 policy.require_test_partition
                 and reference.key.partition.value != "test"

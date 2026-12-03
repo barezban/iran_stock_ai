@@ -150,6 +150,7 @@ class PortfolioArtifactWriter:
                     "order_intents": order_intents.data_fingerprint,
                 }
             )
+            assert self.config.output is not None
             manifest = ArtifactManifest.create(
                 stage=ArtifactStage.PREDICTIONS,
                 name=f"daily_portfolio:{date_label}",
@@ -189,6 +190,7 @@ class PortfolioArtifactWriter:
                     "requested_position_count": (
                         lineage.requested_position_count
                     ),
+                    "target_schema_version": lineage.target_schema_version,
                     "portfolio_configuration_fingerprint": (
                         lineage.configuration_fingerprint
                     ),
@@ -294,6 +296,7 @@ class PortfolioArtifactWriter:
             != self.config.configuration_fingerprint
             or lineage.output_schema_fingerprint
             != self.config.output_schema_fingerprint
+            or lineage.target_schema_version != self.config.target_schema_version
         ):
             raise ArtifactContractError(
                 "Portfolio publication configuration differs from decision lineage."
@@ -335,11 +338,20 @@ class PortfolioArtifactReader:
             PORTFOLIO_DECISION_PAYLOAD,
             PORTFOLIO_ORDER_INTENT_PAYLOAD,
         }
+        target_schema_version = str(
+            manifest.attributes.get("target_schema_version", "1")
+        )
+        if target_schema_version not in {"1", "2", "3"}:
+            raise ArtifactContractError(
+                "Portfolio generation has an unsupported target schema."
+            )
         if (
             manifest.attributes.get("artifact_kind")
             != "daily_portfolio_generation"
             or manifest.storage_format != "joblib"
             or manifest.format_version != PORTFOLIO_ARTIFACT_FORMAT_VERSION
+            or manifest.schema_version
+            != {"1": "1", "2": "2", "3": "3"}[target_schema_version]
             or {value.relative_path for value in manifest.partitions}
             != expected_partitions
         ):
@@ -416,6 +428,11 @@ class PortfolioArtifactReader:
         manifest: ArtifactManifest,
     ) -> None:
         lineage = optimization.lineage
+        lineage_target_schema_version = getattr(
+            lineage,
+            "target_schema_version",
+            "1",
+        )
         expected: dict[str, object] = {
             "selected_trading_date": lineage.trading_date.date().isoformat(),
             "prediction_artifact_id": lineage.prediction_reference.artifact_id,
@@ -438,6 +455,12 @@ class PortfolioArtifactReader:
         if any(manifest.attributes.get(name) != value for name, value in expected.items()):
             raise ArtifactContractError(
                 "Portfolio manifest lineage differs from its decision payload."
+            )
+        if str(manifest.attributes.get("target_schema_version", "1")) != (
+            lineage_target_schema_version
+        ):
+            raise ArtifactContractError(
+                "Portfolio manifest target schema differs from its decision payload."
             )
         if (
             manifest.configuration_fingerprint

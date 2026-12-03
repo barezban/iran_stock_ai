@@ -119,6 +119,7 @@ def _input(
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
         requested_position_count=request.position_count,
+        target_schema_version=config.target_schema_version,
     )
     return ValidatedPortfolioPredictionInput(
         request=request,
@@ -249,4 +250,35 @@ def test_rejects_metrics_not_derived_from_corrected_quantiles() -> None:
     frame.loc[0, "ExpectedReturn"] = 0.50
 
     with pytest.raises(ArtifactContractError, match="corrected maximum-return"):
+        StageBCandidateSelector(config).select(_input(frame, config))
+
+
+def test_schema_v2_uses_mae_safety_classifier_and_both_downside_forecasts() -> None:
+    config = PortfolioConfig(target_schema_version="2")
+    frame = _frame().rename(
+        columns={
+            name: name.replace("MaximumDrawdown", "PrePeakDrawdown")
+            for name in _frame().columns
+            if name.startswith("MaximumDrawdown")
+        }
+    ).rename(
+        columns={
+            "DrawdownAtMost5PctCalibratedProbability": (
+                "MaxAdverseExcursionAtMost5PctCalibratedProbability"
+            )
+        }
+    )
+    frame["MaximumAdverseExcursionQ10"] = 0.02
+    frame["MaximumAdverseExcursionQ50"] = 0.05
+    frame["MaximumAdverseExcursionQ90"] = 0.08
+
+    result = StageBCandidateSelector(config).select(_input(frame, config))
+
+    assert result.candidates
+    assert {
+        value.downside_safety_target for value in result.candidates
+    } == {"Target_MaxAdverseExcursionAtMost5Pct"}
+
+    frame.loc[0, "MaximumAdverseExcursionQ10"] = 0.10
+    with pytest.raises(ArtifactContractError, match="MaximumAdverseExcursion"):
         StageBCandidateSelector(config).select(_input(frame, config))

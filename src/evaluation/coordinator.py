@@ -339,13 +339,20 @@ class ModelEvaluationCoordinator:
             self.baseline_evaluator.evaluate(value, datasets[value.key.model_key])
             for value in tracked(context.fold_observations, "baseline comparisons")
         )
-        if any(
-            not isinstance(value, BaselineEvaluationResult) for value in results
-        ) or {value.predictions.key for value in results} != {
-            value.key for value in context.fold_observations
-        }:
+        result_keys = tuple(
+            value.predictions.key
+            for value in results
+            if isinstance(value, BaselineEvaluationResult)
+        )
+        if (
+            len(result_keys) != len(results)
+            or len(result_keys) != len(set(result_keys))
+            or set(result_keys)
+            != {value.key for value in context.fold_observations}
+        ):
             raise ArtifactContractError(
-                "Baseline results do not cover every successful fold observation."
+                "Baseline results must cover every successful fold observation "
+                "exactly once."
             )
         return tuple(sorted(results, key=lambda value: value.predictions.key))
 

@@ -96,6 +96,14 @@ VOLUME = "Volume"
 
 TARGET_MAX_RETURN = "Target_MaxReturn"
 
+# Canonical schema-v2 downside targets. They become active target-table columns
+# only when the coordinated schema and generator migration is implemented.
+TARGET_PRE_PEAK_DRAWDOWN = "Target_PrePeakDrawdown"
+
+TARGET_MAX_ADVERSE_EXCURSION = "Target_MaxAdverseExcursion"
+
+# Temporary schema-v1 compatibility constant. Active v1 consumers still import
+# this name; remove it after every target-schema consumer has migrated.
 TARGET_MAX_DRAWDOWN = "Target_MaxDrawdown"
 
 TARGET_TIME_TO_PEAK = "Target_TimeToPeak"

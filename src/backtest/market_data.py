@@ -46,6 +46,7 @@ UPPER_PRICE_LIMIT = "UpperPriceLimit"
 IS_PRICE_ADJUSTED = "IsPriceAdjusted"
 HAS_CORPORATE_ACTION = "HasCorporateAction"
 SECTOR = "Sector"
+UNAVAILABLE_SECTOR = "UNAVAILABLE"
 MARKET_PRICE_COLUMNS = (OPEN, HIGH, LOW, CLOSE, FINAL)
 MARKET_ACTIVITY_COLUMNS = (VOLUME, VALUE)
 MARKET_LIMIT_COLUMNS = (LOWER_PRICE_LIMIT, UPPER_PRICE_LIMIT)
@@ -272,6 +273,70 @@ class BacktestMarketPanel:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class BacktestMarketLookup:
+    """Pre-indexed read-only views used by the chronological simulator.
+
+    Construct this once per simulation.  ``by_identity`` serves constant-time
+    ``(Date, Symbol)`` observations, while ``by_symbol`` avoids rebuilding and
+    filtering a symbol's complete history in exit-policy code.
+    """
+
+    panel: BacktestMarketPanel
+    by_identity: pd.DataFrame = field(init=False, repr=False)
+    by_symbol: Mapping[str, pd.DataFrame] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.panel, BacktestMarketPanel):
+            raise TypeError("panel must be BacktestMarketPanel.")
+        identity = self.panel.values.set_index(
+            [DATE_COLUMN, SYMBOL_COLUMN], drop=False
+        ).sort_index(kind="stable")
+        histories = {
+            str(symbol): group.set_index(DATE_COLUMN, drop=False).sort_index(
+                kind="stable"
+            )
+            for symbol, group in self.panel.values.groupby(
+                SYMBOL_COLUMN, sort=False, observed=True
+            )
+        }
+        if tuple(sorted(histories)) != tuple(self.panel.source_references):
+            raise DataValidationError("Market lookup does not cover the full universe.")
+        object.__setattr__(self, "by_identity", identity)
+        object.__setattr__(self, "by_symbol", MappingProxyType(histories))
+
+    def row(self, date: pd.Timestamp | str, symbol: str) -> pd.Series:
+        """Return one uniquely indexed market observation."""
+        key = (pd.Timestamp(date).normalize(), symbol)
+        try:
+            row = self.by_identity.loc[key]
+        except KeyError as exc:
+            raise DataValidationError(
+                f"Market observation is missing for {key[0].date()}/{symbol}."
+            ) from exc
+        if not isinstance(row, pd.Series):
+            raise DataValidationError("Market observation identity is not unique.")
+        return row
+
+    def history(
+        self,
+        symbol: str,
+        *,
+        start: pd.Timestamp | str | None = None,
+        end: pd.Timestamp | str | None = None,
+    ) -> pd.DataFrame:
+        """Return the already indexed history slice for one symbol."""
+        try:
+            values = self.by_symbol[symbol]
+        except KeyError as exc:
+            raise DataValidationError(f"Unknown market symbol {symbol!r}.") from exc
+        if start is None and end is None:
+            return values
+        lower = values.index.min() if start is None else pd.Timestamp(start).normalize()
+        upper = values.index.max() if end is None else pd.Timestamp(end).normalize()
+        return values.loc[lower:upper]
+
+
 class BacktestMarketDataReader:
     """Read every explicit processed artifact and construct a full market panel."""
 
@@ -367,9 +432,22 @@ class BacktestMarketDataReader:
         frame.attrs = {}
         missing = [column for column in MARKET_SOURCE_COLUMNS if column not in frame]
         if missing:
-            raise DataValidationError(
-                f"Processed market data for {symbol!r} lacks execution fields: {missing}."
-            )
+            if self.config.constraints.execution_metadata_policy == "require_explicit":
+                raise DataValidationError(
+                    f"Processed market data for {symbol!r} lacks execution fields: {missing}."
+                )
+            execution_columns = {
+                *MARKET_STATUS_COLUMNS,
+                *MARKET_LIMIT_COLUMNS,
+                SECTOR,
+            }
+            present = execution_columns.intersection(frame.columns)
+            if present:
+                raise DataValidationError(
+                    f"Processed market data for {symbol!r} contains partial execution "
+                    f"metadata and cannot use observed_ohlcv_proxy: {sorted(present)}."
+                )
+            frame = self._derive_observed_ohlcv_proxy(frame)
         dates = frame[DATE_COLUMN]
         if (
             not pd.api.types.is_datetime64_any_dtype(dates.dtype)
@@ -462,6 +540,30 @@ class BacktestMarketDataReader:
                 f"Sector values for {symbol!r} must be explicit and non-blank."
             )
         frame[SECTOR] = sectors.str.strip()
+        return frame
+
+    @staticmethod
+    def _derive_observed_ohlcv_proxy(frame: pd.DataFrame) -> pd.DataFrame:
+        """Derive explicit, auditable research proxies from observed daily bars.
+
+        These values are not substitutes for exchange status, regulatory price
+        limits, corporate-action records, or sector reference data. The
+        acceptance gate remains inconclusive whenever this policy is active.
+        """
+        required = (*MARKET_PRICE_COLUMNS, *MARKET_ACTIVITY_COLUMNS)
+        missing = [column for column in required if column not in frame]
+        if missing:
+            raise DataValidationError(
+                f"OHLCV proxy derivation lacks required fields: {missing}."
+            )
+        activity = frame[VOLUME].gt(0.0) & frame[VALUE].gt(0.0)
+        frame[IS_TRADABLE] = activity.astype(bool)
+        frame[IS_SUSPENDED] = (~activity).astype(bool)
+        frame[IS_PRICE_ADJUSTED] = False
+        frame[HAS_CORPORATE_ACTION] = False
+        frame[LOWER_PRICE_LIMIT] = frame.loc[:, MARKET_PRICE_COLUMNS].min(axis=1)
+        frame[UPPER_PRICE_LIMIT] = frame.loc[:, MARKET_PRICE_COLUMNS].max(axis=1)
+        frame[SECTOR] = UNAVAILABLE_SECTOR
         return frame
 
     def _align(
@@ -616,6 +718,7 @@ __all__ = [
     "SECTOR",
     "SESSION_NUMBER",
     "UPPER_PRICE_LIMIT",
+    "UNAVAILABLE_SECTOR",
     "BacktestMarketDataReader",
     "BacktestMarketPanel",
     "MarketDataReport",

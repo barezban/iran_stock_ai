@@ -13,12 +13,6 @@ from typing import TYPE_CHECKING
 import joblib
 import pandas as pd
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_RELEVANCE,
-    TARGET_TIME_TO_PEAK,
-)
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import (
     ArtifactColumn,
@@ -30,13 +24,7 @@ from src.core.artifacts import (
 )
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
-from src.models.contracts import ModelFamily
-
-from .configuration import (
-    DRAWDOWN_CLASSIFICATION_TARGET,
-    RETURN_CLASSIFICATION_TARGET,
-    DailyInferenceConfig,
-)
+from .configuration import DailyInferenceConfig
 from .contracts import DailyDecisionResult
 from .forecast_assembly import ForecastAssemblyBatch
 
@@ -45,6 +33,15 @@ if TYPE_CHECKING:
 
 
 DAILY_INFERENCE_SCHEMA_VERSION = "2"
+SCHEMA_V2_DAILY_INFERENCE_SCHEMA_VERSION = "3"
+SCHEMA_V3_DAILY_INFERENCE_SCHEMA_VERSION = "4"
+SUPPORTED_DAILY_INFERENCE_SCHEMA_VERSIONS = frozenset(
+    {
+        DAILY_INFERENCE_SCHEMA_VERSION,
+        SCHEMA_V2_DAILY_INFERENCE_SCHEMA_VERSION,
+        SCHEMA_V3_DAILY_INFERENCE_SCHEMA_VERSION,
+    }
+)
 DAILY_INFERENCE_FORMAT_VERSION = "1"
 DAILY_PREDICTION_PAYLOAD = "predictions.joblib"
 DAILY_DECISION_PAYLOAD = "decisions.joblib"
@@ -513,7 +510,7 @@ class DailyPredictionArtifactWriter:
                 "Champion model and schema lineage is incomplete."
             )
         for key in expected_keys:
-            model_column, schema_column = _lineage_columns(key)
+            model_column, schema_column = _lineage_columns(key, self.config)
             rows = frame["Horizon"] == key.horizon
             if set(frame.loc[rows, model_column].astype(str)) != {
                 references[key].reference.artifact_id
@@ -563,7 +560,7 @@ class DailyDecisionArtifactWriter:
             trading_date=date,
             name=f"daily_champion_decisions:{date.date().isoformat()}",
             payload_name=DAILY_DECISION_PAYLOAD,
-            schema_version=DAILY_INFERENCE_SCHEMA_VERSION,
+            schema_version=prediction.manifest.schema_version,
             configuration_fingerprint=prediction.manifest.configuration_fingerprint,
             code_version=code_version,
             sources=_unique_sources(
@@ -637,7 +634,7 @@ class DailyPredictionArtifactReader:
         )
         if (
             kind not in {"daily_champion_predictions", "daily_champion_decisions"}
-            or manifest.schema_version != DAILY_INFERENCE_SCHEMA_VERSION
+            or manifest.schema_version not in SUPPORTED_DAILY_INFERENCE_SCHEMA_VERSIONS
             or manifest.format_version != DAILY_INFERENCE_FORMAT_VERSION
             or manifest.storage_format != "joblib"
             or {value.relative_path for value in manifest.partitions} != {payload_name}
@@ -693,25 +690,13 @@ class DailyPredictionArtifactReader:
         return LoadedDailyArtifact(reference, frame, manifest)
 
 
-def _lineage_columns(key: object) -> tuple[str, str]:
-    if key.family is ModelFamily.QUANTILE:
-        prefixes = {
-            TARGET_MAX_RETURN: "MaximumReturn",
-            TARGET_MAX_DRAWDOWN: "MaximumDrawdown",
-            TARGET_TIME_TO_PEAK: "TimeToPeak",
-        }
-    elif key.family is ModelFamily.CLASSIFICATION:
-        prefixes = {
-            RETURN_CLASSIFICATION_TARGET: "ReturnClassifier",
-            DRAWDOWN_CLASSIFICATION_TARGET: "DrawdownClassifier",
-        }
-    elif key.family is ModelFamily.RANKING:
-        prefixes = {TARGET_RELEVANCE: "Ranking"}
-    else:
-        prefixes = {}
+def _lineage_columns(
+    key: object,
+    config: DailyInferenceConfig,
+) -> tuple[str, str]:
     try:
-        prefix = prefixes[key.target_name]
-    except (AttributeError, KeyError) as error:
+        prefix = config.lineage_prefix(key)
+    except (AttributeError, TypeError, ValueError) as error:
         raise ArtifactContractError(
             "Unsupported production model lineage key."
         ) from error
@@ -741,6 +726,9 @@ __all__ = [
     "DAILY_DECISION_PAYLOAD",
     "DAILY_INFERENCE_FORMAT_VERSION",
     "DAILY_INFERENCE_SCHEMA_VERSION",
+    "SCHEMA_V2_DAILY_INFERENCE_SCHEMA_VERSION",
+    "SCHEMA_V3_DAILY_INFERENCE_SCHEMA_VERSION",
+    "SUPPORTED_DAILY_INFERENCE_SCHEMA_VERSIONS",
     "DAILY_PREDICTION_PAYLOAD",
     "DailyDecisionArtifactWriter",
     "DailyPredictionArtifactReader",

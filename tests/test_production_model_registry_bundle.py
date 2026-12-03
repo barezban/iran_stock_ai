@@ -105,8 +105,20 @@ class _AcceptSources:
         self.calls += 1
 
 
-def _bundle(*, horizons: tuple[int, ...] = (5, 10)) -> ProductionModelBundle:
-    config = ProductionRefitConfig.from_target_config(TargetConfig(horizons=horizons))
+def _bundle(
+    *,
+    horizons: tuple[int, ...] = (5, 10),
+    target_schema_version: str = "1",
+) -> ProductionModelBundle:
+    config = ProductionRefitConfig.from_target_config(
+        TargetConfig(
+            horizons=horizons,
+            schema_version=target_schema_version,
+            relevance_formula_version=(
+                "3" if target_schema_version == "3" else "2"
+            ),
+        )
+    )
     configuration = configuration_fingerprint(config)
     feature = _artifact(
         ArtifactStage.FEATURES,
@@ -119,7 +131,7 @@ def _bundle(*, horizons: tuple[int, ...] = (5, 10)) -> ProductionModelBundle:
         dataset_name="canonical-targets",
         manifest_path=f"targets/canonical-targets/{target_digest}/manifest.json",
         manifest_sha256=_digest(12),
-        schema_version="1",
+        schema_version=target_schema_version,
         data_fingerprint=_digest(13),
     )
     refit = ProductionRefitKey(
@@ -241,6 +253,69 @@ def test_bundle_requires_exact_six_model_coverage_per_horizon() -> None:
         ModelBundleKey(
             bundle.key.refit_key,
             bundle.key.required_model_keys[:-1],
+        )
+
+
+def test_schema_v2_bundle_requires_exact_seven_model_coverage_per_horizon() -> None:
+    bundle = _bundle(target_schema_version="2")
+
+    assert bundle.coverage.complete
+    assert bundle.key.target_schema_version == "2"
+    assert bundle.target_reference.schema_version == "2"
+    assert len(bundle.model_references) == 14
+    assert all(
+        sum(reference.key.horizon == horizon for reference in bundle.model_references)
+        == 7
+        for horizon in bundle.key.horizons
+    )
+    with pytest.raises(ValueError, match="canonical target-schema coverage"):
+        ModelBundleKey(
+            bundle.key.refit_key,
+            tuple(
+                key
+                for key in bundle.key.required_model_keys
+                if "MaxAdverseExcursion" not in key.target_name
+            ),
+        )
+
+
+def test_schema_v3_bundle_requires_exact_five_model_coverage_per_horizon() -> None:
+    bundle = _bundle(target_schema_version="3")
+
+    assert bundle.coverage.complete
+    assert bundle.key.target_schema_version == "3"
+    assert bundle.target_reference.schema_version == "3"
+    assert len(bundle.model_references) == 10
+    assert all(
+        sum(reference.key.horizon == horizon for reference in bundle.model_references)
+        == 5
+        for horizon in bundle.key.horizons
+    )
+    assert not any(
+        "PrePeakDrawdown" in reference.key.target_name
+        or "TimeToPeak" in reference.key.target_name
+        for reference in bundle.model_references
+    )
+
+
+def test_bundle_rejects_target_reference_schema_coverage_mismatch() -> None:
+    bundle = _bundle(target_schema_version="2", horizons=(5,))
+
+    with pytest.raises(ArtifactContractError, match="target-schema coverage"):
+        replace(
+            bundle,
+            target_reference=replace(bundle.target_reference, schema_version="1"),
+        )
+
+
+def test_bundle_key_rejects_mixed_target_schema_horizons() -> None:
+    legacy = _bundle(horizons=(5,))
+    schema_v2 = _bundle(horizons=(10,), target_schema_version="2")
+
+    with pytest.raises(ValueError, match="cannot mix target-schema versions"):
+        ModelBundleKey(
+            legacy.key.refit_key,
+            (*legacy.key.required_model_keys, *schema_v2.key.required_model_keys),
         )
 
 
@@ -535,6 +610,7 @@ class _AcceptanceBacktestReader:
                 "information_ratio": 0.4,
             },
             "trades": {"closed_trades": 25},
+            "acceptance": {"status": "pass"},
         }
         return SimpleNamespace(
             reference=reference,

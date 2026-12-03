@@ -16,7 +16,7 @@ from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
 from src.core.exceptions import DataValidationError
 from src.core.provenance import configuration_fingerprint
-from src.features import CrossSectionalArtifactReader, FeatureSet
+from src.features import CrossSectionalArtifactReader, FeatureProjection, FeatureSet
 from src.features.cross_sectional_artifact import CROSS_SECTIONAL_ARTIFACT_NAME
 from src.targets import (
     TARGET_RELEVANCE_GRADE,
@@ -43,6 +43,8 @@ _MINIMUM_LOG_WEIGHT = math.log(np.finfo(np.float64).tiny)
 
 class _CrossSectionalReader(Protocol):
     def read(self, reference: ArtifactReference | None = None) -> FeatureSet: ...
+
+    def read_projected(self, request: FeatureProjection) -> pd.DataFrame: ...
 
 
 class _TargetReader(Protocol):
@@ -485,7 +487,30 @@ class ProductionRefitObservationBuilder:
             feature_reference,
             target_reference,
         )
-        features = self.feature_reader.read(feature_reference)
+        requested = tuple(
+            dict.fromkeys(
+                name
+                for schema in schemas
+                for name in schema.feature_columns
+            )
+        )
+        projected_reader = getattr(self.feature_reader, "read_projected", None)
+        if callable(projected_reader):
+            # Production refitting needs only the union of the frozen schemas.
+            # Projecting at the Parquet scan avoids materializing the complete
+            # whole-market feature panel (which can contain thousands of columns).
+            projected = projected_reader(
+                FeatureProjection(feature_reference, columns=requested)
+            )
+            features = FeatureSet(projected)
+            features.add_feature_group(
+                "production_refit",
+                requested,
+                owner_name="FrozenProductionFeatureSchema",
+            )
+        else:
+            # Retain support for small in-memory readers used by callers and tests.
+            features = self.feature_reader.read(feature_reference)
         targets = self.target_reader.read_reference(target_reference)
         if targets.config != self.config.target:
             raise DataValidationError(
@@ -493,13 +518,13 @@ class ProductionRefitObservationBuilder:
             )
 
         available_features = tuple(features.feature_columns)
-        requested = {name for schema in schemas for name in schema.feature_columns}
-        missing = sorted(requested.difference(available_features))
+        requested_set = set(requested)
+        missing = sorted(requested_set.difference(available_features))
         if missing:
             raise DataValidationError(
                 f"Frozen production features are absent from the canonical artifact: {missing}."
             )
-        union = tuple(name for name in available_features if name in requested)
+        union = tuple(name for name in available_features if name in requested_set)
         horizons = tuple(sorted({schema.key.horizon for schema in schemas}))
         join_config = replace(
             DatasetBuilderConfig(),
@@ -555,9 +580,11 @@ class ProductionRefitObservationBuilder:
         if (
             not isinstance(target_reference, TargetDatasetReference)
             or target_reference.dataset_id != refit_key.target_dataset_id
+            or target_reference.schema_version != self.config.target.schema_version
         ):
             raise ValueError(
-                "An explicit matching canonical target reference is required."
+                "An explicit matching canonical target reference with the configured "
+                "target schema is required."
             )
         schemas = tuple(feature_schemas)
         if (

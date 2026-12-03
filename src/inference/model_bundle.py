@@ -147,8 +147,8 @@ class ChampionModelBundleLoader:
         """Compatibility alias for callers predating the explicit pin boundary."""
         return self.pin_champion()
 
-    @staticmethod
     def _validate_coverage(
+        self,
         champion: ResolvedChampion,
         expected: tuple[ProductionModelKey, ...],
     ) -> None:
@@ -156,9 +156,16 @@ class ChampionModelBundleLoader:
         observed_models = tuple(value.key for value in bundle.model_references)
         observed_schemas = tuple(value.key for value in bundle.feature_schemas)
         required = tuple(bundle.key.required_model_keys)
+        target_reference = getattr(bundle, "target_reference", None)
+        target_schema_version = getattr(
+            target_reference,
+            "schema_version",
+            self.config.target_schema_version,
+        )
         if (
             not champion.bundle.validation.valid
             or not champion.bundle.validation.coverage.complete
+            or target_schema_version != self.config.target_schema_version
             or required != expected
             or tuple(sorted(observed_models)) != expected
             or tuple(sorted(observed_schemas)) != expected
@@ -170,13 +177,17 @@ class ChampionModelBundleLoader:
             )
         for horizon in sorted({value.horizon for value in expected}):
             counts = Counter(key.family for key in expected if key.horizon == horizon)
-            if counts != {
-                ModelFamily.QUANTILE: 3,
-                ModelFamily.CLASSIFICATION: 2,
-                ModelFamily.RANKING: 1,
-            }:
+            configured = Counter(
+                key.family
+                for key in self.config.expected_model_keys()
+                if key.horizon == horizon
+            )
+            if counts != configured or sum(counts.values()) != (
+                self.config.expected_models_per_horizon
+            ):
                 raise ArtifactContractError(
-                    f"Champion horizon {horizon} does not contain exactly six required models."
+                    f"Champion horizon {horizon} does not contain the exact "
+                    f"schema-{self.config.target_schema_version} model coverage."
                 )
 
     @staticmethod

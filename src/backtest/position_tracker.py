@@ -451,7 +451,6 @@ class PortfolioLedgerSnapshot:
         )
         expected = {
             "reserved_cash": sum(value.amount for value in reservations),
-            "available_cash": values["cash"] - values["reserved_cash"],
             "market_value": sum(value.market_value for value in positions),
             "cost_basis": sum(value.cost_basis for value in positions),
             "unrealized_pnl": sum(value.unrealized_pnl for value in positions),
@@ -461,6 +460,13 @@ class PortfolioLedgerSnapshot:
         for name, expected_value in expected.items():
             if not _close(values[name], expected_value):
                 raise ValueError(f"{name} does not reconcile with ledger components.")
+        # Addition is stable when nearly all cash is reserved; reconstructing a
+        # tiny available balance by subtracting two large floats loses precision.
+        if not _close(
+            values["cash"],
+            values["reserved_cash"] + values["available_cash"],
+        ):
+            raise ValueError("available_cash does not reconcile with ledger components.")
         pnl_components = (
             values["realized_pnl"]
             + values["unrealized_pnl"]

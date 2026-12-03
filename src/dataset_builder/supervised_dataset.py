@@ -11,7 +11,6 @@ from typing import Mapping, Sequence
 
 import pandas as pd
 
-from config.constants import TARGET_RELEVANCE
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference
 from src.core.cache import fingerprint
@@ -536,16 +535,11 @@ class SupervisedWalkForwardDatasetBuilder:
                     raise DatasetBuildError(
                         f"Targets disagree on the fold for horizon={horizon}, fold={fold_id}."
                     )
-                classification = set(
-                    target_schema.for_horizon(horizon).classification
-                )
                 for value in fold_values:
-                    if value.target_name == TARGET_RELEVANCE:
-                        expected_task = "ranking"
-                    elif value.target_name in classification:
-                        expected_task = "classification"
-                    else:
-                        expected_task = "regression"
+                    expected_task = target_schema.prediction_task(
+                        horizon,
+                        value.target_name,
+                    )
                     if value.prediction_task != expected_task:
                         raise DatasetBuildError(
                             f"Selection task is invalid for {value.target_name!r}."

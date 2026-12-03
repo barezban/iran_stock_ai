@@ -8,6 +8,7 @@ import pytest
 
 from src.backtest import (
     BacktestConfig,
+    CashReservation,
     CorporateActionEvent,
     CorporateActionKind,
     ExecutionFill,
@@ -18,6 +19,7 @@ from src.backtest import (
     LedgerEventKind,
     PortfolioConfig,
     PortfolioLedger,
+    PortfolioLedgerSnapshot,
     PositionAccountingError,
     TransactionCostConfig,
     TransactionCostModel,
@@ -173,6 +175,34 @@ def test_cash_reservation_is_unavailable_but_remains_in_total_equity() -> None:
         LedgerEventKind.CASH_RESERVED,
         LedgerEventKind.CASH_RELEASED,
     ]
+
+
+def test_snapshot_reconciliation_avoids_large_float_subtraction() -> None:
+    cash = 999_999_999.584117
+    reserved = 999_999_999.5841169
+
+    snapshot = PortfolioLedgerSnapshot(
+        snapshot_date="2025-01-01",
+        currency="IRR",
+        initial_capital=cash,
+        cash=cash,
+        reserved_cash=reserved,
+        available_cash=1.34623e-8,
+        market_value=0.0,
+        cost_basis=0.0,
+        realized_pnl=0.0,
+        unrealized_pnl=0.0,
+        dividend_income=0.0,
+        equity=cash,
+        total_pnl=0.0,
+        positions=(),
+        reservations=(CashReservation(_digest("large-reservation"), reserved),),
+        event_count=1,
+        events_fingerprint=_digest("large-reservation-events"),
+        configuration_fingerprint=_digest("large-reservation-config"),
+    )
+
+    assert snapshot.available_cash == 1.34623e-8
 
 
 def test_entry_fill_consumes_reservation_and_capitalizes_all_entry_costs() -> None:

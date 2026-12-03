@@ -9,7 +9,10 @@ from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.run_manifest import RunOutput, RunStage
 
 if TYPE_CHECKING:
-    from .daily_preparation import DailyPreparationResult
+    from .daily_preparation import (
+        DailyPersistedCrossSectionalResult,
+        DailyPreparationResult,
+    )
     from .production import FoldModelTrainingResult
 
 
@@ -21,7 +24,11 @@ def artifact_outputs(
 
 
 def preparation_stages(
-    result: DailyPreparationResult | FoldModelTrainingResult,
+    result: (
+        DailyPreparationResult
+        | DailyPersistedCrossSectionalResult
+        | FoldModelTrainingResult
+    ),
 ) -> tuple[RunStage, ...]:
     """The shared raw-to-feature graph, including the nonpersistent input stage."""
     return (

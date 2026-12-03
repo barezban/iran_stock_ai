@@ -20,7 +20,7 @@ from src.core.ohlc_validation import (
 from src.core.stock_data import StockData
 
 from .configuration import TargetConfig
-from .schema import TargetNameSchema
+from .schema import TargetColumns, TargetColumnsV2, TargetColumnsV3, TargetNameSchema
 from .validation import TargetSetValidator
 
 
@@ -29,7 +29,7 @@ ForwardPathInput: TypeAlias = pd.DataFrame | StockData
 
 @dataclass(frozen=True, slots=True)
 class ForwardPathCalculator:
-    """Calculate MR, pre-peak DD, and TP without ambiguous row alignment.
+    """Calculate schema-versioned forward-path targets without ambiguous alignment.
 
     For decision row ``t``, entry occurs at ``t + entry_lag``. The forward
     path contains exactly ``horizon`` rows beginning with that entry candle.
@@ -71,15 +71,33 @@ class ForwardPathCalculator:
         """
         frame, normalized_symbol = self.resolve_input(data, symbol)
         dates = self.validate_input(frame)
+        v3 = isinstance(
+            self.schema.for_horizon(self.config.horizons[0]), TargetColumnsV3
+        )
 
         parts = []
         for index, horizon in enumerate(self.config.horizons):
-            phase("forward path: maximum return, pre-peak drawdown, time to peak",
-                  symbol=normalized_symbol, horizon=horizon, completed=index,
-                  total=len(self.config.horizons), unit="forward-path horizons")
+            phase(
+                (
+                    "forward path: return and adverse excursion"
+                    if v3
+                    else "forward path: return, pre-peak drawdown, "
+                    "adverse excursion, time to peak"
+                ),
+                symbol=normalized_symbol,
+                horizon=horizon,
+                completed=index,
+                total=len(self.config.horizons),
+                unit="forward-path horizons",
+            )
             parts.append(self._calculate_horizon(frame, dates, normalized_symbol, horizon))
-        phase("forward paths computed", symbol=normalized_symbol,
-              completed=len(parts), total=len(self.config.horizons), unit="forward-path horizons")
+        phase(
+            "forward paths computed",
+            symbol=normalized_symbol,
+            completed=len(parts),
+            total=len(self.config.horizons),
+            unit="forward-path horizons",
+        )
         result = pd.concat(parts, ignore_index=True)
         result.sort_values(
             [self.schema.date, self.schema.horizon],
@@ -88,10 +106,14 @@ class ForwardPathCalculator:
             ignore_index=True,
         )
         result = result.loc[:, self.schema.forward_path_columns]
-        TargetSetValidator(self.config).validate_arrays(
-            result,
-            stage="forward_path",
-        )
+        # The v3 forward-path values are intentionally introduced before the
+        # v3 binary/relevance validation lifecycle. V1/v2 retain the existing
+        # authoritative validation call; v3 validation is activated later.
+        if not v3:
+            TargetSetValidator(self.config).validate_arrays(
+                result,
+                stage="forward_path",
+            )
         return result
 
     def resolve_input(
@@ -196,7 +218,13 @@ class ForwardPathCalculator:
         )
         label_available = np.zeros(row_count, dtype=bool)
         maximum_return = np.full(row_count, np.nan, dtype=np.float64)
-        maximum_drawdown = np.full(row_count, np.nan, dtype=np.float64)
+        v3 = isinstance(columns, TargetColumnsV3)
+        pre_peak_drawdown = np.full(row_count, np.nan, dtype=np.float64)
+        maximum_adverse_excursion = np.full(
+            row_count,
+            np.nan,
+            dtype=np.float64,
+        )
         time_to_peak = np.full(row_count, np.nan, dtype=np.float64)
 
         if entry_count:
@@ -230,19 +258,24 @@ class ForwardPathCalculator:
                 horizon,
             )[:available_count]
 
-            peak_offsets = np.argmax(peak_windows, axis=1)
-            row_positions = np.arange(available_count)
-            peak_prices = peak_windows[row_positions, peak_offsets]
+            peak_prices = peak_windows.max(axis=1)
             valid_entry_prices = entry_prices[:available_count]
 
             maximum_return[:available_count] = (
                 peak_prices / valid_entry_prices - 1.0
             )
-            time_to_peak[:available_count] = peak_offsets + 1
-            maximum_drawdown[:available_count] = self._drawdown_before_peak(
-                drawdown_windows,
-                peak_offsets,
-                valid_entry_prices,
+            if not v3:
+                peak_offsets = np.argmax(peak_windows, axis=1)
+                time_to_peak[:available_count] = peak_offsets + 1
+                pre_peak_drawdown[:available_count] = self._drawdown_before_peak(
+                    drawdown_windows,
+                    peak_offsets,
+                    valid_entry_prices,
+                )
+            minimum_horizon_lows = drawdown_windows.min(axis=1)
+            maximum_adverse_excursion[:available_count] = np.maximum(
+                1.0 - minimum_horizon_lows / valid_entry_prices,
+                0.0,
             )
             end_start = entry_lag + horizon - 1
             label_end_dates[:available_count] = dates[
@@ -251,23 +284,44 @@ class ForwardPathCalculator:
             label_available[:available_count] = True
 
         float_dtype = self.config.float_dtype
-        return pd.DataFrame(
-            {
-                schema.date: dates.to_numpy(dtype="datetime64[ns]", copy=False),
-                schema.symbol: pd.Series(symbol, index=range(row_count), dtype="string"),
-                schema.horizon: np.full(row_count, horizon, dtype=np.int32),
-                schema.entry_date: entry_dates,
-                schema.entry_price: entry_prices.astype(float_dtype, copy=False),
-                schema.label_end_date: label_end_dates,
-                schema.label_available: label_available,
-                columns.maximum_return: maximum_return.astype(float_dtype, copy=False),
-                columns.maximum_drawdown: maximum_drawdown.astype(
-                    float_dtype,
-                    copy=False,
-                ),
-                columns.time_to_peak: time_to_peak.astype(float_dtype, copy=False),
-            }
-        )
+        values: dict[str, object] = {
+            schema.date: dates.to_numpy(dtype="datetime64[ns]", copy=False),
+            schema.symbol: pd.Series(symbol, index=range(row_count), dtype="string"),
+            schema.horizon: np.full(row_count, horizon, dtype=np.int32),
+            schema.entry_date: entry_dates,
+            schema.entry_price: entry_prices.astype(float_dtype, copy=False),
+            schema.label_end_date: label_end_dates,
+            schema.label_available: label_available,
+            columns.maximum_return: maximum_return.astype(float_dtype, copy=False),
+        }
+        if isinstance(columns, TargetColumnsV2):
+            values[columns.pre_peak_drawdown] = pre_peak_drawdown.astype(
+                float_dtype,
+                copy=False,
+            )
+            values[columns.maximum_adverse_excursion] = (
+                maximum_adverse_excursion.astype(float_dtype, copy=False)
+            )
+            values[columns.time_to_peak] = time_to_peak.astype(
+                float_dtype,
+                copy=False,
+            )
+        elif isinstance(columns, TargetColumns):
+            values[columns.maximum_drawdown] = pre_peak_drawdown.astype(
+                float_dtype,
+                copy=False,
+            )
+            values[columns.time_to_peak] = time_to_peak.astype(
+                float_dtype,
+                copy=False,
+            )
+        elif isinstance(columns, TargetColumnsV3):
+            values[columns.maximum_adverse_excursion] = (
+                maximum_adverse_excursion.astype(float_dtype, copy=False)
+            )
+        else:
+            raise AssertionError(f"Unhandled target columns {type(columns)!r}.")
+        return pd.DataFrame(values)
 
     def _drawdown_before_peak(
         self,

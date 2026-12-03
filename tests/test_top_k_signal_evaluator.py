@@ -233,6 +233,82 @@ def test_evaluator_names_maximum_return_proxy_metrics_honestly(tmp_path) -> None
     assert result.metrics.metrics[
         "top_2_maximum_return_proxy_mean_transaction_cost"
     ].value == pytest.approx(0.005)
+    for suffix in (
+        "cumulative_net",
+        "maximum_drawdown",
+        "annualized_sharpe",
+        "annualized_information_ratio",
+    ):
+        metric = result.metrics.metrics[f"top_2_maximum_return_proxy_{suffix}"]
+        assert metric.value is None
+        assert "not realized holding-period returns" in metric.undefined_reason
+
+
+def test_maximum_return_proxy_does_not_compound_long_outcome_series() -> None:
+    dates = pd.date_range("2000-01-01", periods=5_000, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Date": dates,
+            "Symbol": "AAA",
+            "Score": 1.0,
+            "Return": 0.20,
+        }
+    )
+    simulation = simulate_top_k_signal(
+        frame,
+        score_column="Score",
+        return_column="Return",
+        k=1,
+        horizon=10,
+        semantics="maximum_return_proxy",
+        charge_initial_turnover=False,
+    )
+    metrics = {}
+
+    TopKSignalEvaluator._simulation_metrics(
+        metrics,
+        simulation,
+        TopKSignalEvaluationConfig(k_values=(1,)),
+    )
+
+    assert metrics["top_1_maximum_return_proxy_mean_net"].value == pytest.approx(0.20)
+    assert metrics["top_1_maximum_return_proxy_cumulative_net"].value is None
+    assert metrics["top_1_maximum_return_proxy_maximum_drawdown"].value is None
+
+
+def test_holding_return_metrics_remain_stable_for_large_log_wealth() -> None:
+    dates = pd.date_range("2000-01-01", periods=5_000, freq="D")
+    returns = pd.Series(0.20, index=dates)
+    returns.iloc[-1] = -0.10
+    frame = pd.DataFrame(
+        {
+            "Date": dates,
+            "Symbol": "AAA",
+            "Score": 1.0,
+            "Return": returns.to_numpy(),
+        }
+    )
+    simulation = simulate_top_k_signal(
+        frame,
+        score_column="Score",
+        return_column="Return",
+        k=1,
+        horizon=10,
+        semantics="holding_return",
+        charge_initial_turnover=False,
+    )
+    metrics = {}
+
+    TopKSignalEvaluator._simulation_metrics(
+        metrics,
+        simulation,
+        TopKSignalEvaluationConfig(k_values=(1,)),
+    )
+
+    cumulative = metrics["top_1_holding_return_cumulative_net"]
+    assert cumulative.value is None
+    assert "finite float64 reporting range" in cumulative.undefined_reason
+    assert metrics["top_1_holding_return_maximum_drawdown"].value == pytest.approx(0.10)
 
 
 def test_evaluator_accepts_explicit_holding_return_contract(tmp_path) -> None:

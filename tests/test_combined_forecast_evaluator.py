@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -10,8 +11,10 @@ import pandas as pd
 import pytest
 
 from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
     TARGET_MAX_DRAWDOWN,
     TARGET_MAX_RETURN,
+    TARGET_PRE_PEAK_DRAWDOWN,
     TARGET_RELEVANCE,
     TARGET_TIME_TO_PEAK,
 )
@@ -80,14 +83,15 @@ def _reference(stage: ArtifactStage, name: str, marker: str) -> ArtifactReferenc
     )
 
 
-def _target_reference() -> TargetDatasetReference:
+def _target_reference(schema_version: str = "1") -> TargetDatasetReference:
+    marker = "combined-targets" if schema_version == "1" else "combined-targets-v2"
     return TargetDatasetReference(
-        dataset_id=_digest("combined-targets"),
+        dataset_id=_digest(marker),
         dataset_name="market_targets",
         manifest_path="targets/market_targets/manifest.json",
-        manifest_sha256=_digest("combined-target-manifest"),
-        schema_version="1",
-        data_fingerprint=_digest("combined-target-values"),
+        manifest_sha256=_digest(f"{marker}-manifest"),
+        schema_version=schema_version,
+        data_fingerprint=_digest(f"{marker}-values"),
     )
 
 
@@ -128,6 +132,10 @@ def _labels(family: ModelFamily, target: str) -> np.ndarray:
         return np.array([0.05, 0.10, 0.20, 0.08, 0.15, 0.25])
     if target == TARGET_MAX_DRAWDOWN:
         return np.array([0.03, 0.02, 0.01, 0.04, 0.02, 0.01])
+    if target == TARGET_PRE_PEAK_DRAWDOWN:
+        return np.array([0.03, 0.02, 0.01, 0.04, 0.02, 0.01])
+    if target == TARGET_MAX_ADVERSE_EXCURSION:
+        return np.array([0.05, 0.04, 0.03, 0.06, 0.04, 0.03])
     if target == TARGET_TIME_TO_PEAK:
         return np.array([3, 2, 1, 3, 2, 1], dtype=np.int8)
     raise AssertionError(target)
@@ -283,12 +291,13 @@ def _inputs_and_alignments(
     *,
     folds: tuple[int, ...] = (0,),
     omit_route: tuple[ModelFamily, str] | None = None,
+    target_config: TargetConfig | None = None,
 ) -> tuple[
     EvaluationInputBundle,
     dict[EvaluationKey, PredictionLabelAlignmentResult],
 ]:
-    target_config = TargetConfig()
-    target_reference = _target_reference()
+    target_config = target_config or TargetConfig(horizons=(5,))
+    target_reference = _target_reference(target_config.schema_version)
     sources: list[TrainedModelReference] = []
     alignments: dict[EvaluationKey, PredictionLabelAlignmentResult] = {}
     for fold_id in folds:
@@ -345,9 +354,42 @@ def test_combined_evaluator_dispatches_all_models_and_builds_pooled_oof(
     assert len(result.data_fingerprint) == 64
 
 
+def test_schema_v2_evaluates_four_quantile_routes_independently(tmp_path) -> None:
+    config = EvaluationConfig()
+    target_config = TargetConfig(horizons=(5,), schema_version="2")
+    inputs, alignments = _inputs_and_alignments(
+        tmp_path,
+        config,
+        folds=(0, 1),
+        target_config=target_config,
+    )
+    evaluator = CombinedForecastEvaluator(
+        config,
+        Paths(project_root=tmp_path),
+        aligner=_LoadedAlignmentEngine(alignments),
+    )
+
+    result = evaluator.evaluate(inputs)
+
+    assert len(result.model_results) == 28
+    assert len(result.pooled_results) == 14
+    quantile_targets = {
+        value.key.model_key.target_name
+        for value in result.model_results
+        if value.key.model_key.family is ModelFamily.QUANTILE
+    }
+    assert quantile_targets == set(
+        TargetNameSchema(target_config).for_horizon(5).quantile_regression
+    )
+    assert {
+        TARGET_PRE_PEAK_DRAWDOWN,
+        TARGET_MAX_ADVERSE_EXCURSION,
+    }.issubset(quantile_targets)
+
+
 def test_combined_evaluator_rejects_incomplete_stage_coverage(tmp_path) -> None:
     config = EvaluationConfig()
-    target_config = TargetConfig()
+    target_config = TargetConfig(horizons=(5,))
     omitted = (ModelFamily.CLASSIFICATION, _routes(target_config)[3][1])
     inputs, alignments = _inputs_and_alignments(
         tmp_path,
@@ -360,8 +402,33 @@ def test_combined_evaluator_rejects_incomplete_stage_coverage(tmp_path) -> None:
         aligner=_LoadedAlignmentEngine(alignments),
     )
 
-    with pytest.raises(ArtifactContractError, match="requires all three quantile"):
+    with pytest.raises(
+        ArtifactContractError,
+        match="requires complete target-schema coverage",
+    ):
         evaluator.evaluate(inputs)
+
+
+def test_schema_v2_rejects_missing_maximum_adverse_excursion_route(tmp_path) -> None:
+    config = EvaluationConfig()
+    target_config = TargetConfig(horizons=(5,), schema_version="2")
+    inputs, alignments = _inputs_and_alignments(
+        tmp_path,
+        config,
+        omit_route=(ModelFamily.QUANTILE, TARGET_MAX_ADVERSE_EXCURSION),
+        target_config=target_config,
+    )
+    evaluator = CombinedForecastEvaluator(
+        config,
+        Paths(project_root=tmp_path),
+        aligner=_LoadedAlignmentEngine(alignments),
+    )
+
+    with pytest.raises(ArtifactContractError) as captured:
+        evaluator.evaluate(inputs)
+
+    assert "complete target-schema coverage" in str(captured.value)
+    assert TARGET_MAX_ADVERSE_EXCURSION in str(captured.value)
 
 
 def test_combined_evaluator_collects_fold_failure_with_complete_audit(
@@ -441,6 +508,18 @@ class _CoordinatorBaselineEvaluator:
             observation_fingerprint=predictions.data_fingerprint,
         )
         return BaselineEvaluationResult(predictions, metrics)
+
+
+class _DuplicateCoordinatorBaselineEvaluator:
+    def __init__(self) -> None:
+        self.delegate = _CoordinatorBaselineEvaluator()
+        self.first: BaselineEvaluationResult | None = None
+
+    def evaluate(self, observations, dataset_reference):  # type: ignore[no-untyped-def]
+        value = self.delegate.evaluate(observations, dataset_reference)
+        if self.first is None:
+            self.first = value
+        return self.first
 
 
 class _CoordinatorContextLoader:
@@ -592,6 +671,48 @@ def test_model_evaluation_coordinator_executes_and_releases_complete_run(
         name.startswith("diagnostic__regime__worst__")
         for name in ranking_metrics.metrics
     )
+
+
+def test_combined_evaluator_rejects_target_configuration_lineage_drift(
+    tmp_path,
+) -> None:
+    config = EvaluationConfig()
+    inputs, alignments = _inputs_and_alignments(tmp_path, config)
+    drifted = replace(
+        inputs,
+        training_run=replace(
+            inputs.training_run,
+            target_configuration_fingerprint=_digest("wrong-target-configuration"),
+        ),
+    )
+    evaluator = CombinedForecastEvaluator(
+        config,
+        Paths(project_root=tmp_path),
+        aligner=_LoadedAlignmentEngine(alignments),
+    )
+
+    with pytest.raises(ArtifactContractError, match="differs from training lineage"):
+        evaluator.evaluate(drifted)
+
+
+def test_coordinator_rejects_duplicate_baseline_coverage(tmp_path) -> None:
+    config = EvaluationConfig()
+    inputs, alignments = _inputs_and_alignments(tmp_path, config)
+    combined = CombinedForecastEvaluator(
+        config,
+        Paths(project_root=tmp_path),
+        aligner=_LoadedAlignmentEngine(alignments),
+    )
+    context = combined.evaluate_context(inputs)
+    coordinator = ModelEvaluationCoordinator(
+        config,
+        Paths(project_root=tmp_path),
+        combined_evaluator=combined,
+        baseline_evaluator=_DuplicateCoordinatorBaselineEvaluator(),
+    )
+
+    with pytest.raises(ArtifactContractError, match="exactly once"):
+        coordinator._evaluate_baselines(context)
 
 
 def test_model_evaluation_coordinator_fails_before_work_on_invalid_inputs(

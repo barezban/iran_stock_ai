@@ -38,6 +38,7 @@ class GapConfig:
     enabled: bool = True
     copy: bool = False
     float_dtype: str = "float32"
+    int_dtype: str = "int16"
     strict_range_validation: bool = False
     feature_prefix: str = "GAP"
 
@@ -341,7 +342,7 @@ class GapFeatures(BaseFeatureGenerator):
             df=df,
             name="CloseGapUpContinuationConsecutiveCount",
             values=utils.consecutive_true_count((open_gap > 0) & (candle_return > 0)),
-            dtype=self._config.float_dtype,
+            dtype=self._config.int_dtype,
             valid_range=(0, 1),
         )
 
@@ -349,7 +350,7 @@ class GapFeatures(BaseFeatureGenerator):
             df=df,
             name="CloseGapDownContinuationConsecutiveCount",
             values=utils.consecutive_true_count((open_gap < 0) & (candle_return < 0)),
-            dtype=self._config.float_dtype,
+            dtype=self._config.int_dtype,
             valid_range=(0, 1),
         )
 
@@ -383,7 +384,7 @@ class GapFeatures(BaseFeatureGenerator):
         # negative values indicate rejection.
         # ==========================================================
 
-        intraday_return = (c - o) / fluctuation_range
+        intraday_return = (c - o) / o
 
         gap_sign = np.sign(open_gap)
 

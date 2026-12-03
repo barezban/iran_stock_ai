@@ -21,7 +21,10 @@ from .schema import TargetNameSchema
 from .validation import TargetSet
 
 
-TARGET_ARTIFACT_VERSION = "1"
+# Bump the cache envelope when schema/formula-v3 becomes a generated target
+# lineage. Older cache envelopes remain readable only through their historical
+# identities and are never reused for a current request.
+TARGET_ARTIFACT_VERSION = "4"
 TARGET_CACHE_NAMESPACE = "symbol_target_set"
 
 
@@ -59,6 +62,9 @@ class TargetCacheArtifact:
     schema_version: str
     cache_identity_digest: str
     target_fingerprint: str
+    # None preserves decoding of pre-v4 cache envelopes; newly saved artifacts
+    # always persist the explicit formula version.
+    relevance_formula_version: str | None = None
 
 
 class TargetPersistence:
@@ -139,6 +145,14 @@ class TargetPersistence:
         schema = TargetNameSchema(target_config)
         if artifact.schema_version != schema.version:
             raise CacheCorruptionError("Cached target schema version is invalid.")
+        if (
+            artifact.relevance_formula_version is not None
+            and artifact.relevance_formula_version
+            != target_config.relevance_formula_version
+        ):
+            raise CacheCorruptionError(
+                "Cached target relevance formula version is invalid."
+            )
         if not isinstance(artifact.dataframe, pd.DataFrame):
             raise CacheCorruptionError("Cached target payload is not a DataFrame.")
         if fingerprint(artifact.dataframe) != artifact.target_fingerprint:
@@ -186,6 +200,7 @@ class TargetPersistence:
             schema_version=validated.validation.schema_version,
             cache_identity_digest=identity.digest,
             target_fingerprint=validated.data_fingerprint,
+            relevance_formula_version=validated.config.relevance_formula_version,
         )
         self.cache_manager.save(identity, artifact)
 
@@ -253,6 +268,8 @@ class TargetPersistence:
             "target_config": target_config,
             "target_schema": schema.dataset_columns,
             "schema_version": schema.version,
+            "target_schema_version": schema.version,
+            "relevance_formula_version": target_config.relevance_formula_version,
             "runtime": self._runtime_identity(),
         }
 

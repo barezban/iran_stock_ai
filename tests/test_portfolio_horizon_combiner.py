@@ -54,6 +54,7 @@ def _lineage(config: PortfolioConfig) -> PortfolioLineage:
         configuration_fingerprint=config.configuration_fingerprint,
         output_schema_fingerprint=config.output_schema_fingerprint,
         requested_position_count=3,
+        target_schema_version=config.target_schema_version,
     )
 
 
@@ -67,6 +68,7 @@ def _candidate(
     safety_probability: float,
     downside: float,
     uncertainty: float,
+    downside_safety_target: str = "Target_DrawdownAtMost5Pct",
 ) -> PortfolioCandidate:
     return PortfolioCandidate(
         symbol=symbol,
@@ -80,6 +82,7 @@ def _candidate(
         uncertainty=uncertainty,
         median_time_to_peak=3.0,
         source_row_fingerprint=_digest(f"row:{symbol}:{horizon}"),
+        downside_safety_target=downside_safety_target,
     )
 
 
@@ -340,3 +343,27 @@ def test_production_combiner_rejects_partial_horizon_policy() -> None:
         HorizonSignalCombiner(config).combine(
             _filtered(config, accepted=(candidate,))
         )
+
+
+def test_schema_v2_combination_preserves_mae_safety_identity() -> None:
+    config = PortfolioConfig(target_schema_version="2")
+    values = tuple(
+        _candidate(
+            "AAA",
+            horizon,
+            score=0.5,
+            expected_return=0.10,
+            return_probability=0.7,
+            safety_probability=0.8,
+            downside=0.04,
+            uncertainty=0.1,
+            downside_safety_target=config.downside_safety_target,
+        )
+        for horizon in config.horizons
+    )
+
+    combined = HorizonSignalCombiner(config).combine(
+        _filtered(config, accepted=values)
+    ).candidates[0]
+
+    assert combined.downside_safety_target == config.downside_safety_target

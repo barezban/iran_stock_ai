@@ -355,28 +355,28 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Feature generation iterations
         #######################################################################
 
-        # data = self._bullish_bearish_streak_features(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._hh_ll_structural_features(data, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._body_range_expansion_contraction_features(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._return_consecutive_features(data, external_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._directional_persistence_features(data)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._reversal_exhaustion_features(data, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
+        data = self._bullish_bearish_streak_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._hh_ll_structural_features(data, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._body_range_expansion_contraction_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._return_consecutive_features(data, external_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._directional_persistence_features(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._reversal_exhaustion_features(data, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
         data = self._multi_window_consecutive_features(data, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._intelligence_composite_features(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._intelligence_composite_features(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -985,7 +985,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             signed_structure_streak, 3
         )
 
-        bullish_bearish_persistence = (
+        directional_persistence = (
             0.5 * bullish_bearish_streak_norm
             +
             0.5 * signed_structure_norm
@@ -993,9 +993,17 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
 
         self._add_feature(
             df,
-            "BullishBearishPersistence",
-            bullish_bearish_persistence,
+            "DirectionalPersistence",
+            directional_persistence,
             dtype=self._config.float_dtype,
+        )
+
+        self._add_feature(
+            df,
+            "StructuralPersistence",
+            signed_structure_norm,
+            dtype=self._config.float_dtype,
+            valid_range=(-1.0, 1.0),
         )
 
         #######################################################################
@@ -1022,6 +1030,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             )
         )
 
+        # other name: ConsecutiveStreakStrength
         self._add_feature(
             df,
             "BullishBearishStreakStrength",
@@ -1115,6 +1124,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             upper=1.0,
         )
 
+        # other name :ConsecutiveExhaustionPressure (correlation = -1)
         self._add_feature(
             df,
             "BullishExhaustion",
@@ -1466,30 +1476,12 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
             self,
             df: pd.DataFrame,
     ) -> pd.DataFrame:
-        
+
         #######################################################################
         # 1. Net streak strength
         #######################################################################
 
-        bullish_streak_strength = self._get_feature(df, "BullishStreakStrength")
-        bearish_streak_strength = self._get_feature(df, "BearishStreakStrength")
-        
-        streak_strength = (
-            bullish_streak_strength
-            -
-            bearish_streak_strength
-        ).clip(
-            lower=-1.0,
-            upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "ConsecutiveStreakStrength",
-            streak_strength,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
-        )
+        streak_strength = self._get_feature(df, "BullishBearishStreakStrength")
 
         #######################################################################
         # 2. Directional consensus
@@ -1625,47 +1617,11 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         #######################################################################
 
         bullish_exhaustion = self._get_feature(df, "BullishExhaustion")
-        bearish_exhaustion = self._get_feature(df, "BearishExhaustion")
 
-        exhaustion_pressure = (
-            bearish_exhaustion
-            -
-            bullish_exhaustion
-        ).clip(
+        exhaustion_pressure = ((-1 * bullish_exhaustion).clip(
             lower=-1.0,
             upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "ConsecutiveExhaustionPressure",
-            exhaustion_pressure,
-            dtype=self._config.float_dtype,
-            valid_range=(-1.0, 1.0),
-        )
-
-        #######################################################################
-        # 6. Reversal potential
-        #######################################################################
-
-        reversal_pressure = self._get_feature(df, "ReversalPressure")
-
-        reversal_potential = (
-            0.60 * reversal_pressure
-            +
-            0.40 * exhaustion_pressure
-        ).clip(
-            lower=-1.0,
-            upper=1.0,
-        )
-
-        self._add_feature(
-            df,
-            "ConsecutiveReversalPotential",
-            reversal_potential,
-            dtype=self._config.float_dtype,
-            valid_range=(-1.0, 1.0),
-        )
+        ))
 
         #######################################################################
         # 7. Consecutive trend quality
@@ -1740,13 +1696,11 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         #######################################################################
 
         composite_score = (
-            0.30 * directional_conviction
+            0.35 * directional_conviction
             +
-            0.25 * structural_confirmation
+            0.35 * structural_confirmation
             +
             0.15 * expansion_pressure
-            +
-            0.15 * reversal_pressure
             +
             0.15 * exhaustion_pressure
         )
@@ -1781,25 +1735,23 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # 1. Close return
         # ==========================================================
 
-        close_return = external_cache.close_returns
+        final_return = external_cache.final_returns
 
-        positive_return = self._binary_state(close_return > 0, close_return)
-        negative_return = self._binary_state(close_return < 0, close_return)
+        positive_return = (final_return > 0)
+        negative_return = (final_return < 0)
 
-        self._add_feature(
-            df,
-            "PositiveReturnStreak",
-            self._state_run_length(positive_return),
-            dtype=self._config.float_dtype,
-            valid_range=(0, None),
+        positive_return_streak = utils.consecutive_true_count(positive_return)
+        negative_return_streak = utils.consecutive_true_count(negative_return)
+
+        signed_return_streak = (
+            positive_return_streak - negative_return_streak
         )
 
         self._add_feature(
             df,
-            "NegativeReturnStreak",
-            self._state_run_length(negative_return),
+            "SignedReturnStreak",
+            signed_return_streak,
             dtype=self._config.float_dtype,
-            valid_range=(0, None),
         )
 
         # ==========================================================
@@ -1808,7 +1760,7 @@ class ConsecutiveFeatures(BaseFeatureGenerator):
         # Measures how often consecutive returns keep the same sign.
         # ==========================================================
 
-        return_sign = pd.Series(np.sign(close_return))
+        return_sign = pd.Series(np.sign(final_return))
 
         previous_return_sign = return_sign.shift(1)
 

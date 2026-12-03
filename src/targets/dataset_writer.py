@@ -31,6 +31,7 @@ from src.core.exceptions import (
 from .assembly import TARGET_RELEVANCE_GRADE, UniverseTargetSet
 from .configuration import TargetConfig
 from .schema import TargetNameSchema
+from .versioning import LEGACY_RELEVANCE_FORMULA_VERSION
 
 
 PartitionColumn: TypeAlias = Literal["Symbol", "Horizon", "Date"]
@@ -38,8 +39,13 @@ TARGET_DATASET_FORMAT_VERSION = "1"
 
 
 def _target_config_from_mapping(values: dict[str, object]) -> TargetConfig:
-    """Reconstruct configuration through its authoritative validation boundary."""
-    return TargetConfig(**cast(dict[str, Any], values))
+    """Reconstruct configuration while preserving historical formula semantics."""
+    normalized = dict(values)
+    normalized.setdefault(
+        "relevance_formula_version",
+        LEGACY_RELEVANCE_FORMULA_VERSION,
+    )
+    return TargetConfig(**cast(dict[str, Any], normalized))
 
 
 def _sha256_file(path: Path) -> str:
@@ -147,6 +153,7 @@ class TargetDatasetManifest:
     start_date: str
     end_date: str
     partitions: tuple[TargetPartitionManifest, ...]
+    relevance_formula_version: str = LEGACY_RELEVANCE_FORMULA_VERSION
 
     def to_json(self) -> str:
         """Serialize manifest using a deterministic human-readable encoding."""
@@ -177,8 +184,14 @@ class TargetDatasetManifest:
             raw_target_config = values["target_config"]
             if not isinstance(raw_target_config, dict):
                 raise TypeError("target_config must be an object.")
-            values["target_config"] = asdict(
-                _target_config_from_mapping(raw_target_config)
+            target_config = _target_config_from_mapping(raw_target_config)
+            values["target_config"] = asdict(target_config)
+            # Older manifests stored the formula only inside target_config.
+            # Normalize the top-level lineage field from the reconstructed
+            # configuration in every case; a dataclass default or stale outer
+            # value must never override the authoritative nested identity.
+            values["relevance_formula_version"] = (
+                target_config.relevance_formula_version
             )
             values["partitions"] = tuple(
                 TargetPartitionManifest(**item) for item in values["partitions"]
@@ -194,6 +207,20 @@ class TargetDatasetManifest:
             raise TargetGenerationError("Target dataset manifest is invalid.") from error
         if not manifest.dataset_id or not manifest.partitions or manifest.rows <= 0:
             raise TargetGenerationError("Target dataset manifest is incomplete.")
+        expected_columns = (
+            *TargetNameSchema(target_config).dataset_columns,
+            TARGET_RELEVANCE_GRADE,
+        )
+        if (
+            manifest.schema_version != target_config.schema_version
+            or manifest.relevance_formula_version
+            != target_config.relevance_formula_version
+            or manifest.columns != expected_columns
+        ):
+            raise TargetGenerationError(
+                "Target dataset manifest schema is inconsistent with its "
+                "target configuration."
+            )
         return manifest
 
 
@@ -449,6 +476,7 @@ class PartitionedTargetDatasetWriter:
                     dataset_name=self.config.dataset_name,
                     format_version=self.config.format_version,
                     schema_version=schema.version,
+                    relevance_formula_version=validated.config.relevance_formula_version,
                     created_at_utc=datetime.now(UTC).isoformat(),
                     source_fingerprint=validated.data_fingerprint,
                     source_artifacts=sources,
@@ -741,6 +769,8 @@ class PartitionedTargetDatasetWriter:
             or manifest.dataset_name != self.config.dataset_name
             or manifest.format_version != self.config.format_version
             or manifest.schema_version != target_config.schema_version
+            or manifest.relevance_formula_version
+            != target_config.relevance_formula_version
             or manifest.target_config != asdict(target_config)
             or manifest.partition_by != tuple(self.config.partition_by)
             or manifest.available_only != self.config.available_only

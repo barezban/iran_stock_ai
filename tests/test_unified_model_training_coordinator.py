@@ -228,6 +228,32 @@ def test_coordinator_trains_complete_plan_and_returns_only_references(tmp_path) 
     assert all(not hasattr(value, "dataset") for value in run.references)
 
 
+def test_coordinator_trains_complete_schema_v2_route_set(tmp_path) -> None:
+    config = ModelTrainingConfig()
+    target_config = TargetConfig(horizons=(5,), schema_version="2")
+    plan = _plan(config, target_config)
+    reader = _Reader()
+    trainers = (
+        _Trainer(ModelFamily.QUANTILE),
+        _Trainer(ModelFamily.CLASSIFICATION),
+        _Trainer(ModelFamily.RANKING),
+    )
+
+    run = _coordinator(
+        tmp_path,
+        config,
+        target_config,
+        reader,
+        trainers,
+    ).run(plan, code_version="test-v1")
+
+    assert len(run.references) == 7
+    assert len(run.stage_a) == 6
+    assert len(run.stage_b) == 1
+    assert len(reader.references) == 7
+    assert [len(value.calls) for value in trainers] == [4, 2, 1]
+
+
 def test_coordinator_rejects_incomplete_plan_before_loading_data(tmp_path) -> None:
     config = ModelTrainingConfig()
     target_config = TargetConfig(horizons=(5,))

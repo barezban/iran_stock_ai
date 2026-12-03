@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from collections.abc import Sequence
 
 from src.core.artifacts import (
     ArtifactColumn,
@@ -21,6 +22,7 @@ def publish_test_artifact(
     marker: str,
     *,
     prefix: str = "",
+    source_artifacts: Sequence[ArtifactReference] = (),
 ) -> ArtifactReference:
     root = data_root / prefix / stage.value / sha256(name.encode()).hexdigest() / marker
     root.mkdir(parents=True, exist_ok=True)
@@ -44,6 +46,7 @@ def publish_test_artifact(
         ),
         rows=1,
         created_at_utc=datetime(2020, 1, 1, tzinfo=UTC),
+        source_artifacts=tuple(source_artifacts),
     )
     path = root / "manifest.json"
     path.write_text(manifest.to_json(), encoding="utf-8")

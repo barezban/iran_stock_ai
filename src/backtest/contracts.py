@@ -20,7 +20,7 @@ from src.evaluation import (
 from src.models.predictions import PredictionPartition
 
 
-BACKTEST_ARTIFACT_SCHEMA_VERSION = "1"
+BACKTEST_ARTIFACT_SCHEMA_VERSION = "2"
 BACKTEST_PAYLOAD_NAMES = (
     "daily_portfolio",
     "orders",

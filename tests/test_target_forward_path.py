@@ -204,3 +204,80 @@ def test_output_uses_configured_float_dtype() -> None:
         "Target_TimeToPeak",
     ):
         assert result[column].dtype == np.dtype("float64")
+
+
+def test_schema_v2_calculates_both_downside_arrays_from_one_forward_path() -> None:
+    frame = _frame()
+    result = ForwardPathCalculator(
+        TargetConfig(horizons=(3,), schema_version="2")
+    ).calculate(frame, symbol="TEST")
+    first = result.iloc[0]
+
+    assert result.columns.tolist() == [
+        "Date",
+        "Symbol",
+        "Horizon",
+        "EntryDate",
+        "EntryPrice",
+        "LabelEndDate",
+        "LabelAvailable",
+        "Target_MaxReturn",
+        "Target_PrePeakDrawdown",
+        "Target_MaxAdverseExcursion",
+        "Target_TimeToPeak",
+    ]
+    assert first["Target_PrePeakDrawdown"] == pytest.approx(0.05)
+    assert first["Target_MaxAdverseExcursion"] == pytest.approx(0.05)
+
+
+def test_schema_v2_post_peak_low_changes_mae_without_changing_pre_peak() -> None:
+    frame = _frame()
+    frame.loc[pd.Timestamp("2024-01-04"), LOW] = 70.0
+    result = ForwardPathCalculator(
+        TargetConfig(horizons=(3,), schema_version="2")
+    ).calculate(frame, symbol="TEST")
+    first = result.iloc[0]
+
+    assert first["Target_TimeToPeak"] == pytest.approx(2.0)
+    assert first["Target_PrePeakDrawdown"] == pytest.approx(0.05)
+    assert first["Target_MaxAdverseExcursion"] == pytest.approx(0.30)
+
+
+def test_schema_v2_peak_policy_does_not_change_mae() -> None:
+    frame = _frame()
+    frame.loc[pd.Timestamp("2024-01-02"), HIGH] = 120.0
+    included = ForwardPathCalculator(
+        TargetConfig(horizons=(3,), schema_version="2")
+    ).calculate(frame, symbol="TEST")
+    excluded = ForwardPathCalculator(
+        TargetConfig(
+            horizons=(3,),
+            include_peak_candle_in_drawdown=False,
+            schema_version="2",
+        )
+    ).calculate(frame, symbol="TEST")
+
+    assert included.loc[0, "Target_PrePeakDrawdown"] == pytest.approx(0.02)
+    assert excluded.loc[0, "Target_PrePeakDrawdown"] == pytest.approx(0.0)
+    assert included.loc[0, "Target_MaxAdverseExcursion"] == pytest.approx(0.05)
+    assert excluded.loc[0, "Target_MaxAdverseExcursion"] == pytest.approx(0.05)
+
+
+def test_schema_v2_incomplete_tail_has_both_downside_targets_missing() -> None:
+    result = ForwardPathCalculator(
+        TargetConfig(horizons=(3,), schema_version="2")
+    ).calculate(_frame(), symbol="TEST")
+    tail = result.loc[~result["LabelAvailable"]]
+
+    assert tail[
+        ["Target_PrePeakDrawdown", "Target_MaxAdverseExcursion"]
+    ].isna().all().all()
+
+
+def test_schema_v2_downside_targets_use_configured_float_dtype() -> None:
+    result = ForwardPathCalculator(
+        TargetConfig(horizons=(3,), schema_version="2", float_dtype="float64")
+    ).calculate(_frame(), symbol="TEST")
+
+    assert result["Target_PrePeakDrawdown"].dtype == np.dtype("float64")
+    assert result["Target_MaxAdverseExcursion"].dtype == np.dtype("float64")

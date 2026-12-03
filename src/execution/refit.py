@@ -8,8 +8,11 @@ separate control-plane operations.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
 import pandas as pd
 
@@ -20,6 +23,12 @@ from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
 from src.features.cross_sectional_artifact import CROSS_SECTIONAL_ARTIFACT_NAME
 from src.targets import TARGET_RELEVANCE_GRADE, TargetDatasetReference
+from src.utils.progress import (
+    NullProgressReporter,
+    ProgressEvent,
+    ProgressReporter,
+    ProgressStatus,
+)
 
 from src.models.contracts import ModelFamily
 from src.refit.calibration_split import (
@@ -86,6 +95,12 @@ def _as_of_date(value: pd.Timestamp | str) -> pd.Timestamp:
     if pd.isna(result) or result.tz is not None or result != result.normalize():
         raise ValueError("as_of_date must be a normalized timezone-naive date.")
     return result
+
+
+def _progress_error_message(error: Exception) -> str:
+    """Return a bounded single-line diagnostic accepted by ProgressEvent."""
+    detail = " ".join(str(error).split())
+    return f"{type(error).__name__}: {detail}"[:500]
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +342,7 @@ class ProductionModelRefitCoordinator:
         bundle_writer: _BundleWriter | None = None,
         acceptance_gate: _AcceptanceGate | None = None,
         promoter: _Promoter | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if not isinstance(paths, Paths):
             raise TypeError("paths must be Paths.")
@@ -379,6 +395,9 @@ class ProductionModelRefitCoordinator:
             paths=paths
         )
         self.promoter = promoter or ChampionPromoter(paths)
+        self.progress = progress or NullProgressReporter()
+        if not isinstance(self.progress, ProgressReporter):
+            raise TypeError("progress must implement ProgressReporter.")
         self.last_result: ProductionRefitCandidate | None = None
 
     def run(
@@ -392,29 +411,71 @@ class ProductionModelRefitCoordinator:
             raise TypeError("request must be ProductionRefitRequest.")
         code = _text(code_version, "code_version")
         completed: list[str] = []
+        phases = PRODUCTION_REFIT_PHASE_ORDER + (
+            (PRODUCTION_REFIT_OPTIONAL_PHASE,) if request.promotion is not None else ()
+        )
+        run_id = uuid4().hex
+        started = monotonic()
+        self.progress.report(
+            ProgressEvent(
+                run_id=run_id,
+                stage="production_refit",
+                task_id="workflow",
+                status=ProgressStatus.STARTED,
+                completed=0,
+                total=len(phases),
+                unit="phases",
+                operation=phases[0],
+            )
+        )
+
+        def complete_phase(phase: str) -> None:
+            completed.append(phase)
+            done = len(completed)
+            status = (
+                ProgressStatus.COMPLETED
+                if done == len(phases)
+                else ProgressStatus.RUNNING
+            )
+            operation = phase if status is ProgressStatus.COMPLETED else phases[done]
+            self.progress.report(
+                ProgressEvent(
+                    run_id=run_id,
+                    stage="production_refit",
+                    task_id="workflow",
+                    status=status,
+                    completed=done,
+                    total=len(phases),
+                    unit="phases",
+                    operation=operation,
+                    message=f"completed={phase}",
+                    elapsed_seconds=monotonic() - started,
+                )
+            )
+
         observation_by_key: dict[ProductionModelKey, ProductionObservationSet] = {}
         calibration_by_key: dict[ProductionModelKey, TemporalCalibrationSplit] = {}
         self.last_result = None
         try:
             self._validate_evidence(request)
-            completed.append("evidence_validation")
+            complete_phase("evidence_validation")
 
             self.parameter_selector.validate_completed_fold_coverage(
                 request.evaluation_reference
             )
-            completed.append("fold_model_coverage")
+            complete_phase("fold_model_coverage")
 
             parameter_sets = self.parameter_selector.select_all(
                 request.evaluation_reference
             )
             self._validate_keyed_coverage(parameter_sets, "parameter sets")
-            completed.append("parameter_selection")
+            complete_phase("parameter_selection")
 
             feature_schemas = self.feature_schema_selector.select_all(
                 request.evaluation_reference
             )
             self._validate_keyed_coverage(feature_schemas, "feature schemas")
-            completed.append("feature_schema_freeze")
+            complete_phase("feature_schema_freeze")
 
             refit_key = ProductionRefitKey(
                 as_of_date=request.as_of_date,
@@ -439,7 +500,7 @@ class ProductionModelRefitCoordinator:
             observation_by_key = {
                 value.key: value for value in observation_result.observations
             }
-            completed.append("mature_observations")
+            complete_phase("mature_observations")
 
             specifications = self._training_specifications(
                 refit_key,
@@ -476,7 +537,7 @@ class ProductionModelRefitCoordinator:
                 raise ArtifactContractError(
                     "Classifier calibration partitions are incomplete."
                 )
-            completed.append("classifier_calibration_partitions")
+            complete_phase("classifier_calibration_partitions")
 
             fitted: dict[ProductionModelKey, ProductionModelFitResult] = {}
             self._fit_family(
@@ -486,8 +547,10 @@ class ProductionModelRefitCoordinator:
                 calibration_by_key,
                 fitted,
                 code,
+                run_id,
+                started,
             )
-            completed.append("quantile_refit")
+            complete_phase("quantile_refit")
             self._fit_family(
                 ModelFamily.CLASSIFICATION,
                 plan,
@@ -495,8 +558,10 @@ class ProductionModelRefitCoordinator:
                 calibration_by_key,
                 fitted,
                 code,
+                run_id,
+                started,
             )
-            completed.append("classifier_refit")
+            complete_phase("classifier_refit")
             self._fit_family(
                 ModelFamily.RANKING,
                 plan,
@@ -504,8 +569,10 @@ class ProductionModelRefitCoordinator:
                 calibration_by_key,
                 fitted,
                 code,
+                run_id,
+                started,
             )
-            completed.append("ranking_refit")
+            complete_phase("ranking_refit")
 
             self._validate_fitted_coverage(fitted)
             for result in fitted.values():
@@ -514,7 +581,7 @@ class ProductionModelRefitCoordinator:
                     raise ArtifactContractError(
                         "Reloaded production model differs from its fit result."
                     )
-            completed.append("production_model_persistence")
+            complete_phase("production_model_persistence")
 
             run = ProductionRefitRun(
                 refit_key=refit_key,
@@ -531,7 +598,7 @@ class ProductionModelRefitCoordinator:
                 feature_schemas,
                 code,
             )
-            completed.append("candidate_bundle_persistence")
+            complete_phase("candidate_bundle_persistence")
 
             operator = (
                 request.promotion.operator
@@ -558,7 +625,7 @@ class ProductionModelRefitCoordinator:
                 raise ArtifactContractError(
                     "Acceptance gate result differs from the persisted candidate bundle."
                 )
-            completed.append("promotion_gates")
+            complete_phase("promotion_gates")
 
             champion = None
             if request.promotion is not None:
@@ -582,7 +649,7 @@ class ProductionModelRefitCoordinator:
                     raise ArtifactContractError(
                         "Promoter returned a champion for another candidate bundle."
                     )
-                completed.append(PRODUCTION_REFIT_OPTIONAL_PHASE)
+                complete_phase(PRODUCTION_REFIT_OPTIONAL_PHASE)
 
             result = ProductionRefitCandidate(
                 run=run,
@@ -597,6 +664,20 @@ class ProductionModelRefitCoordinator:
             raise
         except Exception as error:
             phase = self._current_phase(tuple(completed), request.promotion is not None)
+            self.progress.report(
+                ProgressEvent(
+                    run_id=run_id,
+                    stage="production_refit",
+                    task_id="workflow",
+                    status=ProgressStatus.FAILED,
+                    completed=len(completed),
+                    total=len(phases),
+                    unit="phases",
+                    operation=phase,
+                    message=_progress_error_message(error),
+                    elapsed_seconds=monotonic() - started,
+                )
+            )
             raise ProductionModelRefitError(phase, tuple(completed), error) from error
         finally:
             calibration_by_key.clear()
@@ -605,6 +686,11 @@ class ProductionModelRefitCoordinator:
     def _validate_evidence(self, request: ProductionRefitRequest) -> None:
         from src.evaluation import AcceptancePhase, AcceptanceStatus, EvaluationRun
 
+        if request.target_reference.schema_version != self.config.target.schema_version:
+            raise ArtifactContractError(
+                "Production refit target schema differs from its canonical target "
+                "reference."
+            )
         loaded_evaluation = self.evaluation_reader.read(request.evaluation_reference)
         run = getattr(loaded_evaluation, "run", None)
         if (
@@ -629,6 +715,11 @@ class ProductionModelRefitCoordinator:
         for reference in request.backtest_references:
             loaded = self.backtest_reader.read(reference)
             backtest_run = getattr(loaded, "run", None)
+            payloads = getattr(loaded, "payloads", None)
+            metrics = getattr(payloads, "metrics", None)
+            recorded_acceptance = (
+                metrics.get("acceptance") if isinstance(metrics, Mapping) else None
+            )
             if (
                 backtest_run is None
                 or getattr(loaded, "reference", None) != reference
@@ -638,9 +729,12 @@ class ProductionModelRefitCoordinator:
                 != request.feature_reference
                 or backtest_run.key != reference.key
                 or backtest_run.data_fingerprint != reference.backtest_fingerprint
+                or not isinstance(recorded_acceptance, Mapping)
+                or recorded_acceptance.get("status") != "pass"
             ):
                 raise ArtifactContractError(
-                    "Backtest evidence is invalid or disconnected from evaluation."
+                    "Backtest evidence is invalid, not accepted, or disconnected "
+                    "from evaluation."
                 )
             observed_horizons.add(reference.key.horizon)
         if observed_horizons != set(self.config.horizons):
@@ -686,44 +780,99 @@ class ProductionModelRefitCoordinator:
         calibration_splits: dict[ProductionModelKey, TemporalCalibrationSplit],
         fitted: dict[ProductionModelKey, ProductionModelFitResult],
         code_version: str,
+        progress_run_id: str,
+        workflow_started: float,
     ) -> None:
-        for specification in plan.specifications:
-            if specification.key.family is not family:
-                continue
-            value = observations.pop(specification.key)
-            split = calibration_splits.pop(specification.key, None)
-            result = self.estimator_refitter.refit(
-                specification,
-                value,
-                code_version=code_version,
-                calibration_split=split,
+        specifications = tuple(
+            value for value in plan.specifications if value.key.family is family
+        )
+        task_id = f"models:{family.value}"
+        self.progress.report(
+            ProgressEvent(
+                run_id=progress_run_id,
+                stage="production_refit",
+                task_id=task_id,
+                status=ProgressStatus.STARTED,
+                completed=0,
+                total=len(specifications),
+                unit="models",
+                operation="refit",
             )
-            if not isinstance(result, ProductionModelFitResult):
-                raise ArtifactContractError(
-                    "Estimator refitter returned an invalid fit result."
+        )
+        model_started = monotonic()
+        try:
+            for index, specification in enumerate(specifications, start=1):
+                value = observations.pop(specification.key)
+                split = calibration_splits.pop(specification.key, None)
+                result = self.estimator_refitter.refit(
+                    specification,
+                    value,
+                    code_version=code_version,
+                    calibration_split=split,
                 )
-            if result.reference.key != specification.key:
-                raise ArtifactContractError(
-                    "Estimator fit result differs from its training specification."
+                if not isinstance(result, ProductionModelFitResult):
+                    raise ArtifactContractError(
+                        "Estimator refitter returned an invalid fit result."
+                    )
+                if result.reference.key != specification.key:
+                    raise ArtifactContractError(
+                        "Estimator fit result differs from its training specification."
+                    )
+                if (
+                    result.reference.refit_key != specification.refit_key
+                    or result.reference.training_spec_fingerprint
+                    != specification.data_fingerprint
+                    or result.reference.parameter_fingerprint
+                    != specification.parameter_set.data_fingerprint
+                    or result.reference.feature_schema_fingerprint
+                    != specification.feature_schema.data_fingerprint
+                    or result.reference.training_cutoff != specification.training_cutoff
+                ):
+                    raise ArtifactContractError(
+                        "Estimator fit result lineage differs from its training specification."
+                    )
+                if specification.key in fitted:
+                    raise ArtifactContractError(
+                        f"Duplicate production fit result for {specification.key.name}."
+                    )
+                fitted[specification.key] = result
+                self.progress.report(
+                    ProgressEvent(
+                        run_id=progress_run_id,
+                        stage="production_refit",
+                        task_id=task_id,
+                        status=(
+                            ProgressStatus.COMPLETED
+                            if index == len(specifications)
+                            else ProgressStatus.RUNNING
+                        ),
+                        completed=index,
+                        total=len(specifications),
+                        unit="models",
+                        operation=specification.key.name,
+                        target=specification.key.target_name,
+                        horizon=specification.key.horizon,
+                        elapsed_seconds=monotonic() - model_started,
+                    )
                 )
-            if (
-                result.reference.refit_key != specification.refit_key
-                or result.reference.training_spec_fingerprint
-                != specification.data_fingerprint
-                or result.reference.parameter_fingerprint
-                != specification.parameter_set.data_fingerprint
-                or result.reference.feature_schema_fingerprint
-                != specification.feature_schema.data_fingerprint
-                or result.reference.training_cutoff != specification.training_cutoff
-            ):
-                raise ArtifactContractError(
-                    "Estimator fit result lineage differs from its training specification."
+        except Exception as error:
+            self.progress.report(
+                ProgressEvent(
+                    run_id=progress_run_id,
+                    stage="production_refit",
+                    task_id=task_id,
+                    status=ProgressStatus.FAILED,
+                    completed=sum(
+                        key.family is family for key in fitted
+                    ),
+                    total=len(specifications),
+                    unit="models",
+                    operation="refit",
+                    message=_progress_error_message(error),
+                    elapsed_seconds=monotonic() - workflow_started,
                 )
-            if specification.key in fitted:
-                raise ArtifactContractError(
-                    f"Duplicate production fit result for {specification.key.name}."
-                )
-            fitted[specification.key] = result
+            )
+            raise
 
     def _write_bundle(
         self,

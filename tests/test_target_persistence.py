@@ -11,6 +11,7 @@ from config.paths import Paths
 from src.core.cache import fingerprint
 from src.core.exceptions import CacheCorruptionError, DataValidationError
 from src.targets import (
+    TARGET_ARTIFACT_VERSION,
     TargetCacheArtifact,
     TargetConfig,
     TargetGenerator,
@@ -36,6 +37,11 @@ def _persistence(tmp_path, **overrides) -> TargetPersistence:
         Paths(project_root=tmp_path),
         config=TargetPersistenceConfig(**overrides),
     )
+
+
+def test_target_cache_artifact_version_is_v4() -> None:
+    assert TARGET_ARTIFACT_VERSION == "4"
+    assert TargetPersistenceConfig().artifact_version == "4"
 
 
 def test_first_generation_misses_then_second_generation_hits(tmp_path) -> None:
@@ -79,6 +85,24 @@ def test_artifact_is_persisted_under_configured_target_directory(tmp_path) -> No
     assert persistence.cache_manager.cache_dir == paths.target_data_dir / "symbols"
     assert list((paths.target_data_dir / "symbols").rglob("*.joblib"))
     assert list((paths.target_data_dir / "symbols").rglob("*.json"))
+
+
+def test_v3_cache_envelope_persists_schema_and_formula_lineage(tmp_path) -> None:
+    config = TargetConfig(
+        horizons=(3,),
+        schema_version="3",
+        relevance_formula_version="3",
+    )
+    persistence = _persistence(tmp_path)
+    source = _frame()
+    TargetGenerator(config, persistence=persistence).generate(source, symbol="TEST")
+    identity = persistence.identity(source, symbol="TEST", target_config=config)
+
+    artifact = persistence.cache_manager.load(identity)
+
+    assert isinstance(artifact, TargetCacheArtifact)
+    assert artifact.schema_version == "3"
+    assert artifact.relevance_formula_version == "3"
 
 
 def test_cached_artifact_is_semantically_revalidated_on_load(tmp_path) -> None:
@@ -166,6 +190,70 @@ def test_configuration_change_produces_a_new_cache_identity(tmp_path) -> None:
 
     assert first.report.cache_identity != second.report.cache_identity
     assert second.report.cache_status == "miss"
+
+
+def test_schema_v1_and_v2_use_distinct_cache_identities(tmp_path) -> None:
+    persistence = _persistence(tmp_path)
+    source = _frame()
+    v1 = TargetConfig(horizons=(3,))
+    v2 = TargetConfig(horizons=(3,), schema_version="2")
+
+    v1_identity = persistence.identity(source, symbol="TEST", target_config=v1)
+    v2_identity = persistence.identity(source, symbol="TEST", target_config=v2)
+    first = TargetGenerator(v2, persistence=persistence).generate_with_report(
+        source,
+        symbol="TEST",
+    )
+    second = TargetGenerator(v2, persistence=persistence).generate_with_report(
+        source,
+        symbol="TEST",
+    )
+
+    assert v1_identity.version == v2_identity.version == TARGET_ARTIFACT_VERSION
+    assert v1_identity.digest != v2_identity.digest
+    assert first.report.cache_status == "miss"
+    assert second.report.cache_status == "hit"
+    assert second.target_set.validation.schema_version == "2"
+
+
+def test_relevance_formula_versions_use_distinct_cache_identities(tmp_path) -> None:
+    persistence = _persistence(tmp_path)
+    source = _frame()
+    legacy = TargetConfig(horizons=(3,), relevance_formula_version="1")
+    percentage_points = TargetConfig(horizons=(3,))
+
+    legacy_identity = persistence.identity(
+        source, symbol="TEST", target_config=legacy
+    )
+    percentage_point_identity = persistence.identity(
+        source, symbol="TEST", target_config=percentage_points
+    )
+
+    assert legacy_identity.version == percentage_point_identity.version == "4"
+    assert legacy_identity.digest != percentage_point_identity.digest
+
+
+def test_v2_persistence_rejects_legacy_cache_identity_version(tmp_path) -> None:
+    source = _frame()
+    target_config = TargetConfig(horizons=(3,))
+    legacy = _persistence(tmp_path, artifact_version="1")
+    TargetGenerator(target_config, persistence=legacy).generate(
+        source,
+        symbol="TEST",
+    )
+    legacy_identity = legacy.identity(
+        source,
+        symbol="TEST",
+        target_config=target_config,
+    )
+    current = _persistence(tmp_path)
+
+    with pytest.raises(CacheCorruptionError, match="artifact version"):
+        current.load(
+            legacy_identity,
+            symbol="TEST",
+            target_config=target_config,
+        )
 
 
 def test_checksum_valid_but_wrong_payload_is_regenerated(tmp_path) -> None:

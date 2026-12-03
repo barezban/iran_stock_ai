@@ -11,7 +11,28 @@ from .assembly import (
     UniverseTargetAssembler,
     UniverseTargetSet,
 )
-from .configuration import SUPPORTED_TARGET_FLOAT_DTYPES, TargetConfig
+from .configuration import (
+    PERCENTAGE_POINTS_PER_RATIO,
+    SUPPORTED_TARGET_FLOAT_DTYPES,
+    TargetConfig,
+)
+from .versioning import (
+    IMPLEMENTED_RELEVANCE_FORMULA_VERSIONS,
+    IMPLEMENTED_TARGET_SCHEMA_VERSIONS,
+    LATEST_RELEVANCE_FORMULA_VERSION,
+    LATEST_TARGET_SCHEMA_VERSION,
+    LEGACY_RELEVANCE_FORMULA_VERSION,
+    LEGACY_TARGET_SCHEMA_VERSION,
+    RELEVANCE_FORMULA_V2_VERSION,
+    RELEVANCE_FORMULA_V3_VERSION,
+    RELEVANCE_FORMULA_VERSION,
+    SUPPORTED_RELEVANCE_FORMULA_VERSIONS,
+    SUPPORTED_TARGET_SCHEMA_VERSIONS,
+    TARGET_SCHEMA_V2_VERSION,
+    TARGET_SCHEMA_V3_VERSION,
+    TARGET_SCHEMA_VERSION,
+    validate_target_relevance_versions,
+)
 from .dataset_writer import (
     TARGET_DATASET_FORMAT_VERSION,
     PartitionColumn,
@@ -42,13 +63,24 @@ from .persistence import (
     TargetPersistenceConfig,
 )
 from .relevance import RelevanceScoreGenerator
-from .schema import TARGET_SCHEMA_VERSION, TargetColumns, TargetNameSchema
+from .schema import (
+    TargetColumns,
+    TargetColumnsV2,
+    TargetColumnsV3,
+    TargetNameSchema,
+    TargetPredictionTask,
+    TargetRoute,
+)
 from .validation import (
     TargetSet,
     TargetSetValidator,
     TargetValidationReport,
     TargetValidationStage,
     ValidatedTargetArrays,
+    ValidatedTargetArraysV1,
+    ValidatedTargetArraysV2,
+    ValidatedTargetArraysV3,
+    ValidatedTargetArraySet,
 )
 from .universe import (
     ErrorPolicy,
@@ -69,6 +101,16 @@ from .disk_coordinator import (
 
 __all__ = [
     "SUPPORTED_TARGET_FLOAT_DTYPES",
+    "IMPLEMENTED_RELEVANCE_FORMULA_VERSIONS",
+    "IMPLEMENTED_TARGET_SCHEMA_VERSIONS",
+    "LATEST_RELEVANCE_FORMULA_VERSION",
+    "LATEST_TARGET_SCHEMA_VERSION",
+    "LEGACY_RELEVANCE_FORMULA_VERSION",
+    "PERCENTAGE_POINTS_PER_RATIO",
+    "RELEVANCE_FORMULA_V2_VERSION",
+    "RELEVANCE_FORMULA_V3_VERSION",
+    "RELEVANCE_FORMULA_VERSION",
+    "SUPPORTED_RELEVANCE_FORMULA_VERSIONS",
     "TARGET_RELEVANCE_GRADE",
     "TargetSetMapping",
     "UniverseAssemblyConfig",
@@ -89,6 +131,11 @@ __all__ = [
     "TargetDatasetWriteResult",
     "TargetPartitionManifest",
     "TARGET_SCHEMA_VERSION",
+    "TARGET_SCHEMA_V2_VERSION",
+    "TARGET_SCHEMA_V3_VERSION",
+    "LEGACY_TARGET_SCHEMA_VERSION",
+    "SUPPORTED_TARGET_SCHEMA_VERSIONS",
+    "validate_target_relevance_versions",
     "BinaryOutcomeGenerator",
     "ForwardPathCalculator",
     "ForwardPathInput",
@@ -105,13 +152,21 @@ __all__ = [
     "TargetPersistence",
     "TargetPersistenceConfig",
     "TargetColumns",
+    "TargetColumnsV2",
+    "TargetColumnsV3",
     "TargetConfig",
     "TargetNameSchema",
+    "TargetPredictionTask",
+    "TargetRoute",
     "TargetSet",
     "TargetSetValidator",
     "TargetValidationReport",
     "TargetValidationStage",
     "ValidatedTargetArrays",
+    "ValidatedTargetArraysV1",
+    "ValidatedTargetArraysV2",
+    "ValidatedTargetArraysV3",
+    "ValidatedTargetArraySet",
     "ErrorPolicy",
     "SymbolTargetFailure",
     "UniverseTargetConfig",

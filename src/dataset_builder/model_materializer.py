@@ -8,7 +8,6 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 
-from config.constants import TARGET_RELEVANCE
 from src.core.artifacts import ArtifactReference
 from src.core.dataset import Dataset, DatasetMetadata, DatasetSplit, DatasetTask
 from src.core.exceptions import DataValidationError
@@ -93,7 +92,9 @@ class TargetFoldDatasetMaterializer:
                 "Leakage-safe feature schema must equal supervised selected features."
             )
         key = ModelDatasetKey(target_name, source.horizon, source.fold_id)
-        is_ranking = target_name == TARGET_RELEVANCE
+        is_ranking = (
+            schema.route_for_target(source.horizon, target_name) == "ranking"
+        )
         ranking_groups = (
             RankingGroupBuilder(self.config).build(source) if is_ranking else None
         )

@@ -17,22 +17,27 @@ auditable predictions and order intents; it does **not** submit broker orders.
 The project uses three layers:
 
 1. **Stage A — forecasting**
-   - Joint Q10/Q50/Q90 quantile models for maximum return (MR), maximum
-     drawdown before peak (DD), and time to peak (TP).
-   - Binary classifiers for the configured return event and adverse-drawdown
-     event.
+   - Joint Q10/Q50/Q90 quantile models for maximum return (MR) and maximum
+     adverse excursion over the full horizon (MAE).
+   - Binary classifiers for return of at least 10% and MAE of at most 5%.
    - Isotonic calibration fitted on a chronologically separate calibration set.
 2. **Stage B — cross-sectional ranking**
    - An XGBoost `rank:ndcg` model trained with complete daily symbol groups and
-     relevance grades derived from return, drawdown, and time to peak.
+     relevance grades derived from maximum return and maximum adverse excursion.
 3. **Portfolio construction**
    - Stage B creates the top-k funnel.
    - Stage A forecasts and calibrated probabilities filter unsafe candidates.
    - Tradability, liquidity, capacity, sector, covariance, turnover,
      transaction-cost, position, and cash constraints determine allocations.
 
-There are six production models per horizon: three joint quantile models, two
-calibrated classifiers, and one ranker.
+Production coverage is versioned. The active schema v3 has five model routes per
+horizon: two joint quantile models, two calibrated classifiers, and one ranker.
+It removes pre-peak drawdown and time to peak from newly generated artifacts and
+defines relevance, using percentage-point inputs, as
+`MaxReturn^1.5 / (1 + 0.2 * MaxAdverseExcursion)`. See the
+[schema-v3 target contract](docs/target_schema_v3.md). Schema-v1 and schema-v2
+artifacts remain immutable and readable, but production workflows fail closed on
+mixed or partial version coverage.
 
 Derived forecast measures include:
 
@@ -139,6 +144,13 @@ Daily inference then pins `CHAMPION.json` once, validates complete model coverag
 selects one common feature date, applies every frozen feature schema in exact
 name/order/dtype form, predicts all families, assembles a wide forecast, and
 atomically publishes it. A running inference job never changes champion midway.
+
+Production coverage follows the explicit target schema. Schema v3 requires five
+models per horizon (`2 + 2 + 1`): MaxReturn and MaxAdverseExcursion quantile
+models, two event classifiers, and one relevance ranker. Registry and inference
+reject partial, mixed-version, or target-manifest-incompatible bundles before
+loading estimators. Historical schema-v1 (`3 + 2 + 1`) and schema-v2
+(`4 + 2 + 1`) bundles remain versioned compatibility inputs, not v3 evidence.
 
 ### 4. Decision and portfolio construction
 
@@ -330,6 +342,7 @@ python -m scripts.rollback_model_bundle path/to/prior-bundle.json \
 
 # Score one explicit daily feature generation
 python -m scripts.predict_today \
+  --target-schema-version 2 \
   --feature-reference path/to/daily-feature-reference.json > prediction.json
 
 # Build non-executable order intents from explicit point-in-time inputs

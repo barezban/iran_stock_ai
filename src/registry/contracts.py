@@ -16,7 +16,20 @@ from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.evaluation import AcceptanceStatus, EvaluationRunReference
 from src.features.cross_sectional_artifact import CROSS_SECTIONAL_ARTIFACT_NAME
-from src.targets import TargetDatasetReference
+from src.targets import (
+    LEGACY_TARGET_SCHEMA_VERSION,
+    TARGET_SCHEMA_V2_VERSION,
+    TARGET_SCHEMA_V3_VERSION,
+    TargetDatasetReference,
+)
+from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
+    TARGET_MAX_DRAWDOWN,
+    TARGET_MAX_RETURN,
+    TARGET_PRE_PEAK_DRAWDOWN,
+    TARGET_RELEVANCE,
+    TARGET_TIME_TO_PEAK,
+)
 
 from src.models.contracts import ModelFamily
 from src.refit import (
@@ -29,6 +42,91 @@ from src.refit import (
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_RETURN_CLASSIFIER = re.compile(r"^Target_ReturnAtLeast[0-9]+(?:p[0-9]+)?Pct$")
+_LEGACY_DRAWDOWN_CLASSIFIER = re.compile(
+    r"^Target_DrawdownAtMost[0-9]+(?:p[0-9]+)?Pct$"
+)
+_MAE_CLASSIFIER = re.compile(
+    r"^Target_MaxAdverseExcursionAtMost[0-9]+(?:p[0-9]+)?Pct$"
+)
+
+
+def _coverage_schema_version(
+    keys: tuple[ProductionModelKey, ...],
+) -> str:
+    """Validate one horizon's canonical targets and return its schema version."""
+    quantiles = {
+        value.target_name for value in keys if value.family is ModelFamily.QUANTILE
+    }
+    classifiers = {
+        value.target_name
+        for value in keys
+        if value.family is ModelFamily.CLASSIFICATION
+    }
+    rankers = {
+        value.target_name for value in keys if value.family is ModelFamily.RANKING
+    }
+    family_counts = Counter(value.family for value in keys)
+    legacy_quantiles = {TARGET_MAX_RETURN, TARGET_TIME_TO_PEAK}
+    return_targets = tuple(
+        value for value in classifiers if _RETURN_CLASSIFIER.fullmatch(value)
+    )
+    legacy_safety = tuple(
+        value
+        for value in classifiers
+        if _LEGACY_DRAWDOWN_CLASSIFIER.fullmatch(value)
+    )
+    mae_safety = tuple(
+        value for value in classifiers if _MAE_CLASSIFIER.fullmatch(value)
+    )
+    if (
+        quantiles == legacy_quantiles | {TARGET_MAX_DRAWDOWN}
+        and len(return_targets) == 1
+        and len(legacy_safety) == 1
+        and len(classifiers) == 2
+        and rankers == {TARGET_RELEVANCE}
+        and family_counts
+        == {
+            ModelFamily.QUANTILE: 3,
+            ModelFamily.CLASSIFICATION: 2,
+            ModelFamily.RANKING: 1,
+        }
+    ):
+        return LEGACY_TARGET_SCHEMA_VERSION
+    if (
+        quantiles
+        == legacy_quantiles
+        | {TARGET_PRE_PEAK_DRAWDOWN, TARGET_MAX_ADVERSE_EXCURSION}
+        and len(return_targets) == 1
+        and len(mae_safety) == 1
+        and len(classifiers) == 2
+        and rankers == {TARGET_RELEVANCE}
+        and family_counts
+        == {
+            ModelFamily.QUANTILE: 4,
+            ModelFamily.CLASSIFICATION: 2,
+            ModelFamily.RANKING: 1,
+        }
+    ):
+        return TARGET_SCHEMA_V2_VERSION
+    if (
+        quantiles == {TARGET_MAX_RETURN, TARGET_MAX_ADVERSE_EXCURSION}
+        and len(return_targets) == 1
+        and len(mae_safety) == 1
+        and len(classifiers) == 2
+        and rankers == {TARGET_RELEVANCE}
+        and family_counts
+        == {
+            ModelFamily.QUANTILE: 2,
+            ModelFamily.CLASSIFICATION: 2,
+            ModelFamily.RANKING: 1,
+        }
+    ):
+        return TARGET_SCHEMA_V3_VERSION
+    raise ValueError(
+        "Every bundle horizon must contain one complete canonical target-schema "
+        "coverage set."
+    )
 
 
 def _sha256(value: object, name: str) -> str:
@@ -76,19 +174,12 @@ class ModelBundleKey:
             raise ValueError("required_model_keys must contain unique model keys.")
         keys = tuple(sorted(raw))
         horizons = tuple(sorted({value.horizon for value in keys}))
+        versions: set[str] = set()
         for horizon in horizons:
-            family_counts = Counter(
-                value.family for value in keys if value.horizon == horizon
-            )
-            if family_counts != {
-                ModelFamily.QUANTILE: 3,
-                ModelFamily.CLASSIFICATION: 2,
-                ModelFamily.RANKING: 1,
-            }:
-                raise ValueError(
-                    "Every bundle horizon requires three quantile models, two "
-                    "classifiers, and one ranker."
-                )
+            horizon_keys = tuple(value for value in keys if value.horizon == horizon)
+            versions.add(_coverage_schema_version(horizon_keys))
+        if len(versions) != 1:
+            raise ValueError("Bundle horizons cannot mix target-schema versions.")
         object.__setattr__(self, "required_model_keys", keys)
         object.__setattr__(
             self,
@@ -106,6 +197,18 @@ class ModelBundleKey:
     @property
     def horizons(self) -> tuple[int, ...]:
         return tuple(sorted({value.horizon for value in self.required_model_keys}))
+
+    @property
+    def target_schema_version(self) -> str:
+        """Return the canonical target schema implied by exact model coverage."""
+        first_horizon = self.horizons[0]
+        return _coverage_schema_version(
+            tuple(
+                value
+                for value in self.required_model_keys
+                if value.horizon == first_horizon
+            )
+        )
 
     @property
     def name(self) -> str:
@@ -247,9 +350,11 @@ class ProductionModelBundle:
         if (
             not isinstance(target, TargetDatasetReference)
             or target.dataset_id != self.key.refit_key.target_dataset_id
+            or target.schema_version != self.key.target_schema_version
         ):
             raise ArtifactContractError(
-                "target_reference differs from the bundle refit identity."
+                "target_reference differs from the bundle refit identity or "
+                "target-schema coverage."
             )
         evaluation = self.evaluation_reference
         if (

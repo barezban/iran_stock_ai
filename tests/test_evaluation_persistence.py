@@ -48,9 +48,11 @@ from src.models import (
 )
 from src.models.predictions import PredictionPartition
 from src.targets import (
+    TARGET_RELEVANCE_GRADE,
     TargetConfig,
     TargetDatasetManifest,
     TargetDatasetReference,
+    TargetNameSchema,
     TargetPartitionManifest,
 )
 
@@ -113,6 +115,8 @@ def _publish_target(paths: Paths) -> TargetDatasetReference:
     payload = root / "targets.bin"
     payload.write_bytes(b"targets")
     data_fingerprint = _digest("evaluation-target-values")
+    target_config = TargetConfig(horizons=(5,))
+    target_schema = TargetNameSchema(target_config)
     manifest = TargetDatasetManifest(
         dataset_id=dataset_id,
         dataset_name=dataset_name,
@@ -122,10 +126,10 @@ def _publish_target(paths: Paths) -> TargetDatasetReference:
         source_fingerprint=_digest("processed-sources"),
         source_artifacts=(),
         data_fingerprint=data_fingerprint,
-        target_config=asdict(TargetConfig()),
+        target_config=asdict(target_config),
         partition_by=("Horizon",),
         available_only=False,
-        columns=("Date", "Symbol", "Horizon", TARGET_MAX_RETURN),
+        columns=(*target_schema.dataset_columns, TARGET_RELEVANCE_GRADE),
         rows=2,
         symbols=("AAA", "BBB"),
         horizons=(5,),

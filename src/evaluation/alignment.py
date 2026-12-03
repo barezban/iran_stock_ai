@@ -11,11 +11,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_integer_dtype, is_numeric_dtype
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_TIME_TO_PEAK,
-)
+from config.constants import TARGET_MAX_RETURN, TARGET_TIME_TO_PEAK
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.cache import fingerprint
@@ -498,16 +494,27 @@ class PredictionLabelAligner:
     ) -> None:
         if key.model_key.horizon not in config.horizons:
             raise ArtifactContractError("Model horizon is absent from target lineage.")
-        columns = TargetNameSchema(config).for_horizon(key.model_key.horizon)
+        schema = TargetNameSchema(config)
         family = key.model_key.family
-        valid = (
-            (family is ModelFamily.QUANTILE and label in columns.quantile_regression)
-            or (
-                family is ModelFamily.CLASSIFICATION and label in columns.classification
+        try:
+            route = schema.route_for_target(
+                key.model_key.horizon, key.model_key.target_name
             )
-            or (family is ModelFamily.RANKING and label == TARGET_RELEVANCE_GRADE)
+        except (TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "Model target is absent from target lineage."
+            ) from error
+        expected_route = {
+            ModelFamily.QUANTILE: "quantile",
+            ModelFamily.CLASSIFICATION: "classification",
+            ModelFamily.RANKING: "ranking",
+        }[family]
+        expected_label = (
+            TARGET_RELEVANCE_GRADE
+            if family is ModelFamily.RANKING
+            else key.model_key.target_name
         )
-        if not valid:
+        if route != expected_route or label != expected_label:
             raise ArtifactContractError("Model family and target label route disagree.")
 
 
@@ -630,10 +637,13 @@ def _validate_label_values(
             raise DataValidationError("Ranking labels are invalid relevance grades.")
         return
     target = key.model_key.target_name
+    columns = TargetNameSchema(config).for_horizon(key.model_key.horizon)
     if target == TARGET_MAX_RETURN and (values <= -1.0).any():
         raise DataValidationError("Maximum-return labels must exceed -1.")
-    if target == TARGET_MAX_DRAWDOWN and ((values < 0.0).any() or (values > 1.0).any()):
-        raise DataValidationError("Drawdown labels must lie in [0, 1].")
+    if target in columns.loss_magnitude_targets and (
+        (values < 0.0).any() or (values > 1.0).any()
+    ):
+        raise DataValidationError("Loss-magnitude labels must lie in [0, 1].")
     if target == TARGET_TIME_TO_PEAK and (
         (values < 1.0).any()
         or (values > key.model_key.horizon).any()

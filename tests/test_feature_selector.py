@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -482,6 +483,30 @@ def test_shap_is_an_optional_fit_time_dependency(monkeypatch) -> None:
 
     with pytest.raises(ImportError, match="optional 'shap'"):
         SHAPSelector(n_estimators=2, max_depth=1).fit(frame, target)
+
+
+def test_shap_import_suppresses_only_tqdm_notebook_warning(monkeypatch) -> None:
+    sentinel = object()
+
+    def import_with_warnings(name: str, package: str | None = None):
+        assert name == "shap"
+        warnings.warn(
+            "Using `tqdm.autonotebook.tqdm` in notebook mode. "
+            "Use `tqdm.tqdm` instead to force console mode",
+            UserWarning,
+        )
+        warnings.warn("unrelated SHAP warning", RuntimeWarning)
+        return sentinel
+
+    monkeypatch.setattr(
+        selector_module.importlib, "import_module", import_with_warnings
+    )
+
+    with pytest.warns(RuntimeWarning, match="unrelated SHAP warning") as captured:
+        loaded = SHAPSelector._load_shap()
+
+    assert loaded is sentinel
+    assert len(captured) == 1
 
 
 @pytest.mark.parametrize(

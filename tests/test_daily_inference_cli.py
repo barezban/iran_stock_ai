@@ -173,6 +173,19 @@ def test_cli_requires_explicit_feature_reference() -> None:
     assert captured.value.code == 2
 
 
+def test_cli_configuration_can_require_schema_v2_champion() -> None:
+    settings = Settings()
+
+    config = predict_today.config_from_settings(
+        settings,
+        target_schema_version="2",
+    )
+
+    assert config.target_schema_version == "2"
+    assert config.expected_models_per_horizon == 7
+    assert len(config.expected_model_keys()) == 14
+
+
 def test_feature_reference_must_be_a_feature_artifact(tmp_path) -> None:
     path = tmp_path / "model-reference.json"
     path.write_text(_reference(ArtifactStage.MODELS, 9).to_json(), encoding="utf-8")

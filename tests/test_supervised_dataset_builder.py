@@ -90,8 +90,18 @@ def _stock_frame(dates: pd.DatetimeIndex, offset: float) -> pd.DataFrame:
     )
 
 
-def _publish_market(paths: Paths, dates: pd.DatetimeIndex, *, version="2"):
-    target_config = TargetConfig(horizons=(2,), relevance_grade_count=8)
+def _publish_market(
+    paths: Paths,
+    dates: pd.DatetimeIndex,
+    *,
+    version="2",
+    target_schema_version="1",
+):
+    target_config = TargetConfig(
+        horizons=(2,),
+        relevance_grade_count=8,
+        schema_version=target_schema_version,
+    )
     processed_writer = ProcessedDataWriter(paths)
     feature_writer = FeatureDataWriter(paths)
     feature_references = []
@@ -195,15 +205,9 @@ def _publish_all_selection_schemas(
     writer = SupervisedSelectionArtifactWriter(paths)
     references = []
     schema = TargetNameSchema(targets.config)
-    classification = set(schema.for_horizon(2).classification)
     for index, target_name in enumerate(schema.all_target_columns):
-        task = (
-            "ranking"
-            if target_name == TARGET_RELEVANCE
-            else "classification"
-            if target_name in classification
-            else "regression"
-        )
+        route = schema.route_for_target(2, target_name)
+        task = "regression" if route == "quantile" else route
         training = safe.train
         sample_metadata = {}
         relevance_grade = None
@@ -286,13 +290,25 @@ def _publish_all_selection_schemas(
     return fold, tuple(references)
 
 
-@pytest.mark.parametrize("version", ("2", "3"))
-def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, version, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("version", "target_schema_version"),
+    (("2", "1"), ("3", "1"), ("2", "2")),
+)
+def test_builder_generates_every_target_horizon_fold_specific_dataset(
+    tmp_path, version, target_schema_version, monkeypatch
+) -> None:
     paths = Paths(project_root=tmp_path)
     dates = pd.date_range("2024-01-01", periods=50, freq="D")
     if version == "3":
         pytest.importorskip("pyarrow.parquet", exc_type=ImportError)
-    cross, targets, target_reference = _publish_market(paths, dates, version=version)
+    cross, targets, target_reference = _publish_market(
+        paths,
+        dates,
+        version=version,
+        target_schema_version=target_schema_version,
+    )
+    target_schema = TargetNameSchema(targets.config)
+    expected_count = len(target_schema.all_target_columns)
     fold, references = _publish_all_selection_schemas(
         paths, dates, cross, targets, target_reference, sample=(version == "3")
     )
@@ -318,7 +334,7 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
         raise AssertionError("per-key discovery must not be used")
     monkeypatch.setattr(builder.selection_reader, "latest_all", forbidden_discovery)
     result = builder.build_all()
-    assert len(plan_joins) == 1  # Six target schemas share one eligible plan.
+    assert len(plan_joins) == 1  # All target schemas share one eligible plan.
     original_validate = builder._validate_training_fit
     def forbid_reconstruction(*args, **kwargs):
         raise AssertionError("early reuse must skip training reconstruction")
@@ -332,7 +348,7 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     completed = builder.run_store.read(result.run_reference)
     import json
     assert completed.workflow == "dataset_building"
-    assert completed.details["dataset_count"] == "6"
+    assert completed.details["dataset_count"] == str(expected_count)
     expected_outputs = {
         json.dumps([key.target_name, key.horizon, key.fold_id], separators=(",", ":")): ref.to_dict()
         for key, ref in result.artifacts.items()
@@ -351,7 +367,7 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
         details={"dataset_keys_json": json.dumps([json.loads(label)]), "dataset_count": "1"})
     builder.run_store.publish(subset)
     assert len(discovery.completed_references()) == 1  # Old per-key pointers still exist.
-    assert len(discovery.completed_references(result.run_reference)) == 6
+    assert len(discovery.completed_references(result.run_reference)) == expected_count
     broken = replace(subset, details=dict(completed.details))
     broken_ref = builder.run_store.publish(broken)
     with pytest.raises(ArtifactContractError, match="coverage"):
@@ -378,9 +394,9 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
         ModelDatasetKey(target_name, 2, 0) for target_name in expected_targets
     }
     assert set(result.artifacts) == expected_keys
-    assert len(result.artifacts) == 6
+    assert len(result.artifacts) == expected_count
     assert events[-1].status is ProgressStatus.COMPLETED
-    assert events[-1].completed == events[-1].total == 6
+    assert events[-1].completed == events[-1].total == expected_count
     counts = [e.completed for e in events if e.task_id == "datasets"]
     assert counts == sorted(counts)
     for key in expected_keys:
@@ -435,8 +451,8 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     discovered = builder.build_all()
     assert discovered.artifacts == result.artifacts
     assert events[-1].run_id != first_run_id
-    assert sum(e.status is ProgressStatus.REUSED for e in events) == 6
-    assert '6' in events[-1].message
+    assert sum(e.status is ProgressStatus.REUSED for e in events) == expected_count
+    assert str(expected_count) in events[-1].message
     builder.progress = NullProgressReporter()
     silent = builder.build_all(references)
     assert silent.result_fingerprint == result.result_fingerprint
@@ -444,9 +460,13 @@ def test_builder_generates_every_target_horizon_fold_specific_dataset(tmp_path, 
     catalog = ModelDatasetInputLoader(paths).inspect_all(result.artifacts)
     training_plan = ModelTargetRouter().route(catalog)
     families = [spec.key.family for spec in training_plan.specifications]
-    assert len(training_plan.specifications) == 6
-    assert families.count(ModelFamily.QUANTILE) == 3
-    assert families.count(ModelFamily.CLASSIFICATION) == 2
+    assert len(training_plan.specifications) == expected_count
+    assert families.count(ModelFamily.QUANTILE) == len(
+        target_schema.for_horizon(2).quantile_regression
+    )
+    assert families.count(ModelFamily.CLASSIFICATION) == len(
+        target_schema.for_horizon(2).classification
+    )
     assert families.count(ModelFamily.RANKING) == 1
 
 

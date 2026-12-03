@@ -132,6 +132,13 @@ def test_runtime_refit_configuration_uses_two_horizons_and_never_promotes(tmp_pa
     assert len(config.expected_model_keys()) == 12
     assert all(value.request.promotion is None for value in (_request(),))
 
+    schema_v2 = refit_models.config_from_settings(
+        settings,
+        target_schema_version="2",
+    )
+    assert schema_v2.target.schema_version == "2"
+    assert len(schema_v2.expected_model_keys()) == 14
+
 
 def test_control_plane_reference_files_accept_cli_output_wrappers(tmp_path):
     bundle, champion = _bundle_and_champion()

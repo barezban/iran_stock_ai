@@ -23,6 +23,9 @@ class RiskRejectionReason(StrEnum):
     DRAWDOWN_SAFETY_PROBABILITY_BELOW_MINIMUM = (
         "DRAWDOWN_SAFETY_PROBABILITY_BELOW_MINIMUM"
     )
+    MAX_ADVERSE_EXCURSION_SAFETY_PROBABILITY_BELOW_MINIMUM = (
+        "MAX_ADVERSE_EXCURSION_SAFETY_PROBABILITY_BELOW_MINIMUM"
+    )
     DOWNSIDE_RISK_ABOVE_MAXIMUM = "DOWNSIDE_RISK_ABOVE_MAXIMUM"
     UNCERTAINTY_ABOVE_MAXIMUM = "UNCERTAINTY_ABOVE_MAXIMUM"
     TIME_TO_PEAK_ABOVE_MAXIMUM = "TIME_TO_PEAK_ABOVE_MAXIMUM"
@@ -46,6 +49,10 @@ class PortfolioRiskFilter:
             raise ArtifactContractError(
                 "Candidate selection used a different portfolio policy."
             )
+        if selection.lineage.target_schema_version != self.config.target_schema_version:
+            raise ArtifactContractError(
+                "Candidate selection target schema differs from portfolio policy."
+            )
         if selection.horizons != self.config.horizons:
             raise ArtifactContractError(
                 "Candidate selection does not cover every portfolio horizon."
@@ -63,6 +70,10 @@ class PortfolioRiskFilter:
         accepted = []
         rejected = []
         for candidate in selection.candidates:
+            if candidate.downside_safety_target != self.config.downside_safety_target:
+                raise ArtifactContractError(
+                    "Candidate downside-safety target differs from portfolio policy."
+                )
             reasons = self._rejection_reasons(candidate)
             if not reasons:
                 accepted.append(candidate)
@@ -94,25 +105,29 @@ class PortfolioRiskFilter:
             reasons.append(RiskRejectionReason.EXPECTED_RETURN_BELOW_MINIMUM)
         if candidate.return_probability < policy.minimum_return_probability:
             reasons.append(RiskRejectionReason.RETURN_PROBABILITY_BELOW_MINIMUM)
-        # This is P(drawdown remains at most the configured threshold), not
-        # P(excessive drawdown). Higher values are therefore safer.
+        # This is P(the configured downside measure remains at most its
+        # threshold), not P(a breach). Higher values are therefore safer.
         if (
-            candidate.drawdown_safety_probability
+            candidate.downside_safety_probability
             < policy.minimum_drawdown_safety_probability
         ):
-            reasons.append(
-                RiskRejectionReason.DRAWDOWN_SAFETY_PROBABILITY_BELOW_MINIMUM
-            )
+            reasons.append(self._safety_probability_reason())
         if candidate.downside_risk > policy.maximum_downside_risk:
             reasons.append(RiskRejectionReason.DOWNSIDE_RISK_ABOVE_MAXIMUM)
         if candidate.uncertainty > policy.maximum_uncertainty:
             reasons.append(RiskRejectionReason.UNCERTAINTY_ABOVE_MAXIMUM)
         if (
             policy.maximum_time_to_peak is not None
+            and candidate.median_time_to_peak is not None
             and candidate.median_time_to_peak > policy.maximum_time_to_peak
         ):
             reasons.append(RiskRejectionReason.TIME_TO_PEAK_ABOVE_MAXIMUM)
         return tuple(reasons)
+
+    def _safety_probability_reason(self) -> RiskRejectionReason:
+        if self.config.target_schema_version == "1":
+            return RiskRejectionReason.DRAWDOWN_SAFETY_PROBABILITY_BELOW_MINIMUM
+        return RiskRejectionReason.MAX_ADVERSE_EXCURSION_SAFETY_PROBABILITY_BELOW_MINIMUM
 
 
 CandidateRiskFilter = PortfolioRiskFilter

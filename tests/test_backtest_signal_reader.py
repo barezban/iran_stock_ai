@@ -15,6 +15,7 @@ from src.backtest import (
     BacktestInputBundle,
     BacktestKey,
     BacktestSignalReader,
+    SignalPolicyConfig,
     signal_prediction_columns,
 )
 from src.core.artifacts import ArtifactReference, ArtifactStage
@@ -111,21 +112,33 @@ def _prediction_values(
             "ModelFamily": key.family.value,
         },
     ]
+    if collision and key.fold_id == 1:
+        rows.append(
+            {
+                "Date": pd.Timestamp("2024-02-02"),
+                "Symbol": "B",
+                "Horizon": key.horizon,
+                "Fold": key.fold_id,
+                "Partition": PredictionPartition.TEST.value,
+                "Target": key.target_name,
+                "ModelFamily": key.family.value,
+            }
+        )
     frame = pd.DataFrame(rows, columns=IDENTITY_COLUMNS)
     if key.family is ModelFamily.QUANTILE:
-        frame["Raw_Q10"] = [0.01, 0.02]
-        frame["Raw_Q50"] = [0.05, 0.06]
-        frame["Raw_Q90"] = [0.09, 0.10]
+        frame["Raw_Q10"] = [0.01, *([0.02] * (len(frame) - 1))]
+        frame["Raw_Q50"] = [0.05, *([0.06] * (len(frame) - 1))]
+        frame["Raw_Q90"] = [0.09, *([0.10] * (len(frame) - 1))]
         frame["Q10"] = frame["Raw_Q10"]
         frame["Q50"] = frame["Raw_Q50"]
         frame["Q90"] = frame["Raw_Q90"]
         frame["QuantileProjected"] = False
     elif key.family is ModelFamily.CLASSIFICATION:
-        frame["RawProbability"] = [0.40, 0.60]
-        frame["CalibratedProbability"] = [0.45, 0.65]
+        frame["RawProbability"] = [0.40, *([0.60] * (len(frame) - 1))]
+        frame["CalibratedProbability"] = [0.45, *([0.65] * (len(frame) - 1))]
     else:
-        frame["RankingScore"] = [0.5, 0.8]
-        frame["Rank"] = [1, 1]
+        frame["RankingScore"] = [0.5, *([0.8] * (len(frame) - 1))]
+        frame["Rank"] = [1] * len(frame)
     assert tuple(frame.columns) == (
         *IDENTITY_COLUMNS,
         *expected_prediction_columns(key),
@@ -140,9 +153,13 @@ def _fixture(
     identity_shift: bool = False,
     omit_target: str | None = None,
     loaded_acceptance: AcceptanceStatus = AcceptanceStatus.PASS,
+    overlap_policy: str = "raise",
 ):
     paths = Paths(project_root=tmp_path)
-    config = BacktestConfig(horizons=(5,))
+    config = BacktestConfig(
+        horizons=(5,),
+        signal=SignalPolicyConfig(oof_overlap_policy=overlap_policy),
+    )
     target_config = TargetConfig(horizons=(5,))
     target_columns = TargetNameSchema(target_config).for_horizon(5)
     references: list[TrainedModelReference] = []
@@ -321,6 +338,22 @@ def test_reader_rejects_cross_fold_prediction_collisions(tmp_path) -> None:
     assert captured.value.summary.collision_keys == 1
     assert captured.value.summary.collision_rows == 2
     assert captured.value.summary.examples[0].fold_ids == (0, 1)
+
+
+def test_reader_can_keep_earliest_fold_daily_cross_section(tmp_path) -> None:
+    reader, inputs, *_ = _fixture(
+        tmp_path,
+        collision=True,
+        overlap_policy="earliest_fold_per_date",
+    )
+
+    result = reader.read(inputs)
+
+    assert len(result.values) == 2
+    assert result.values[["Date", "Symbol", "Fold"]].to_dict("records") == [
+        {"Date": pd.Timestamp("2024-02-01"), "Symbol": "A", "Fold": 0},
+        {"Date": pd.Timestamp("2024-02-02"), "Symbol": "B", "Fold": 1},
+    ]
 
 
 def test_reader_rejects_incomplete_stage_a_or_stage_b_coverage(tmp_path) -> None:

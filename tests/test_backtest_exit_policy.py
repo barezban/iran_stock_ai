@@ -87,6 +87,9 @@ def _market(
     final_prices: tuple[float, ...] = (100.0,) * 7,
     suspended_dates: tuple[pd.Timestamp, ...] = (),
     dates: tuple[pd.Timestamp, ...] = DATES,
+    open_prices: tuple[float, ...] | None = None,
+    high_prices: tuple[float, ...] | None = None,
+    low_prices: tuple[float, ...] | None = None,
 ) -> BacktestMarketPanel:
     if len(final_prices) != len(dates):
         raise ValueError("final_prices must match dates.")
@@ -98,16 +101,23 @@ def _market(
     )
     calendar = TradingSessionCalendar("TSE-test", dates)
     rows: list[dict[str, object]] = []
-    for ordinal, (date, final_price) in enumerate(zip(dates, final_prices, strict=True)):
+    opens = final_prices if open_prices is None else open_prices
+    highs = tuple(value + 2.0 for value in final_prices) if high_prices is None else high_prices
+    lows = tuple(value - 2.0 for value in final_prices) if low_prices is None else low_prices
+    if any(len(values) != len(dates) for values in (opens, highs, lows)):
+        raise ValueError("OHLC inputs must match dates.")
+    for ordinal, (date, final_price, open_price, high_price, low_price) in enumerate(
+        zip(dates, final_prices, opens, highs, lows, strict=True)
+    ):
         suspended = date in suspended_dates
         rows.append(
             {
                 "Date": date,
                 "Symbol": "A",
                 SESSION_NUMBER: ordinal,
-                "Open": final_price,
-                "High": final_price + 2.0,
-                "Low": final_price - 2.0,
+                "Open": open_price,
+                "High": high_price,
+                "Low": low_price,
                 "Close": final_price,
                 "Final": final_price,
                 "Volume": 10_000.0,
@@ -230,33 +240,37 @@ def test_fixed_horizon_clock_skips_suspended_sessions() -> None:
 
 
 @pytest.mark.parametrize(
-    ("policy", "prices", "trigger", "observation"),
+    ("policy", "prices", "trigger", "observation", "after_close"),
     (
         (
             ExitPolicyConfig(profit_target_return=0.05),
             (101.0, 106.0, 107.0, 108.0, 109.0, 110.0, 111.0),
             ExitTrigger.PROFIT_TARGET,
             DATES[1],
+            False,
         ),
         (
             ExitPolicyConfig(stop_loss_return=0.05),
             (100.0, 94.0, 93.0, 92.0, 91.0, 90.0, 89.0),
             ExitTrigger.STOP_LOSS,
             DATES[1],
+            False,
         ),
         (
             ExitPolicyConfig(trailing_stop_drawdown=0.08),
             (100.0, 110.0, 100.0, 99.0, 98.0, 97.0, 96.0),
             ExitTrigger.TRAILING_STOP,
             DATES[2],
+            True,
         ),
     ),
 )
-def test_price_based_overlays_trigger_after_close_and_exit_next_session(
+def test_price_based_overlays_use_their_configured_market_event(
     policy,
     prices,
     trigger,
     observation,
+    after_close,
 ) -> None:
     config = _config(policy)
 
@@ -268,8 +282,9 @@ def test_price_based_overlays_trigger_after_close_and_exit_next_session(
     decision = result.decisions[0]
     assert decision.primary_trigger is trigger
     assert decision.observation_date == observation
-    assert decision.created_after_close is True
-    assert decision.order.earliest_execution_date == observation + pd.Timedelta(days=1)
+    assert decision.created_after_close is after_close
+    expected = observation + pd.Timedelta(days=1) if after_close else observation
+    assert decision.order.earliest_execution_date == expected
 
 
 def test_maximum_holding_is_independent_and_precommitted() -> None:
@@ -308,7 +323,7 @@ def test_rank_replacement_requires_a_worse_rank_and_available_candidate() -> Non
     assert decision.order.earliest_execution_date == DATES[3]
 
 
-def test_simultaneous_early_triggers_are_recorded_with_explicit_precedence() -> None:
+def test_intraday_barrier_precedes_after_close_trailing_stop() -> None:
     policy = ExitPolicyConfig(
         stop_loss_return=0.05,
         trailing_stop_drawdown=0.10,
@@ -325,13 +340,11 @@ def test_simultaneous_early_triggers_are_recorded_with_explicit_precedence() -> 
 
     decision = result.decisions[0]
     assert decision.primary_trigger is ExitTrigger.STOP_LOSS
-    assert decision.triggered_policies == (
-        ExitTrigger.STOP_LOSS,
-        ExitTrigger.TRAILING_STOP,
-    )
+    assert decision.triggered_policies == (ExitTrigger.STOP_LOSS,)
+    assert decision.created_after_close is False
 
 
-def test_position_remains_unresolved_when_market_ends_before_exit_is_executable() -> None:
+def test_intraday_target_is_executable_on_the_final_available_session() -> None:
     config = _config(ExitPolicyConfig(profit_target_return=0.05))
     dates = DATES[:2]
     market = _market(
@@ -342,8 +355,47 @@ def test_position_remains_unresolved_when_market_ends_before_exit_is_executable(
 
     result = ExitPolicyEngine(config).generate((_position(),), market)
 
-    assert result.decisions == ()
-    assert result.report.unresolved_position_ids == (_position().position_id,)
+    assert result.decisions[0].primary_trigger is ExitTrigger.PROFIT_TARGET
+    assert result.decisions[0].observation_date == dates[-1]
+    assert result.decisions[0].order.earliest_execution_date == dates[-1]
+
+
+def test_same_candle_stop_and_target_uses_conservative_stop_first_policy() -> None:
+    config = _config(
+        ExitPolicyConfig(profit_target_return=0.10, stop_loss_return=0.03)
+    )
+    market = _market(
+        config,
+        high_prices=(111.0,) + (102.0,) * 6,
+        low_prices=(96.0,) + (98.0,) * 6,
+    )
+
+    decision = ExitPolicyEngine(config).generate((_position(),), market).decisions[0]
+
+    assert decision.primary_trigger is ExitTrigger.STOP_LOSS
+    assert decision.triggered_policies == (
+        ExitTrigger.STOP_LOSS,
+        ExitTrigger.PROFIT_TARGET,
+    )
+    assert decision.trigger_price == pytest.approx(97.0)
+    assert decision.order.reference_price == pytest.approx(97.0)
+
+
+def test_stop_gap_executes_from_the_adverse_open_not_the_stop_threshold() -> None:
+    config = _config(ExitPolicyConfig(stop_loss_return=0.03))
+    market = _market(
+        config,
+        final_prices=(91.0,) + (100.0,) * 6,
+        open_prices=(90.0,) + (100.0,) * 6,
+        high_prices=(94.0,) + (102.0,) * 6,
+        low_prices=(89.0,) + (98.0,) * 6,
+    )
+
+    decision = ExitPolicyEngine(config).generate((_position(),), market).decisions[0]
+
+    assert decision.primary_trigger is ExitTrigger.STOP_LOSS
+    assert decision.trigger_price == pytest.approx(90.0)
+    assert decision.order.reference_price == pytest.approx(90.0)
 
 
 def test_generated_fixed_exit_order_integrates_with_execution_model() -> None:

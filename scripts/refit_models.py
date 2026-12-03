@@ -39,11 +39,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def config_from_settings(settings: Settings) -> ProductionRefitConfig:
+def config_from_settings(
+    settings: Settings,
+    *,
+    target_schema_version: str = "1",
+) -> ProductionRefitConfig:
     if not isinstance(settings, Settings):
         raise TypeError("settings must be Settings.")
     return ProductionRefitConfig(
-        target=TargetConfig(horizons=settings.forecast_horizons),
+        target=TargetConfig(
+            horizons=settings.forecast_horizons,
+            schema_version=target_schema_version,
+        ),
         model=ModelTrainingConfig.from_settings(settings),
         max_workers=(os.cpu_count() or 1) if settings.n_jobs == -1 else settings.n_jobs,
     )
@@ -59,7 +66,10 @@ def refit_request(
 ) -> ProductionRefitCandidate:
     if not isinstance(request, ProductionRefitExecutionRequest):
         raise TypeError("request must be ProductionRefitExecutionRequest.")
-    config = config_from_settings(settings)
+    config = config_from_settings(
+        settings,
+        target_schema_version=request.request.target_reference.schema_version,
+    )
     refitter = coordinator or ProductionModelRefitCoordinator(config, paths)
     if refitter.config != config:
         raise ValueError("Injected coordinator configuration differs from runtime settings.")

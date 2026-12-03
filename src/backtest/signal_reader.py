@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
     TARGET_MAX_DRAWDOWN,
     TARGET_MAX_RETURN,
     TARGET_RELEVANCE,
@@ -48,11 +49,11 @@ from src.models.predictions import (
     expected_prediction_columns,
 )
 from src.targets import (
-    TargetColumns,
     TargetConfig,
     TargetDatasetReference,
     TargetNameSchema,
 )
+from src.targets.schema import TargetColumnSet
 
 from .configuration import BacktestConfig
 from .contracts import BacktestInputBundle, BacktestKey
@@ -70,6 +71,7 @@ REQUIRED_SIGNAL_QUANTILES = (0.10, 0.50, 0.90)
 _QUANTILE_PREFIXES = {
     TARGET_MAX_RETURN: "MaximumReturn",
     TARGET_MAX_DRAWDOWN: "MaximumDrawdown",
+    TARGET_MAX_ADVERSE_EXCURSION: "MaximumAdverseExcursion",
     TARGET_TIME_TO_PEAK: "TimeToPeak",
 }
 
@@ -565,6 +567,8 @@ class BacktestSignalReader:
                 "Prediction route does not cover every requested fold."
             )
         combined = pd.concat(frames, ignore_index=True, copy=False)
+        if self.config.signal.oof_overlap_policy == "earliest_fold_per_date":
+            combined = self._earliest_fold_per_date(combined)
         collision_keys = [DATE_COLUMN, SYMBOL_COLUMN, HORIZON_COLUMN]
         mask = combined.duplicated(collision_keys, keep=False)
         if mask.any():
@@ -574,6 +578,34 @@ class BacktestSignalReader:
             kind="stable",
             ignore_index=True,
         )
+
+    @staticmethod
+    def _earliest_fold_per_date(frame: pd.DataFrame) -> pd.DataFrame:
+        """Keep the earliest fold's complete cross-section for each date.
+
+        The decision uses only the chronological fold ID, date, and horizon;
+        prediction values and realized outcomes cannot influence selection.
+        """
+        within_fold_keys = [
+            DATE_COLUMN,
+            SYMBOL_COLUMN,
+            HORIZON_COLUMN,
+            FOLD_COLUMN,
+        ]
+        if frame.duplicated(within_fold_keys).any():
+            raise DataValidationError(
+                "Duplicate observations within a fold cannot be resolved."
+            )
+        earliest = frame.groupby(
+            [DATE_COLUMN, HORIZON_COLUMN],
+            sort=False,
+        )[FOLD_COLUMN].transform("min")
+        selected = frame.loc[frame[FOLD_COLUMN].eq(earliest)].copy()
+        if set(selected[FOLD_COLUMN]) != set(frame[FOLD_COLUMN]):
+            raise DataValidationError(
+                "OOF overlap policy would remove an entire fold; review the fold plan."
+            )
+        return selected
 
     def _raise_collisions(
         self,
@@ -709,14 +741,14 @@ def signal_prediction_columns(
 def _renamed_prediction_columns(
     target_name: str,
     prediction_columns: tuple[str, ...],
-    target_columns: TargetColumns,
+    target_columns: TargetColumnSet,
 ) -> dict[str, str]:
     if target_name in _QUANTILE_PREFIXES:
         prefix = _QUANTILE_PREFIXES[target_name]
         return {name: f"{prefix}_{name}" for name in prediction_columns}
     if target_name == target_columns.return_at_least_threshold:
         prefix = "ReturnThreshold"
-    elif target_name == target_columns.drawdown_at_most_threshold:
+    elif target_name == target_columns.classification[1]:
         prefix = "DrawdownSafety"
     elif target_name == TARGET_RELEVANCE:
         return {name: name for name in prediction_columns}
@@ -801,7 +833,9 @@ def _validated_signal_frame(
             raise DataValidationError(
                 "Signal Rank must be complete and unique within every date."
             )
-    for prefix in _QUANTILE_PREFIXES.values():
+    target_columns = TargetNameSchema(target_config).for_horizon(key.horizon)
+    prefixes = tuple(_QUANTILE_PREFIXES[target] for target in target_columns.quantile_regression)
+    for prefix in prefixes:
         raw = owned.loc[
             :,
             (f"{prefix}_Raw_Q10", f"{prefix}_Raw_Q50", f"{prefix}_Raw_Q90"),

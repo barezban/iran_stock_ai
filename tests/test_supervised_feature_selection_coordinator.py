@@ -223,6 +223,32 @@ def _prepared_stub() -> PreparedFoldSelectionData:
     )
 
 
+@pytest.mark.parametrize(
+    ("target_name", "expected_task"),
+    [
+        ("Target_MaxReturn", "regression"),
+        ("Target_PrePeakDrawdown", "regression"),
+        ("Target_MaxAdverseExcursion", "regression"),
+        ("Target_TimeToPeak", "regression"),
+        ("Target_ReturnAtLeast10Pct", "classification"),
+        ("Target_MaxAdverseExcursionAtMost5Pct", "classification"),
+        ("Target_Relevance", "ranking"),
+    ],
+)
+def test_prediction_task_routes_every_schema_v2_target(
+    target_name: str,
+    expected_task: str,
+) -> None:
+    schema = TargetNameSchema(
+        TargetConfig(horizons=(2,), schema_version="2")
+    )
+
+    assert (
+        ExplicitSupervisedCoordinator._prediction_task(schema, 2, target_name)
+        == expected_task
+    )
+
+
 def test_explicit_stages_persist_candidate_and_target_specific_lineage(tmp_path) -> None:
     pytest.importorskip("xgboost")
     pytest.importorskip("shap")

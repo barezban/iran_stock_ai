@@ -58,18 +58,18 @@ def test_collection_display_identity_remains_pinned_during_promotion(tmp_path, m
         store.collection('per_symbol_features', ArtifactStage.FEATURES, reference=pinned)
 
 
-@pytest.mark.parametrize('name,index,boundary', [
-    ('raw_to_processed', 0, None),
-    ('processed_to_features', 0, None),
-    ('processed_to_features', 3, 'panel = DiskBackedCrossSectionalCoordinator('),
-    ('processed_to_targets', 0, None),
-    ('feature_selection', 1, None),
-    ('walk_forward_datasets', 1, None),
-    ('model_training', 1, 'catalog = ModelDatasetInputLoader(paths).inspect_all(inputs)'),
-    ('model_evaluation', 1, 'evaluation_catalog = ModelDatasetInputLoader(paths).inspect_all(model_inputs)'),
+@pytest.mark.parametrize('filename,index,boundary', [
+    ('whole_market_raw_to_processed.ipynb', 0, None),
+    ('feature_generator.ipynb', 0, None),
+    ('feature_generator.ipynb', 3, 'panel = DiskBackedCrossSectionalCoordinator('),
+    ('target_generator.ipynb', 0, None),
+    ('feature_selector.ipynb', 1, None),
+    ('walk_forward_datasets_builder.ipynb', 1, None),
+    ('model_training.ipynb', 1, 'catalog = ModelDatasetInputLoader(paths).inspect_all(inputs)'),
+    ('model_evaluation.ipynb', 1, 'evaluation_catalog = ModelDatasetInputLoader(paths).inspect_all(model_inputs)'),
 ])
-def test_inventory_precedes_expensive_execution(name, index, boundary):
-    path = Path(__file__).resolve().parents[1] / 'notebooks' / f'whole_market_{name}.ipynb'
+def test_inventory_precedes_expensive_execution(filename, index, boundary):
+    path = Path(__file__).resolve().parents[1] / 'notebooks' / filename
     cells = [''.join(c['source']) for c in json.loads(path.read_text())['cells'] if c['cell_type'] == 'code']
     for cell in cells:
         compile(cell, str(path), 'exec')

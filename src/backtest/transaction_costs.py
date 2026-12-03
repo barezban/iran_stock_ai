@@ -32,6 +32,18 @@ class TransactionSide(StrEnum):
     SELL = "sell"
 
 
+class TransactionExecutionEvent(StrEnum):
+    """Execution event used to select a conservative slippage assumption."""
+
+    GENERIC = "generic"
+    ENTRY_OPEN = "entry_open"
+    STOP_LOSS = "stop_loss"
+    TAKE_PROFIT = "take_profit"
+    TIMEOUT_CLOSE = "timeout_close"
+    AFTER_CLOSE = "after_close"
+    DELAYED_EXIT = "delayed_exit"
+
+
 class TransactionCostError(ValueError):
     """Base error raised when a transaction cost cannot be calculated safely."""
 
@@ -112,6 +124,9 @@ class TransactionCostRequest:
     reference_price: float
     quantity: float
     currency: str = "IRR"
+    execution_event: TransactionExecutionEvent | str = (
+        TransactionExecutionEvent.GENERIC
+    )
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -124,12 +139,17 @@ class TransactionCostRequest:
         price = _positive_finite(self.reference_price, "reference_price")
         quantity = _positive_finite(self.quantity, "quantity")
         currency = _currency(self.currency)
+        try:
+            event = TransactionExecutionEvent(self.execution_event)
+        except (TypeError, ValueError) as error:
+            raise ValueError("execution_event is unsupported.") from error
         object.__setattr__(self, "transaction_id", transaction_id)
         object.__setattr__(self, "execution_date", date)
         object.__setattr__(self, "side", side)
         object.__setattr__(self, "reference_price", price)
         object.__setattr__(self, "quantity", quantity)
         object.__setattr__(self, "currency", currency)
+        object.__setattr__(self, "execution_event", event)
         object.__setattr__(
             self,
             "data_fingerprint",
@@ -141,6 +161,7 @@ class TransactionCostRequest:
                     "reference_price": price,
                     "quantity": quantity,
                     "currency": currency,
+                    "execution_event": event.value,
                 }
             ),
         )
@@ -523,11 +544,7 @@ class TransactionCostModel:
                 else schedule.sell_exchange_fee_bps
             )
             tax_bps = schedule.buy_tax_bps if is_buy else schedule.sell_tax_bps
-            slippage_bps = (
-                schedule.buy_slippage_bps
-                if is_buy
-                else schedule.sell_slippage_bps
-            )
+            slippage_bps = self._slippage_bps(request, schedule)
         else:
             brokerage_bps = 0.0
             exchange_fee_bps = 0.0
@@ -600,6 +617,30 @@ class TransactionCostModel:
             schedule_fingerprint=configuration_fingerprint(schedule),
         )
 
+    @staticmethod
+    def _slippage_bps(
+        request: TransactionCostRequest,
+        schedule: TransactionCostSchedule,
+    ) -> float:
+        if request.side is TransactionSide.BUY:
+            return schedule.buy_slippage_bps
+        overrides = {
+            TransactionExecutionEvent.STOP_LOSS: (
+                schedule.stop_loss_sell_slippage_bps
+            ),
+            TransactionExecutionEvent.TAKE_PROFIT: (
+                schedule.take_profit_sell_slippage_bps
+            ),
+            TransactionExecutionEvent.TIMEOUT_CLOSE: (
+                schedule.timeout_sell_slippage_bps
+            ),
+            TransactionExecutionEvent.DELAYED_EXIT: (
+                schedule.delayed_exit_sell_slippage_bps
+            ),
+        }
+        override = overrides.get(request.execution_event)
+        return schedule.sell_slippage_bps if override is None else override
+
     def calculate_many(
         self,
         requests: tuple[TransactionCostRequest, ...],
@@ -629,6 +670,7 @@ __all__ = [
     "TransactionCostBatch",
     "TransactionCostBreakdown",
     "TransactionCostError",
+    "TransactionExecutionEvent",
     "TransactionCostModel",
     "TransactionCostRequest",
     "TransactionCostScheduleError",

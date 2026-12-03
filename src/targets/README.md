@@ -3,11 +3,30 @@
 `src.targets` creates the future-looking labels used only by offline training,
 evaluation, and refitting. It is deliberately absent from daily inference.
 
+## Versioned target-schema contract
+
+The active semantic definitions are frozen in
+[`docs/target_schema_v3.md`](../../docs/target_schema_v3.md). Schema v3 publishes
+five targets: `Target_MaxReturn`, `Target_MaxAdverseExcursion`,
+`Target_ReturnAtLeast10Pct`, `Target_MaxAdverseExcursionAtMost5Pct`, and
+`Target_Relevance`. It does not publish pre-peak drawdown or time to peak.
+Generation, validation, persistence, and generic offline routing remain
+version-aware so immutable schema-v1 and schema-v2 artifacts stay readable.
+`TargetConfig.schema_version` selects the schema explicitly.
+
+`TargetConfig.relevance_formula_version` separately versions the relevance
+calculation. New schema-v3 generation uses formula v3, which converts stored
+decimal `MaxReturn` and maximum-adverse-excursion ratios to percentage-point
+numbers and computes `MaxReturn^1.5 / (1 + 0.2 * MaxAdverseExcursion)`.
+Historical manifests remain readable under their recorded semantics. Formula version,
+target configuration, implementation source, and artifact version all
+participate in cache identity, so old and new relevance values cannot be mixed.
+
 ## Targets and structure
 
 - `forward_path.py` computes future-window paths for each configured horizon.
 - `generator.py`, `binary.py`, and `relevance.py` derive maximum return,
-  drawdown-before-peak, time-to-peak, binary events, and ranking relevance.
+  maximum adverse excursion, binary events, and ranking relevance.
 - `schema.py`, `configuration.py`, and `validation.py` define and verify target
   semantics.
 - `universe.py` and `assembly.py` create a cross-symbol canonical target set.
@@ -64,7 +83,7 @@ Progress distinguishes computation from publication:
 - Generation: validated symbol/horizon sets, counted after a stock's complete
   target set succeeds. Cache hits advance this count and are marked REUSED.
 - Per-stock operations: cache lookup, joint forward-path calculation per horizon
-  (MR, pre-peak drawdown and time to peak), binary outcomes, relevance scores,
+  (MR and full-horizon MAE), binary outcomes, relevance scores,
   complete-set validation and optional cache persistence.
 - Universe grading: completed date/horizon ranking groups, updated every 100
   groups and at completion. Integrity validation may calculate grades again;

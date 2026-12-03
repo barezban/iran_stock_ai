@@ -15,7 +15,7 @@ from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
 from src.models import ModelFamily, ModelKey, TrainedModelReference
-from src.targets import TargetDatasetReference, TargetNameSchema
+from src.targets import TargetConfig, TargetDatasetReference, TargetNameSchema
 
 from .alignment import (
     AlignedPredictionLabels,
@@ -336,7 +336,7 @@ class CombinedForecastEvaluator:
                             message=str(error) or repr(error),
                         )
                     )
-        self._validate_successful_coverage(alignments)
+        self._validate_successful_coverage(alignments, inputs)
         phase("assembling collision-checked OOF observations")
         assemblies = (
             self.oof_assembler.assemble_all(alignments)
@@ -443,6 +443,7 @@ class CombinedForecastEvaluator:
     def _validate_successful_coverage(
         self,
         alignments: Sequence[AlignedPredictionLabels],
+        inputs: EvaluationInputBundle,
     ) -> None:
         if not alignments:
             return
@@ -457,9 +458,23 @@ class CombinedForecastEvaluator:
             raise ArtifactContractError(
                 "Combined evaluation mixes target configurations."
             )
+        if (
+            configuration_fingerprint(first.target_config)
+            != inputs.training_run.target_configuration_fingerprint
+        ):
+            raise ArtifactContractError(
+                "Evaluation target configuration differs from training lineage."
+            )
         if self.config.error_policy == "collect":
             return
         schema = TargetNameSchema(first.target_config)
+        observed_horizons = tuple(
+            sorted({value.key.model_key.horizon for value in alignments})
+        )
+        if observed_horizons != first.target_config.horizons:
+            raise ArtifactContractError(
+                "Combined evaluation requires every configured target horizon."
+            )
         expected_quantiles = self.config.quantile.quantiles
         grouped: dict[tuple[int, int, object], list[ModelKey]] = {}
         for alignment in alignments:
@@ -471,22 +486,21 @@ class CombinedForecastEvaluator:
         for (horizon, _, _), model_keys in grouped.items():
             columns = schema.for_horizon(horizon)
             routes = {(value.family, value.target_name): value for value in model_keys}
-            expected_routes = {
-                *(
-                    (ModelFamily.QUANTILE, value)
-                    for value in columns.quantile_regression
-                ),
-                *(
-                    (ModelFamily.CLASSIFICATION, value)
-                    for value in columns.classification
-                ),
-                (ModelFamily.RANKING, TARGET_RELEVANCE),
-            }
+            expected_routes = set(expected_evaluation_routes(first.target_config, horizon))
             if len(routes) != len(model_keys) or set(routes) != expected_routes:
+                missing = sorted(
+                    f"{family.value}:{target}"
+                    for family, target in expected_routes.difference(routes)
+                )
+                extra = sorted(
+                    f"{family.value}:{target}"
+                    for family, target in set(routes).difference(expected_routes)
+                )
                 raise ArtifactContractError(
-                    "Combined evaluation requires all three quantile targets, both "
-                    "classification targets, and the Stage B ranker for every "
-                    "horizon, fold, and partition."
+                    "Combined evaluation requires complete target-schema coverage "
+                    "for every horizon, fold, and partition; "
+                    f"schema_version={schema.version!r}, missing={missing}, "
+                    f"extra={extra}."
                 )
             if any(
                 routes[(ModelFamily.QUANTILE, target)].quantiles != expected_quantiles
@@ -497,8 +511,40 @@ class CombinedForecastEvaluator:
                 )
 
 
+def expected_evaluation_routes(
+    target_config: TargetConfig,
+    horizon: int,
+) -> tuple[tuple[ModelFamily, str], ...]:
+    """Return the complete Stage-A/Stage-B route contract for one horizon.
+
+    The target schema is the authority for evaluation coverage.  In particular,
+    schema v3 returns exactly two quantile targets (maximum return and maximum
+    adverse excursion), two binary targets, and one relevance ranking target;
+    removed pre-peak-drawdown and time-to-peak routes cannot be supplied by
+    accident or silently treated as required coverage.
+    """
+    if not isinstance(target_config, TargetConfig):
+        raise TypeError("target_config must be TargetConfig.")
+    schema = TargetNameSchema(target_config)
+    columns = schema.for_horizon(horizon)
+    return tuple(
+        [
+            *(
+                (ModelFamily.QUANTILE, value)
+                for value in columns.quantile_regression
+            ),
+            *(
+                (ModelFamily.CLASSIFICATION, value)
+                for value in columns.classification
+            ),
+            (ModelFamily.RANKING, TARGET_RELEVANCE),
+        ]
+    )
+
+
 __all__ = [
     "CombinedForecastEvaluationContext",
     "CombinedForecastEvaluationResult",
     "CombinedForecastEvaluator",
+    "expected_evaluation_routes",
 ]

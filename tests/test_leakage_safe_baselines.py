@@ -9,7 +9,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from config.constants import TARGET_MAX_RETURN, TARGET_RELEVANCE
+from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
+    TARGET_MAX_RETURN,
+    TARGET_PRE_PEAK_DRAWDOWN,
+    TARGET_RELEVANCE,
+)
 from config.paths import Paths
 from src.core.artifacts import ArtifactReference, ArtifactStage
 from src.core.dataset import Dataset, DatasetMetadata, DatasetSplit
@@ -61,14 +66,15 @@ def _reference(stage: ArtifactStage, name: str, marker: str) -> ArtifactReferenc
     )
 
 
-def _target_reference() -> TargetDatasetReference:
+def _target_reference(schema_version: str = "1") -> TargetDatasetReference:
+    marker = "baseline-targets" if schema_version == "1" else "baseline-targets-v2"
     return TargetDatasetReference(
-        dataset_id=_digest("baseline-targets"),
+        dataset_id=_digest(marker),
         dataset_name="market_targets",
         manifest_path="targets/market_targets/manifest.json",
-        manifest_sha256=_digest("baseline-target-manifest"),
-        schema_version="1",
-        data_fingerprint=_digest("baseline-target-values"),
+        manifest_sha256=_digest(f"{marker}-manifest"),
+        schema_version=schema_version,
+        data_fingerprint=_digest(f"{marker}-values"),
     )
 
 
@@ -88,18 +94,40 @@ def _selection_reference(target: str) -> ArtifactReference:
     )
 
 
-def _family_target(family: ModelFamily) -> tuple[str, str]:
-    config = TargetConfig()
+def _family_target(
+    family: ModelFamily,
+    *,
+    config: TargetConfig | None = None,
+    target: str | None = None,
+) -> tuple[str, str]:
+    config = config or TargetConfig()
     if family is ModelFamily.QUANTILE:
-        return TARGET_MAX_RETURN, TARGET_MAX_RETURN
+        selected = target or TARGET_MAX_RETURN
+        if TargetNameSchema(config).route_for_target(5, selected) != "quantile":
+            raise ValueError("Quantile baseline target is not a quantile route.")
+        return selected, selected
     if family is ModelFamily.CLASSIFICATION:
-        target = TargetNameSchema(config).for_horizon(5).return_at_least_threshold
-        return target, target
+        selected = (
+            target
+            or TargetNameSchema(config).for_horizon(5).return_at_least_threshold
+        )
+        if TargetNameSchema(config).route_for_target(5, selected) != "classification":
+            raise ValueError("Classifier baseline target is not a classification route.")
+        return selected, selected
     return TARGET_RELEVANCE, TARGET_RELEVANCE_GRADE
 
 
-def _model_key(family: ModelFamily) -> ModelKey:
-    target, _ = _family_target(family)
+def _model_key(
+    family: ModelFamily,
+    *,
+    target_config: TargetConfig | None = None,
+    target: str | None = None,
+) -> ModelKey:
+    target, _ = _family_target(
+        family,
+        config=target_config,
+        target=target,
+    )
     return ModelKey(
         ModelStage.STAGE_B if family is ModelFamily.RANKING else ModelStage.STAGE_A,
         family,
@@ -158,8 +186,15 @@ def _dataset(
     family: ModelFamily,
     *,
     validation_override: np.ndarray | None = None,
+    training_override: np.ndarray | None = None,
+    target_config: TargetConfig | None = None,
+    target: str | None = None,
 ) -> TargetFoldDataset:
-    model_target, persisted_target = _family_target(family)
+    model_target, persisted_target = _family_target(
+        family,
+        config=target_config,
+        target=target,
+    )
     train_dates = pd.to_datetime(["2023-01-02", "2023-01-03", "2023-01-04"])
     validation_dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
     test_dates = pd.to_datetime(["2024-02-01", "2024-02-02"])
@@ -178,6 +213,11 @@ def _dataset(
         test_y = validation_y
     if validation_override is not None:
         validation_y = np.asarray(validation_override)
+    if training_override is not None:
+        training_y = np.asarray(training_override)
+        if training_y.shape != train_y.shape:
+            raise ValueError("training_override has the wrong shape.")
+        train_y = training_y
     ranking = family is ModelFamily.RANKING
     train, train_groups = _split(
         train_dates,
@@ -239,8 +279,15 @@ def _aligned(
     tmp_path,
     dataset: TargetFoldDataset,
     family: ModelFamily,
+    *,
+    target_config: TargetConfig | None = None,
 ):
-    key = _model_key(family)
+    target_config = target_config or TargetConfig()
+    key = _model_key(
+        family,
+        target_config=target_config,
+        target=dataset.key.target_name,
+    )
     prediction_columns = expected_prediction_columns(key)
     rows: list[dict[str, object]] = []
     for partition in PredictionPartition:
@@ -290,7 +337,7 @@ def _aligned(
         dataset_reference=_dataset_reference(key.target_name),
         dataset_fingerprint=dataset.data_fingerprint,
     )
-    schema = TargetNameSchema(TargetConfig())
+    schema = TargetNameSchema(target_config)
     target_rows: list[dict[str, object]] = []
     for split in (dataset.dataset.validation, dataset.dataset.test):
         labels = split.y.to_numpy()
@@ -321,8 +368,8 @@ def _aligned(
             f"model_predictions:{key.name}",
             f"prediction-{family.value}",
         ),
-        target_reference=_target_reference(),
-        target_config=TargetConfig(),
+        target_reference=_target_reference(target_config.schema_version),
+        target_config=target_config,
     )
 
 
@@ -349,6 +396,61 @@ def test_quantile_baseline_uses_training_empirical_distribution(tmp_path) -> Non
     assert result.predictions.values["QuantileProjected"].eq(False).all()
     assert result.metrics.observation_fingerprint == result.predictions.data_fingerprint
     assert "effective_mean_pinball_loss" in result.metrics.metrics
+
+
+def test_schema_v2_downside_targets_receive_independent_fold_baselines(
+    tmp_path,
+) -> None:
+    target_config = TargetConfig(horizons=(5,), schema_version="2")
+    training = {
+        TARGET_PRE_PEAK_DRAWDOWN: np.array(
+            [0.01, 0.02, 0.03, 0.01, 0.03, 0.04, 0.02, 0.04, 0.05]
+        ),
+        TARGET_MAX_ADVERSE_EXCURSION: np.array(
+            [0.05, 0.07, 0.09, 0.06, 0.08, 0.10, 0.07, 0.09, 0.11]
+        ),
+    }
+    results = {}
+    evaluator = LeakageSafeBaselineEvaluator(_evaluation_config())
+    for target, values in training.items():
+        dataset = _dataset(
+            ModelFamily.QUANTILE,
+            target_config=target_config,
+            target=target,
+            training_override=values,
+        )
+        observations = _aligned(
+            tmp_path,
+            dataset,
+            ModelFamily.QUANTILE,
+            target_config=target_config,
+        )
+        results[target] = evaluator.evaluate_loaded(
+            observations,
+            dataset,
+            _dataset_reference(target),
+        )
+
+    assert set(results) == {
+        TARGET_PRE_PEAK_DRAWDOWN,
+        TARGET_MAX_ADVERSE_EXCURSION,
+    }
+    assert all(
+        result.predictions.key.model_key.target_name == target
+        for target, result in results.items()
+    )
+    assert (
+        results[TARGET_PRE_PEAK_DRAWDOWN]
+        .predictions.values["Q50"]
+        .iloc[0]
+        != results[TARGET_MAX_ADVERSE_EXCURSION]
+        .predictions.values["Q50"]
+        .iloc[0]
+    )
+    assert all(
+        "effective_mean_pinball_loss" in result.metrics.metrics
+        for result in results.values()
+    )
 
 
 def test_baseline_public_api_reads_the_explicit_dataset_reference(tmp_path) -> None:

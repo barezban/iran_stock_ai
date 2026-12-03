@@ -36,6 +36,7 @@ from src.features import (
     DiskFeatureGenerationResult,
 )
 from src.features.disk_coordinator import GeneratorFactory
+from src.features.cross_sectional import CrossSectionalConfig, CrossSectionalFeatures
 from src.loaders import (
     DirectoryLoadReport,
     DirectoryLoadResult,
@@ -65,6 +66,10 @@ DAILY_PREPARATION_STAGE_ORDER: tuple[DailyPreparationStageName, ...] = (
     "cross_sectional_features",
 )
 
+DAILY_LIQUIDITY_FEATURE_COLUMNS: tuple[str, ...] = (
+    "VOL_AmihudIlliquidity20",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class DailyPreparationStageReport:
@@ -78,6 +83,125 @@ class DailyPreparationStageReport:
             raise ValueError(f"Unsupported daily preparation stage: {self.name!r}.")
         if self.duration_seconds < 0.0:
             raise ValueError("duration_seconds cannot be negative.")
+
+
+@dataclass(frozen=True, slots=True)
+class DailyPreprocessingResult:
+    """Immutable handoff from daily ingestion/preprocessing to feature generation."""
+
+    processed_artifacts: Mapping[str, ArtifactReference]
+    ingestion: DirectoryLoadReport
+    preprocessing: UniversePreprocessingReport
+    stages: tuple[DailyPreparationStageReport, ...]
+    duration_seconds: float
+    preprocessing_run_reference: RunReference | None = None
+
+    def __post_init__(self) -> None:
+        artifacts = dict(self.processed_artifacts)
+        if not artifacts:
+            raise ValueError("processed_artifacts cannot be empty.")
+        if any(
+            reference.stage is not ArtifactStage.PROCESSED
+            for reference in artifacts.values()
+        ):
+            raise ValueError("processed_artifacts must contain processed references.")
+        stages = tuple(self.stages)
+        if tuple(stage.name for stage in stages) != ("ingestion", "preprocessing"):
+            raise ValueError(
+                "Daily preprocessing stages must be ingestion then preprocessing."
+            )
+        if self.duration_seconds < sum(stage.duration_seconds for stage in stages):
+            raise ValueError("Total duration cannot be shorter than its stages.")
+        object.__setattr__(self, "processed_artifacts", MappingProxyType(artifacts))
+        object.__setattr__(self, "stages", stages)
+
+
+@dataclass(frozen=True, slots=True)
+class DailyPerSymbolFeatureResult:
+    """Immutable handoff from per-symbol to cross-sectional generation."""
+
+    preprocessing: DailyPreprocessingResult
+    per_symbol_feature_artifacts: Mapping[str, ArtifactReference]
+    per_symbol_features: DiskFeatureGenerationReport
+    stages: tuple[DailyPreparationStageReport, ...]
+    duration_seconds: float
+    per_symbol_run_reference: RunReference | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.preprocessing, DailyPreprocessingResult):
+            raise TypeError("preprocessing must be a DailyPreprocessingResult.")
+        artifacts = dict(self.per_symbol_feature_artifacts)
+        if tuple(artifacts) != tuple(self.preprocessing.processed_artifacts):
+            raise ValueError(
+                "Per-symbol features must align with the preprocessing universe."
+            )
+        if any(
+            reference.stage is not ArtifactStage.FEATURES
+            for reference in artifacts.values()
+        ):
+            raise ValueError(
+                "per_symbol_feature_artifacts must contain feature references."
+            )
+        stages = tuple(self.stages)
+        if tuple(stage.name for stage in stages) != (
+            "ingestion",
+            "preprocessing",
+            "per_symbol_features",
+        ):
+            raise ValueError(
+                "Per-symbol stages must include ingestion, preprocessing, and "
+                "per_symbol_features in order."
+            )
+        if self.duration_seconds < sum(stage.duration_seconds for stage in stages):
+            raise ValueError("Total duration cannot be shorter than its stages.")
+        object.__setattr__(
+            self,
+            "per_symbol_feature_artifacts",
+            MappingProxyType(artifacts),
+        )
+        object.__setattr__(self, "stages", stages)
+
+
+@dataclass(frozen=True, slots=True)
+class DailyPersistedCrossSectionalResult:
+    """Published daily feature graph resumed from a persisted symbol collection."""
+
+    run_id: str
+    per_symbol_run_reference: RunReference
+    processed_artifacts: Mapping[str, ArtifactReference]
+    per_symbol_feature_artifacts: Mapping[str, ArtifactReference]
+    cross_sectional_reference: ArtifactReference
+    cross_sectional_report: DiskCrossSectionalReport
+    duration_seconds: float
+    run_reference: RunReference | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_id, str) or len(self.run_id) != 64:
+            raise ValueError("run_id must be a SHA-256 fingerprint.")
+        if not isinstance(self.per_symbol_run_reference, RunReference):
+            raise TypeError("per_symbol_run_reference must be a RunReference.")
+        processed = dict(self.processed_artifacts)
+        features = dict(self.per_symbol_feature_artifacts)
+        if not processed or tuple(processed) != tuple(features):
+            raise ValueError(
+                "Processed and feature artifacts must be non-empty and aligned."
+            )
+        if any(value.stage is not ArtifactStage.PROCESSED for value in processed.values()):
+            raise ValueError("processed_artifacts must contain processed references.")
+        if any(value.stage is not ArtifactStage.FEATURES for value in features.values()):
+            raise ValueError(
+                "per_symbol_feature_artifacts must contain feature references."
+            )
+        if self.cross_sectional_reference.stage is not ArtifactStage.FEATURES:
+            raise ValueError("cross_sectional_reference must be a feature reference.")
+        if self.duration_seconds < 0.0:
+            raise ValueError("duration_seconds cannot be negative.")
+        object.__setattr__(self, "processed_artifacts", MappingProxyType(processed))
+        object.__setattr__(
+            self,
+            "per_symbol_feature_artifacts",
+            MappingProxyType(features),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +353,11 @@ class DailyPreparationCoordinator:
                 )
             self.feature_generation = feature_generation
         self.cross_sectional = cross_sectional or DiskBackedCrossSectionalCoordinator(
+            CrossSectionalFeatures(
+                CrossSectionalConfig(
+                    liquidity_feature_columns=DAILY_LIQUIDITY_FEATURE_COLUMNS,
+                )
+            ),
             paths=resolved_daily,
             settings=self.settings,
         )
@@ -247,90 +376,299 @@ class DailyPreparationCoordinator:
         """Execute the four stages using explicit artifact references."""
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("This daily preparation coordinator is already running.")
-        started = perf_counter()
-        stages: list[DailyPreparationStageReport] = []
-        self.last_result = None
         try:
-            loaded = self._stage(
-                "ingestion",
-                lambda: self._load_universe(raw_source),
-                stages,
-            )
-            ingestion_report = loaded.report
-            preprocessed = self._stage(
-                "preprocessing",
-                partial(self._preprocess_universe, loaded),
-                stages,
-            )
-            del loaded
-            generated = self._stage(
-                "per_symbol_features",
-                lambda: self._generate_per_symbol_features(
-                    tuple(preprocessed.artifacts.values())
-                ),
-                stages,
-            )
-            cross_sectional = self._stage(
-                "cross_sectional_features",
-                lambda: self._generate_cross_sectional_features(
-                    tuple(generated.artifacts.values())
-                ),
-                stages,
-            )
-            result = DailyPreparationResult(
-                run_id=fingerprint(
-                    {
-                        "processed": tuple(
-                            value.artifact_id
-                            for value in preprocessed.artifacts.values()
-                        ),
-                        "features": tuple(
-                            value.artifact_id for value in generated.artifacts.values()
-                        ),
-                        "cross_sectional": (
-                            cross_sectional.output_reference.artifact_id
-                        ),
-                    }
-                ),
-                processed_artifacts=preprocessed.artifacts,
-                per_symbol_feature_artifacts=generated.artifacts,
-                cross_sectional_reference=cross_sectional.output_reference,
-                report=DailyPreparationReport(
-                    stages=tuple(stages),
-                    duration_seconds=perf_counter() - started,
-                    ingestion=ingestion_report,
-                    preprocessing=preprocessed.report,
-                    per_symbol_features=generated.report,
-                    cross_sectional_features=cross_sectional,
-                ),
-            )
-            manifest = RunManifest(
-                "daily_preparation", DAILY_PREPARATION_STAGE_ORDER,
-                preparation_stages(result), tuple(result.processed_artifacts),
-                configuration_fingerprint(self.settings),
-                sha256(Path(__file__).read_bytes()).hexdigest(),
-                {"execution_id": result.run_id},
-            )
-            try:
-                result = replace(result, run_reference=self.run_store.publish(manifest))
-            except Exception as error:
-                raise DailyPreparationError("run_publication", tuple(stages), error) from error
-            self.last_result = result
-            self.logger.info(
-                "Daily preparation %s published features for %d symbols in %.3fs.",
-                result.run_id[:12],
-                len(result.per_symbol_feature_artifacts),
-                result.report.duration_seconds,
-            )
-            return result
+            preprocessed = self._prepare_processed(raw_source)
+            return self._generate_features(preprocessed)
         finally:
             self._run_lock.release()
 
+    def prepare_processed(
+        self,
+        raw_source: PathLikeValue | None = None,
+    ) -> DailyPreprocessingResult:
+        """Ingest and publish the daily processed collection only."""
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("This daily preparation coordinator is already running.")
+        try:
+            return self._prepare_processed(raw_source)
+        finally:
+            self._run_lock.release()
+
+    def generate_features(
+        self,
+        preprocessed: DailyPreprocessingResult,
+    ) -> DailyPreparationResult:
+        """Generate and publish features from one exact preprocessing handoff."""
+        if not isinstance(preprocessed, DailyPreprocessingResult):
+            raise TypeError("preprocessed must be a DailyPreprocessingResult.")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("This daily preparation coordinator is already running.")
+        try:
+            return self._generate_features(preprocessed)
+        finally:
+            self._run_lock.release()
+
+    def generate_per_symbol_features(
+        self,
+        preprocessed: DailyPreprocessingResult,
+    ) -> DailyPerSymbolFeatureResult:
+        """Generate and publish per-symbol features from one processed handoff."""
+        if not isinstance(preprocessed, DailyPreprocessingResult):
+            raise TypeError("preprocessed must be a DailyPreprocessingResult.")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("This daily preparation coordinator is already running.")
+        try:
+            return self._generate_per_symbol_feature_handoff(preprocessed)
+        finally:
+            self._run_lock.release()
+
+    def generate_cross_sectional_features(
+        self,
+        per_symbol: DailyPerSymbolFeatureResult,
+    ) -> DailyPreparationResult:
+        """Generate the market panel and publish the completed daily run."""
+        if not isinstance(per_symbol, DailyPerSymbolFeatureResult):
+            raise TypeError("per_symbol must be a DailyPerSymbolFeatureResult.")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("This daily preparation coordinator is already running.")
+        try:
+            return self._generate_cross_sectional_feature_handoff(per_symbol)
+        finally:
+            self._run_lock.release()
+
+    def generate_cross_sectional_from_collection(
+        self,
+        per_symbol_run_reference: RunReference,
+    ) -> DailyPersistedCrossSectionalResult:
+        """Resume cross-sectional generation from one verified persisted run."""
+        if not isinstance(per_symbol_run_reference, RunReference):
+            raise TypeError("per_symbol_run_reference must be a RunReference.")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("This daily preparation coordinator is already running.")
+        try:
+            return self._generate_cross_sectional_from_collection(
+                per_symbol_run_reference
+            )
+        finally:
+            self._run_lock.release()
+
+    def _prepare_processed(
+        self,
+        raw_source: PathLikeValue | None,
+    ) -> DailyPreprocessingResult:
+        started = perf_counter()
+        stages: list[DailyPreparationStageReport] = []
+        self.last_result = None
+        loaded = self._stage(
+            "ingestion",
+            lambda: self._load_universe(raw_source),
+            stages,
+        )
+        ingestion_report = loaded.report
+        preprocessed = self._stage(
+            "preprocessing",
+            partial(self._preprocess_universe, loaded),
+            stages,
+        )
+        del loaded
+        return DailyPreprocessingResult(
+            processed_artifacts=preprocessed.artifacts,
+            ingestion=ingestion_report,
+            preprocessing=preprocessed.report,
+            stages=tuple(stages),
+            duration_seconds=perf_counter() - started,
+            preprocessing_run_reference=getattr(preprocessed, "run_reference", None),
+        )
+
+    def _generate_features(
+        self,
+        preprocessed: DailyPreprocessingResult,
+    ) -> DailyPreparationResult:
+        per_symbol = self._generate_per_symbol_feature_handoff(preprocessed)
+        return self._generate_cross_sectional_feature_handoff(per_symbol)
+
+    def _generate_per_symbol_feature_handoff(
+        self,
+        preprocessed: DailyPreprocessingResult,
+    ) -> DailyPerSymbolFeatureResult:
+        started = perf_counter()
+        stages = list(preprocessed.stages)
+        self.last_result = None
+        generated = self._stage(
+            "per_symbol_features",
+            lambda: self._run_per_symbol_features(
+                tuple(preprocessed.processed_artifacts.values())
+            ),
+            stages,
+        )
+        return DailyPerSymbolFeatureResult(
+            preprocessing=preprocessed,
+            per_symbol_feature_artifacts=generated.artifacts,
+            per_symbol_features=generated.report,
+            stages=tuple(stages),
+            duration_seconds=(preprocessed.duration_seconds + perf_counter() - started),
+            per_symbol_run_reference=getattr(generated, "run_reference", None),
+        )
+
+    def _generate_cross_sectional_feature_handoff(
+        self,
+        per_symbol: DailyPerSymbolFeatureResult,
+    ) -> DailyPreparationResult:
+        started = perf_counter()
+        stages = list(per_symbol.stages)
+        self.last_result = None
+        cross_sectional = self._stage(
+            "cross_sectional_features",
+            lambda: self._run_cross_sectional_features(
+                tuple(per_symbol.per_symbol_feature_artifacts.values())
+            ),
+            stages,
+        )
+        preprocessed = per_symbol.preprocessing
+        result = DailyPreparationResult(
+            run_id=fingerprint(
+                {
+                    "processed": tuple(
+                        value.artifact_id
+                        for value in preprocessed.processed_artifacts.values()
+                    ),
+                    "features": tuple(
+                        value.artifact_id
+                        for value in per_symbol.per_symbol_feature_artifacts.values()
+                    ),
+                    "cross_sectional": cross_sectional.output_reference.artifact_id,
+                }
+            ),
+            processed_artifacts=preprocessed.processed_artifacts,
+            per_symbol_feature_artifacts=per_symbol.per_symbol_feature_artifacts,
+            cross_sectional_reference=cross_sectional.output_reference,
+            report=DailyPreparationReport(
+                stages=tuple(stages),
+                duration_seconds=(
+                    per_symbol.duration_seconds + perf_counter() - started
+                ),
+                ingestion=preprocessed.ingestion,
+                preprocessing=preprocessed.preprocessing,
+                per_symbol_features=per_symbol.per_symbol_features,
+                cross_sectional_features=cross_sectional,
+            ),
+        )
+        manifest = RunManifest(
+            "daily_preparation", DAILY_PREPARATION_STAGE_ORDER,
+            preparation_stages(result), tuple(result.processed_artifacts),
+            configuration_fingerprint(self.settings),
+            sha256(Path(__file__).read_bytes()).hexdigest(),
+            {"execution_id": result.run_id},
+        )
+        try:
+            result = replace(result, run_reference=self.run_store.publish(manifest))
+        except Exception as error:
+            raise DailyPreparationError("run_publication", tuple(stages), error) from error
+        self.last_result = result
+        self.logger.info(
+            "Daily preparation %s published features for %d symbols in %.3fs.",
+            result.run_id[:12],
+            len(result.per_symbol_feature_artifacts),
+            result.report.duration_seconds,
+        )
+        return result
+
+    def _generate_cross_sectional_from_collection(
+        self,
+        per_symbol_run_reference: RunReference,
+    ) -> DailyPersistedCrossSectionalResult:
+        started = perf_counter()
+        store = RunManifestStore(
+            Path(self.paths.data_dir),
+            Path(self.paths.feature_data_dir) / "runs",
+        )
+        feature_references = store.collection(
+            "per_symbol_features",
+            ArtifactStage.FEATURES,
+            reference=per_symbol_run_reference,
+        )
+        processed: dict[str, ArtifactReference] = {}
+        for feature_reference in feature_references:
+            feature_manifest = feature_reference.load(
+                Path(self.paths.data_dir),
+                verify_partitions=True,
+            )
+            sources = feature_manifest.source_artifacts
+            if (
+                len(sources) != 1
+                or sources[0].name != feature_reference.name
+                or sources[0].stage is not ArtifactStage.PROCESSED
+            ):
+                raise ValueError(
+                    "Persisted per-symbol feature lineage must identify exactly "
+                    f"one processed source for {feature_reference.name!r}."
+                )
+            sources[0].load(Path(self.paths.data_dir), verify_partitions=True)
+            processed[feature_reference.name] = sources[0]
+        cross_sectional = self._stage(
+            "cross_sectional_features",
+            lambda: self._run_cross_sectional_features(feature_references),
+            [],
+        )
+        result = DailyPersistedCrossSectionalResult(
+            run_id=fingerprint(
+                {
+                    "processed": tuple(
+                        value.artifact_id for value in processed.values()
+                    ),
+                    "features": tuple(
+                        value.artifact_id for value in feature_references
+                    ),
+                    "cross_sectional": cross_sectional.output_reference.artifact_id,
+                }
+            ),
+            per_symbol_run_reference=per_symbol_run_reference,
+            processed_artifacts=processed,
+            per_symbol_feature_artifacts={
+                value.name: value for value in feature_references
+            },
+            cross_sectional_reference=cross_sectional.output_reference,
+            cross_sectional_report=cross_sectional,
+            duration_seconds=perf_counter() - started,
+        )
+        manifest = RunManifest(
+            "daily_preparation",
+            DAILY_PREPARATION_STAGE_ORDER,
+            preparation_stages(result),
+            tuple(result.processed_artifacts),
+            configuration_fingerprint(self.settings),
+            sha256(Path(__file__).read_bytes()).hexdigest(),
+            {
+                "execution_id": result.run_id,
+                "per_symbol_run_id": per_symbol_run_reference.run_id,
+                "resume_mode": "persisted_per_symbol_collection",
+            },
+        )
+        try:
+            return replace(result, run_reference=self.run_store.publish(manifest))
+        except Exception as error:
+            raise DailyPreparationError(
+                "run_publication",
+                (),
+                error,
+            ) from error
+
     def _load_universe(self, raw_source: PathLikeValue | None) -> DirectoryLoadResult:
         result = self.loader.load_with_report(raw_source)
-        if result.report.failures:
+        ingestion_error_policy = getattr(
+            getattr(self.loader, "config", None),
+            "error_policy",
+            "raise",
+        )
+        if result.report.failures and ingestion_error_policy != "skip":
             raise RuntimeError(
                 f"Ingestion reported {len(result.report.failures)} failed source files."
+            )
+        if result.report.failures:
+            self.logger.warning(
+                "Skipped %d invalid source files under the configured ingestion "
+                "error policy.",
+                len(result.report.failures),
             )
         if not result.stocks:
             raise RuntimeError("Ingestion produced an empty stock universe.")
@@ -351,7 +689,7 @@ class DailyPreparationCoordinator:
             )
         return result
 
-    def _generate_per_symbol_features(
+    def _run_per_symbol_features(
         self,
         processed_references: tuple[ArtifactReference, ...],
     ) -> DiskFeatureGenerationResult:
@@ -368,7 +706,7 @@ class DailyPreparationCoordinator:
             )
         return result
 
-    def _generate_cross_sectional_features(
+    def _run_cross_sectional_features(
         self,
         feature_references: tuple[ArtifactReference, ...],
     ) -> DiskCrossSectionalReport:

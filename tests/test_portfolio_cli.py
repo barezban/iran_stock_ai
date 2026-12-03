@@ -246,6 +246,32 @@ def test_build_portfolio_delegates_to_coordinator(tmp_path) -> None:
     assert observed["trading_sessions"] == (DATE,)
 
 
+def test_cli_target_schema_option_builds_matching_portfolio_policy(tmp_path) -> None:
+    settings = Settings(paths=Paths(project_root=tmp_path))
+    config = build_portfolio.config_from_settings(
+        settings,
+        target_schema_version="2",
+    )
+    args = build_portfolio.build_parser().parse_args(
+        [
+            "--prediction-reference",
+            "prediction.json",
+            "--holdings-reference",
+            "holdings.json",
+            "--position-count",
+            "2",
+            "--tradability-snapshot",
+            "tradability.json",
+            "--target-schema-version",
+            "2",
+        ]
+    )
+
+    assert args.target_schema_version == "2"
+    assert config.target_schema_version == "2"
+    assert config.output.schema_version == "2"
+
+
 def test_cli_emits_atomic_decision_reference_and_summary(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -312,6 +338,7 @@ def test_cli_emits_atomic_decision_reference_and_summary(
     assert request.approved_symbols == ("AAA", "BBB")
     assert observed["tradability"] == tradability
     assert observed["covariance"] == covariance
+    assert observed["target_schema_version"] == "1"
     payload = json.loads(capsys.readouterr().out)
     assert payload["decision_artifact_id"] == _digest("portfolio-generation")
     assert payload["decision_reference"]["artifact_id"] == (
@@ -322,6 +349,7 @@ def test_cli_emits_atomic_decision_reference_and_summary(
     assert payload["rejected_count"] == 2
     assert payload["order_intent_count"] == 3
     assert payload["champion_generation"] == 3
+    assert payload["target_schema_version"] == "1"
     assert payload["requested_position_count"] == 4
     assert payload["trading_date"] == "2026-09-07"
 

@@ -17,13 +17,17 @@ SignalAvailability = Literal["after_close"]
 EntryPolicy = Literal["next_session_open"]
 ExitPolicy = Literal["fixed_horizon"]
 ExitTiming = Literal["holding_period_close"]
+BarrierPricePolicy = Literal["daily_high_low"]
+SameCandleBarrierPolicy = Literal["stop_first"]
 CohortAllocationPolicy = Literal["equal_horizon_sleeves"]
 LockedLimitFillPolicy = Literal["no_fill"]
-CorporateActionPolicy = Literal["reject_unadjusted"]
+CorporateActionPolicy = Literal["reject_unadjusted", "unavailable"]
+ExecutionMetadataPolicy = Literal["require_explicit", "observed_ohlcv_proxy"]
 BenchmarkKind = Literal["equal_weight_universe", "explicit_artifact"]
 BenchmarkMissingPricePolicy = Literal["carry_last_price"]
 AnnualizationPolicy = Literal["observed_calendar"]
 BacktestErrorPolicy = Literal["raise", "collect"]
+OOFOverlapPolicy = Literal["raise", "earliest_fold_per_date"]
 
 
 def _integer(
@@ -147,6 +151,7 @@ class SignalPolicyConfig:
     maximum_median_time_to_peak: float | None = None
     forecast_score_epsilon: float = 1e-8
     require_complete_forecasts: bool = True
+    oof_overlap_policy: OOFOverlapPolicy = "raise"
     maximum_collision_examples: int = 20
 
     def __post_init__(self) -> None:
@@ -220,6 +225,8 @@ class SignalPolicyConfig:
         )
         if not isinstance(self.require_complete_forecasts, bool):
             raise TypeError("require_complete_forecasts must be boolean.")
+        if self.oof_overlap_policy not in {"raise", "earliest_fold_per_date"}:
+            raise ValueError("Unsupported oof_overlap_policy.")
         object.__setattr__(
             self,
             "maximum_collision_examples",
@@ -450,6 +457,10 @@ class TransactionCostSchedule:
     sell_tax_bps: float = 50.0
     buy_slippage_bps: float = 10.0
     sell_slippage_bps: float = 10.0
+    stop_loss_sell_slippage_bps: float | None = None
+    take_profit_sell_slippage_bps: float | None = 0.0
+    timeout_sell_slippage_bps: float | None = None
+    delayed_exit_sell_slippage_bps: float | None = None
     minimum_brokerage: float = 0.0
 
     def __post_init__(self) -> None:
@@ -484,6 +495,18 @@ class TransactionCostSchedule:
                     maximum=10_000.0,
                 ),
             )
+        for name in (
+            "stop_loss_sell_slippage_bps",
+            "take_profit_sell_slippage_bps",
+            "timeout_sell_slippage_bps",
+            "delayed_exit_sell_slippage_bps",
+        ):
+            raw = getattr(self, name)
+            if raw is not None:
+                value = _finite(name, raw, minimum=0.0, maximum=10_000.0)
+                if value >= 10_000.0:
+                    raise ValueError(f"{name} must be below 10,000.")
+                object.__setattr__(self, name, value)
         if self.buy_slippage_bps >= 10_000.0:
             raise ValueError("buy_slippage_bps must be below 10,000.")
         if self.sell_slippage_bps >= 10_000.0:
@@ -562,6 +585,7 @@ class TradingConstraintConfig:
     enforce_price_limits: bool = True
     locked_limit_fill_policy: LockedLimitFillPolicy = "no_fill"
     corporate_action_policy: CorporateActionPolicy = "reject_unadjusted"
+    execution_metadata_policy: ExecutionMetadataPolicy = "require_explicit"
     delay_unfilled_exits: bool = True
 
     def __post_init__(self) -> None:
@@ -587,9 +611,27 @@ class TradingConstraintConfig:
             _choice(
                 "corporate_action_policy",
                 self.corporate_action_policy,
-                ("reject_unadjusted",),
+                ("reject_unadjusted", "unavailable"),
             ),
         )
+        object.__setattr__(
+            self,
+            "execution_metadata_policy",
+            _choice(
+                "execution_metadata_policy",
+                self.execution_metadata_policy,
+                ("require_explicit", "observed_ohlcv_proxy"),
+            ),
+        )
+        if self.execution_metadata_policy == "observed_ohlcv_proxy":
+            if self.corporate_action_policy != "unavailable":
+                raise ValueError(
+                    "observed_ohlcv_proxy requires corporate_action_policy='unavailable'."
+                )
+            if self.require_explicit_tradability:
+                raise ValueError(
+                    "observed_ohlcv_proxy requires require_explicit_tradability=False."
+                )
         if not self.delay_unfilled_exits:
             raise ValueError(
                 "The fixed-horizon baseline requires delayed unfilled exits."
@@ -604,6 +646,8 @@ class ExitPolicyConfig:
     exit_timing: ExitTiming = "holding_period_close"
     count_tradable_sessions_only: bool = True
     trigger_price_column: str = FINAL
+    barrier_price_policy: BarrierPricePolicy = "daily_high_low"
+    same_candle_barrier_policy: SameCandleBarrierPolicy = "stop_first"
     profit_target_return: float | None = None
     stop_loss_return: float | None = None
     trailing_stop_drawdown: float | None = None
@@ -637,6 +681,24 @@ class ExitPolicyConfig:
         if trigger_column not in (CLOSE, FINAL):
             raise ValueError("trigger_price_column must be Close or Final.")
         object.__setattr__(self, "trigger_price_column", trigger_column)
+        object.__setattr__(
+            self,
+            "barrier_price_policy",
+            _choice(
+                "barrier_price_policy",
+                self.barrier_price_policy,
+                ("daily_high_low",),
+            ),
+        )
+        object.__setattr__(
+            self,
+            "same_candle_barrier_policy",
+            _choice(
+                "same_candle_barrier_policy",
+                self.same_candle_barrier_policy,
+                ("stop_first",),
+            ),
+        )
         for name in (
             "profit_target_return",
             "stop_loss_return",
@@ -816,6 +878,75 @@ class BacktestMetricsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class BacktestAcceptanceConfig:
+    """Independent realized-strategy acceptance thresholds.
+
+    These research defaults are intentionally explicit and should be reviewed
+    before a production promotion decision.  The gate records evidence; it does
+    not suppress publication of a failed backtest.
+    """
+
+    minimum_closed_trades: int = 30
+    minimum_total_return: float = 0.0
+    minimum_excess_return: float = 0.0
+    minimum_sharpe_ratio: float = 0.0
+    maximum_drawdown: float = 0.25
+    minimum_profit_factor: float = 1.0
+    minimum_order_fill_rate: float = 0.80
+    maximum_total_cost_drag: float = 0.10
+    maximum_unresolved_positions: int = 0
+    allow_observed_ohlcv_proxy: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "minimum_closed_trades",
+            _integer("minimum_closed_trades", self.minimum_closed_trades),
+        )
+        object.__setattr__(
+            self,
+            "maximum_unresolved_positions",
+            _integer(
+                "maximum_unresolved_positions",
+                self.maximum_unresolved_positions,
+                allow_zero=True,
+            ),
+        )
+        for name in (
+            "minimum_total_return",
+            "minimum_excess_return",
+            "minimum_sharpe_ratio",
+        ):
+            object.__setattr__(self, name, _finite(name, getattr(self, name)))
+        object.__setattr__(
+            self,
+            "maximum_drawdown",
+            _unit_interval("maximum_drawdown", self.maximum_drawdown),
+        )
+        object.__setattr__(
+            self,
+            "minimum_profit_factor",
+            _finite(
+                "minimum_profit_factor",
+                self.minimum_profit_factor,
+                minimum=0.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "minimum_order_fill_rate",
+            _unit_interval("minimum_order_fill_rate", self.minimum_order_fill_rate),
+        )
+        object.__setattr__(
+            self,
+            "maximum_total_cost_drag",
+            _unit_interval("maximum_total_cost_drag", self.maximum_total_cost_drag),
+        )
+        if not isinstance(self.allow_observed_ohlcv_proxy, bool):
+            raise TypeError("allow_observed_ohlcv_proxy must be boolean.")
+
+
+@dataclass(frozen=True, slots=True)
 class BacktestConfig:
     """Complete configuration for horizon-specific held-out backtests."""
 
@@ -835,6 +966,9 @@ class BacktestConfig:
     exit_policy: ExitPolicyConfig = field(default_factory=ExitPolicyConfig)
     benchmark: BenchmarkConfig = field(default_factory=BenchmarkConfig)
     metrics: BacktestMetricsConfig = field(default_factory=BacktestMetricsConfig)
+    acceptance: BacktestAcceptanceConfig = field(
+        default_factory=BacktestAcceptanceConfig
+    )
     error_policy: BacktestErrorPolicy = "raise"
     schema_version: str = "1"
 
@@ -867,6 +1001,7 @@ class BacktestConfig:
             ("exit_policy", self.exit_policy, ExitPolicyConfig),
             ("benchmark", self.benchmark, BenchmarkConfig),
             ("metrics", self.metrics, BacktestMetricsConfig),
+            ("acceptance", self.acceptance, BacktestAcceptanceConfig),
         )
         for name, value, expected_type in nested:
             if not isinstance(value, expected_type):
@@ -875,6 +1010,16 @@ class BacktestConfig:
             raise ValueError(
                 "maximum_positions cannot be below signal selection_count."
             )
+        if self.constraints.execution_metadata_policy == "observed_ohlcv_proxy":
+            if self.portfolio.maximum_sector_weight != 1.0:
+                raise ValueError(
+                    "observed_ohlcv_proxy requires maximum_sector_weight=1.0 because "
+                    "sector metadata is unavailable."
+                )
+            if self.metrics.include_sector_diagnostics:
+                raise ValueError(
+                    "observed_ohlcv_proxy requires include_sector_diagnostics=False."
+                )
         maximum_time = self.signal.maximum_median_time_to_peak
         if maximum_time is not None and maximum_time > max(self.horizons):
             raise ValueError(
@@ -912,10 +1057,29 @@ class BacktestConfig:
                 maximum_positions=settings.buy_k * max(settings.forecast_horizons),
             ),
         )
+        execution = overrides.pop(
+            "execution",
+            ExecutionConfig(
+                entry_order_ttl_sessions=20,
+                maximum_exit_delay_sessions=20,
+            ),
+        )
+        exit_policy = overrides.pop(
+            "exit_policy",
+            ExitPolicyConfig(
+                trigger_price_column=CLOSE,
+                profit_target_return=0.10,
+                stop_loss_return=0.03,
+                barrier_price_policy="daily_high_low",
+                same_candle_barrier_policy="stop_first",
+            ),
+        )
         return cls(
             horizons=settings.forecast_horizons,
             signal=signal,
             portfolio=portfolio,
+            execution=execution,
+            exit_policy=exit_policy,
             **overrides,
         )
 
@@ -923,7 +1087,9 @@ class BacktestConfig:
 __all__ = [
     "AnnualizationPolicy",
     "BacktestConfig",
+    "BacktestAcceptanceConfig",
     "BacktestErrorPolicy",
+    "BarrierPricePolicy",
     "BacktestMetricsConfig",
     "BenchmarkConfig",
     "BenchmarkKind",
@@ -931,14 +1097,17 @@ __all__ = [
     "CohortAllocationPolicy",
     "CorporateActionPolicy",
     "EntryPolicy",
+    "ExecutionMetadataPolicy",
     "ExecutionConfig",
     "ExitPolicy",
     "ExitPolicyConfig",
     "ExitTiming",
     "LiquidityConfig",
     "LockedLimitFillPolicy",
+    "OOFOverlapPolicy",
     "PortfolioConfig",
     "SignalAvailability",
+    "SameCandleBarrierPolicy",
     "SignalPolicyConfig",
     "TradingConstraintConfig",
     "TransactionCostConfig",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pandas.testing as pdt
 import pytest
@@ -13,8 +14,12 @@ from src.targets import (
     ForwardPathCalculator,
     RelevanceScoreGenerator,
     TargetConfig,
+    TargetColumnsV2,
     TargetSet,
     TargetSetValidator,
+    ValidatedTargetArraysV1,
+    ValidatedTargetArraysV2,
+    ValidatedTargetArraysV3,
 )
 
 
@@ -40,6 +45,61 @@ def _stages(
     return forward, binary, complete, selected
 
 
+def _v2_stages(
+    prices: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, TargetConfig]:
+    config = TargetConfig(horizons=(3,), schema_version="2")
+    forward = ForwardPathCalculator(config).calculate(
+        _prices() if prices is None else prices,
+        symbol="TEST",
+    )
+    validator = TargetSetValidator(config)
+    columns = validator.schema.for_horizon(3)
+    assert isinstance(columns, TargetColumnsV2)
+    available = forward["LabelAvailable"].to_numpy(dtype=bool, copy=False)
+
+    binary = forward.copy(deep=True)
+    return_values = pd.array([pd.NA] * len(binary), dtype="Int8")
+    return_values[available] = (
+        forward.loc[available, columns.maximum_return].to_numpy()
+        >= float(np.asarray(config.return_threshold, dtype=config.float_dtype))
+    ).astype(np.int8)
+    adverse_values = pd.array([pd.NA] * len(binary), dtype="Int8")
+    adverse_values[available] = (
+        forward.loc[
+            available,
+            columns.maximum_adverse_excursion,
+        ].to_numpy()
+        <= float(
+            np.asarray(
+                config.maximum_drawdown_threshold,
+                dtype=config.float_dtype,
+            )
+        )
+    ).astype(np.int8)
+    binary[columns.return_at_least_threshold] = pd.Series(
+        return_values,
+        index=binary.index,
+    )
+    binary[columns.maximum_adverse_excursion_at_most_threshold] = pd.Series(
+        adverse_values,
+        index=binary.index,
+    )
+
+    complete = binary.copy(deep=True)
+    relevance = np.full(len(complete), np.nan, dtype=np.float64)
+    relevance[available] = validator.calculate_relevance(
+        forward.loc[available, columns.maximum_return].to_numpy(dtype=np.float64),
+        forward.loc[available, columns.pre_peak_drawdown].to_numpy(dtype=np.float64),
+        forward.loc[available, columns.time_to_peak].to_numpy(dtype=np.float64),
+    )
+    complete[columns.relevance_score] = relevance.astype(
+        config.float_dtype,
+        copy=False,
+    )
+    return forward, binary, complete, config
+
+
 def test_validator_supports_all_three_lifecycle_stages() -> None:
     forward, binary, complete, config = _stages()
     validator = TargetSetValidator(config)
@@ -58,6 +118,21 @@ def test_validator_supports_all_three_lifecycle_stages() -> None:
     assert complete_report.unavailable_rows == 5
     assert complete_report.availability_rate == pytest.approx(9 / 14)
     assert len(complete_report.data_fingerprint) == 64
+
+
+def test_v1_validated_arrays_expose_pre_peak_compatibility_view() -> None:
+    forward, _, _, config = _stages()
+    arrays = TargetSetValidator(config).validate_arrays(
+        forward,
+        stage="forward_path",
+    )
+
+    assert arrays.maximum_adverse_excursion is None
+    assert np.array_equal(
+        arrays.pre_peak_drawdown,
+        arrays.maximum_drawdown,
+        equal_nan=True,
+    )
 
 
 def test_target_set_owns_and_validates_complete_data() -> None:
@@ -247,3 +322,168 @@ def test_validator_and_generators_reject_wrong_input_types() -> None:
         RelevanceScoreGenerator(config).generate(None)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="TargetConfig"):
         TargetSetValidator(0)  # type: ignore[arg-type]
+
+
+def test_v2_validator_exposes_both_downside_arrays_at_every_stage() -> None:
+    forward, binary, complete, config = _v2_stages()
+    validator = TargetSetValidator(config)
+
+    forward_arrays = validator.validate_arrays(forward, stage="forward_path")
+    binary_arrays = validator.validate_arrays(binary, stage="binary")
+    complete_arrays = validator.validate_arrays(complete, stage="complete")
+    target_set = TargetSet(complete, config)
+
+    assert forward_arrays.maximum_adverse_excursion is not None
+    assert np.array_equal(
+        forward_arrays.pre_peak_drawdown,
+        forward_arrays.maximum_drawdown,
+        equal_nan=True,
+    )
+    assert np.array_equal(
+        forward_arrays.maximum_adverse_excursion,
+        binary_arrays.maximum_adverse_excursion,
+        equal_nan=True,
+    )
+    assert np.array_equal(
+        binary_arrays.maximum_adverse_excursion,
+        complete_arrays.maximum_adverse_excursion,
+        equal_nan=True,
+    )
+    assert target_set.validation.schema_version == "2"
+    assert isinstance(forward_arrays, ValidatedTargetArraysV2)
+    assert isinstance(binary_arrays, ValidatedTargetArraysV2)
+    assert isinstance(complete_arrays, ValidatedTargetArraysV2)
+    assert forward_arrays.schema_version == "2"
+
+
+def test_v1_validator_returns_schema_specific_arrays() -> None:
+    forward, binary, complete, config = _stages(
+        TargetConfig(horizons=(3,))
+    )
+    validator = TargetSetValidator(config)
+
+    for frame, stage in (
+        (forward, "forward_path"),
+        (binary, "binary"),
+        (complete, "complete"),
+    ):
+        arrays = validator.validate_arrays(frame, stage=stage)
+        assert isinstance(arrays, ValidatedTargetArraysV1)
+        assert arrays.schema_version == "1"
+        assert arrays.maximum_adverse_excursion is None
+        assert np.array_equal(
+            arrays.maximum_drawdown,
+            arrays.pre_peak_drawdown,
+            equal_nan=True,
+        )
+
+
+def test_v3_array_contract_contains_only_active_continuous_targets() -> None:
+    values = np.asarray([0.1], dtype=np.float64)
+    arrays = ValidatedTargetArraysV3(
+        available=np.asarray([True]),
+        horizons=np.asarray([5]),
+        maximum_return=values,
+        schema_version="3",
+        maximum_adverse_excursion=np.asarray([0.03], dtype=np.float64),
+    )
+
+    assert arrays.schema_version == "3"
+    assert arrays.maximum_return[0] == pytest.approx(0.1)
+    assert arrays.maximum_adverse_excursion[0] == pytest.approx(0.03)
+    assert not hasattr(arrays, "pre_peak_drawdown")
+    assert not hasattr(arrays, "time_to_peak")
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "message"),
+    [
+        ("Target_PrePeakDrawdown", -0.01, "Pre-peak drawdown"),
+        ("Target_PrePeakDrawdown", 1.01, "Pre-peak drawdown"),
+        ("Target_MaxAdverseExcursion", -0.01, "Maximum adverse excursion"),
+        ("Target_MaxAdverseExcursion", 1.01, "Maximum adverse excursion"),
+    ],
+)
+def test_v2_validator_rejects_downside_values_outside_unit_interval(
+    column: str,
+    value: float,
+    message: str,
+) -> None:
+    forward, _, _, config = _v2_stages()
+    malformed = forward.copy(deep=True)
+    malformed.loc[0, column] = value
+
+    with pytest.raises(DataValidationError, match=message):
+        TargetSetValidator(config).validate(malformed, stage="forward_path")
+
+
+def test_v2_validator_rejects_mae_smaller_than_pre_peak_drawdown() -> None:
+    forward, _, _, config = _v2_stages()
+    malformed = forward.copy(deep=True)
+    malformed.loc[0, "Target_PrePeakDrawdown"] = np.float32(0.20)
+    malformed.loc[0, "Target_MaxAdverseExcursion"] = np.float32(0.10)
+
+    with pytest.raises(DataValidationError, match="cannot be smaller"):
+        TargetSetValidator(config).validate(malformed, stage="forward_path")
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["Target_PrePeakDrawdown", "Target_MaxAdverseExcursion"],
+)
+def test_v2_validator_requires_missing_downside_values_on_unavailable_rows(
+    column: str,
+) -> None:
+    forward, _, _, config = _v2_stages()
+    malformed = forward.copy(deep=True)
+    unavailable = malformed.index[~malformed["LabelAvailable"]][0]
+    malformed.loc[unavailable, column] = np.float32(0.0)
+
+    with pytest.raises(DataValidationError, match="Unavailable forward paths"):
+        TargetSetValidator(config).validate(malformed, stage="forward_path")
+
+
+def test_v2_validator_requires_configured_dtype_for_mae() -> None:
+    forward, _, _, config = _v2_stages()
+    malformed = forward.copy(deep=True)
+    malformed["Target_MaxAdverseExcursion"] = malformed[
+        "Target_MaxAdverseExcursion"
+    ].astype("float64")
+
+    with pytest.raises(DataValidationError, match="must use float32"):
+        TargetSetValidator(config).validate(malformed, stage="forward_path")
+
+
+def test_v2_binary_consistency_uses_mae_instead_of_pre_peak_drawdown() -> None:
+    prices = _prices()
+    prices.loc[pd.Timestamp("2024-01-04"), LOW] = 70.0
+    _, binary, _, config = _v2_stages(prices)
+
+    assert binary.loc[0, "Target_PrePeakDrawdown"] == pytest.approx(0.05)
+    assert binary.loc[0, "Target_MaxAdverseExcursion"] == pytest.approx(0.30)
+    assert binary.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] == 0
+
+    inconsistent = binary.copy(deep=True)
+    inconsistent.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] = 1
+    with pytest.raises(DataValidationError, match="inconsistent"):
+        TargetSetValidator(config).validate(inconsistent, stage="binary")
+
+
+def test_v2_relevance_uses_pre_peak_drawdown_not_mae() -> None:
+    shallow_prices = _prices()
+    deep_prices = _prices()
+    deep_prices.loc[pd.Timestamp("2024-01-04"), LOW] = 70.0
+    _, _, shallow, shallow_config = _v2_stages(shallow_prices)
+    _, _, deep, deep_config = _v2_stages(deep_prices)
+
+    TargetSetValidator(shallow_config).validate(shallow, stage="complete")
+    TargetSetValidator(deep_config).validate(deep, stage="complete")
+    assert shallow.loc[0, "Target_PrePeakDrawdown"] == deep.loc[
+        0,
+        "Target_PrePeakDrawdown",
+    ]
+    assert shallow.loc[0, "Target_MaxAdverseExcursion"] < deep.loc[
+        0,
+        "Target_MaxAdverseExcursion",
+    ]
+    assert shallow.loc[0, "Target_Relevance"] == deep.loc[0, "Target_Relevance"]

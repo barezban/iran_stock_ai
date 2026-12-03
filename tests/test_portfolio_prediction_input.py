@@ -8,12 +8,6 @@ import joblib
 import pandas as pd
 import pytest
 
-from config.constants import (
-    TARGET_MAX_DRAWDOWN,
-    TARGET_MAX_RETURN,
-    TARGET_RELEVANCE,
-    TARGET_TIME_TO_PEAK,
-)
 from config.paths import Paths
 from src.core.artifacts import (
     ArtifactColumn,
@@ -27,15 +21,12 @@ from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
 from src.inference import (
     DAILY_INFERENCE_FORMAT_VERSION,
-    DAILY_INFERENCE_SCHEMA_VERSION,
     DAILY_PREDICTION_PAYLOAD,
-    DRAWDOWN_CLASSIFICATION_TARGET,
-    RETURN_CLASSIFICATION_TARGET,
     DailyInferenceConfig,
 )
-from src.models.contracts import ModelFamily
 from src.portfolio import (
     HoldingsSnapshot,
+    PortfolioConfig,
     PortfolioDecisionRequest,
     PortfolioPredictionInputValidator,
 )
@@ -60,22 +51,11 @@ def _source(stage: ArtifactStage, label: str) -> ArtifactReference:
     )
 
 
-def _lineage_columns(key) -> tuple[str, str]:
-    if key.family is ModelFamily.QUANTILE:
-        prefix = {
-            TARGET_MAX_RETURN: "MaximumReturn",
-            TARGET_MAX_DRAWDOWN: "MaximumDrawdown",
-            TARGET_TIME_TO_PEAK: "TimeToPeak",
-        }[key.target_name]
-    elif key.family is ModelFamily.CLASSIFICATION:
-        prefix = {
-            RETURN_CLASSIFICATION_TARGET: "ReturnClassifier",
-            DRAWDOWN_CLASSIFICATION_TARGET: "DrawdownClassifier",
-        }[key.target_name]
-    else:
-        assert key.family is ModelFamily.RANKING
-        assert key.target_name == TARGET_RELEVANCE
-        prefix = "Ranking"
+def _lineage_columns(
+    key,
+    config: DailyInferenceConfig,
+) -> tuple[str, str]:
+    prefix = config.lineage_prefix(key)
     return f"{prefix}ModelArtifactId", f"{prefix}FeatureSchemaFingerprint"
 
 
@@ -163,7 +143,7 @@ def _prediction_frame(
     for key in config.expected_model_keys():
         model = _source(ArtifactStage.MODELS, f"model:{key.name}")
         schema_fingerprint = _digest(f"schema:{key.name}")
-        model_column, schema_column = _lineage_columns(key)
+        model_column, schema_column = _lineage_columns(key, config)
         rows_for_horizon = frame["Horizon"] == key.horizon
         frame.loc[rows_for_horizon, model_column] = model.artifact_id
         frame.loc[rows_for_horizon, schema_column] = schema_fingerprint
@@ -181,6 +161,7 @@ def _publish(
     frame: pd.DataFrame,
     attributes: dict[str, object],
     sources: tuple[ArtifactReference, ...],
+    config: DailyInferenceConfig | None = None,
 ) -> ArtifactReference:
     staging = Path(paths.data_dir) / "staging"
     staging.mkdir(parents=True, exist_ok=True)
@@ -192,11 +173,12 @@ def _publish(
         size_bytes=payload.stat().st_size,
         rows=len(frame),
     )
-    inference = DailyInferenceConfig()
+    inference = config or DailyInferenceConfig()
+    assert inference.output is not None
     manifest = ArtifactManifest.create(
         stage=ArtifactStage.PREDICTIONS,
         name=f"daily_champion_predictions:{DATE.date().isoformat()}",
-        schema_version=DAILY_INFERENCE_SCHEMA_VERSION,
+        schema_version=inference.output.schema_version,
         storage_format="joblib",
         format_version=DAILY_INFERENCE_FORMAT_VERSION,
         producer="test",
@@ -351,3 +333,38 @@ def test_validated_input_retains_exact_feature_champion_and_holdings_lineage(
     assert lineage.champion_generation == attributes["champion_generation"]
     assert lineage.holdings_snapshot_id == request.holdings.snapshot_id
     assert lineage.holdings_data_fingerprint == request.holdings.data_fingerprint
+
+
+def test_schema_v2_accepts_complete_four_quantile_prediction_contract(tmp_path) -> None:
+    paths = Paths(project_root=tmp_path)
+    portfolio = PortfolioConfig(target_schema_version="2")
+    inference = DailyInferenceConfig.from_target_config(portfolio.target_config)
+    frame, attributes, sources = _prediction_frame(inference)
+    reference = _publish(paths, frame, attributes, sources, inference)
+
+    validated = PortfolioPredictionInputValidator(
+        paths,
+        config=portfolio,
+        inference_config=inference,
+    ).read(_request(reference))
+
+    assert validated.lineage.target_schema_version == "2"
+    assert validated.lineage.prediction_reference == reference
+    assert len(inference.expected_model_keys()) == 14
+    assert "PrePeakDrawdownQ50" in validated.dataframe
+    assert "MaximumAdverseExcursionQ50" in validated.dataframe
+    assert (
+        "MaxAdverseExcursionAtMost5PctCalibratedProbability"
+        in validated.dataframe
+    )
+
+
+def test_prediction_validator_rejects_cross_schema_configuration(tmp_path) -> None:
+    paths = Paths(project_root=tmp_path)
+
+    with pytest.raises(ValueError, match="identical target schema"):
+        PortfolioPredictionInputValidator(
+            paths,
+            config=PortfolioConfig(target_schema_version="2"),
+            inference_config=DailyInferenceConfig(),
+        )

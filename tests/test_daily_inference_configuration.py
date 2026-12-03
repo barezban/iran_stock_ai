@@ -4,8 +4,13 @@ from dataclasses import replace
 
 import pytest
 
+from config.constants import (
+    TARGET_MAX_ADVERSE_EXCURSION,
+    TARGET_PRE_PEAK_DRAWDOWN,
+)
 from src.inference import DailyInferenceConfig, DailyInferenceOutputSchema
 from src.models.contracts import ModelFamily
+from src.targets import TargetConfig
 
 
 def test_default_inference_policy_has_exact_two_horizon_coverage() -> None:
@@ -39,6 +44,70 @@ def test_output_schema_is_wide_unique_and_stably_ordered() -> None:
     assert "ChampionBundleId" in schema.columns
     assert "FeatureArtifactId" in schema.columns
     assert "InferenceConfigurationFingerprint" == schema.columns[-1]
+
+
+def test_schema_v2_inference_policy_requires_four_quantile_models_per_horizon() -> None:
+    target = TargetConfig(schema_version="2")
+    config = DailyInferenceConfig.from_target_config(target)
+    keys = config.expected_model_keys()
+
+    assert config.target_schema_version == "2"
+    assert config.expected_models_per_horizon == 7
+    assert len(keys) == 14
+    assert config.quantile_targets == (
+        "Target_MaxReturn",
+        TARGET_PRE_PEAK_DRAWDOWN,
+        TARGET_MAX_ADVERSE_EXCURSION,
+        "Target_TimeToPeak",
+    )
+    for horizon in config.horizons:
+        families = [key.family for key in keys if key.horizon == horizon]
+        assert families.count(ModelFamily.QUANTILE) == 4
+        assert families.count(ModelFamily.CLASSIFICATION) == 2
+        assert families.count(ModelFamily.RANKING) == 1
+    assert config.output.schema_version == "3"
+    assert "PrePeakDrawdownQ50" in config.output.columns
+    assert "MaximumAdverseExcursionQ50" in config.output.columns
+    assert (
+        "MaxAdverseExcursionAtMost5PctCalibratedProbability"
+        in config.output.columns
+    )
+    assert "PrePeakDrawdownModelArtifactId" in config.output.columns
+    assert "MaximumAdverseExcursionModelArtifactId" in config.output.columns
+    assert "MaxAdverseExcursionClassifierModelArtifactId" in config.output.columns
+
+
+def test_inference_configuration_rejects_cross_schema_target_routes() -> None:
+    with pytest.raises(ValueError, match="4 unique non-blank names"):
+        DailyInferenceConfig(
+            target_schema_version="2",
+            quantile_targets=(
+                "Target_MaxReturn",
+                "Target_MaxDrawdown",
+                "Target_TimeToPeak",
+            ),
+        )
+
+
+def test_target_derived_inference_preserves_custom_threshold_identities() -> None:
+    config = DailyInferenceConfig.from_target_config(
+        TargetConfig(
+            horizons=(10,),
+            schema_version="2",
+            return_threshold=0.15,
+            maximum_drawdown_threshold=0.075,
+        )
+    )
+
+    assert config.classification_targets == (
+        "Target_ReturnAtLeast15Pct",
+        "Target_MaxAdverseExcursionAtMost7p5Pct",
+    )
+    assert "ReturnAtLeast15PctCalibratedProbability" in config.output.columns
+    assert (
+        "MaxAdverseExcursionAtMost7p5PctCalibratedProbability"
+        in config.output.columns
+    )
 
 
 def test_configuration_fingerprint_is_stable_and_policy_sensitive() -> None:

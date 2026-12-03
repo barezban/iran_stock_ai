@@ -46,6 +46,10 @@ class PortfolioHorizonCombiner:
             raise ArtifactContractError(
                 "Risk-filter result used a different portfolio policy."
             )
+        if filtered.lineage.target_schema_version != self.config.target_schema_version:
+            raise ArtifactContractError(
+                "Risk-filter target schema differs from portfolio policy."
+            )
         policy = self.config.horizon_combination
         if policy.method != "weighted_mean_conservative_risk":
             raise ArtifactContractError("Horizon-combination method is unsupported.")
@@ -59,6 +63,11 @@ class PortfolioHorizonCombiner:
             list
         )
         for candidate in filtered.accepted:
+            if candidate.downside_safety_target != self.config.downside_safety_target:
+                raise ArtifactContractError(
+                    "Risk-approved candidate downside-safety target differs from "
+                    "portfolio policy."
+                )
             accepted_by_symbol[candidate.symbol].append(candidate)
         for rejection in filtered.rejected:
             rejected_by_symbol[rejection.symbol].append(rejection)
@@ -134,7 +143,7 @@ class PortfolioHorizonCombiner:
             combined_expected_return=weighted("expected_return"),
             combined_return_probability=weighted("return_probability"),
             combined_drawdown_safety_probability=min(
-                value.drawdown_safety_probability for value in candidates
+                value.downside_safety_probability for value in candidates
             ),
             combined_downside_risk=max(
                 value.downside_risk for value in candidates
@@ -144,6 +153,7 @@ class PortfolioHorizonCombiner:
             source_candidate_fingerprints=tuple(
                 value.data_fingerprint for value in candidates
             ),
+            downside_safety_target=self.config.downside_safety_target,
         )
 
     def _rejection(

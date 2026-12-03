@@ -459,17 +459,18 @@ class UnifiedModelTrainingCoordinator:
         folds_by_horizon: dict[int, set[int]] = defaultdict(set)
         for specification in plan.specifications:
             key = specification.key
-            target_columns = schema.for_horizon(key.horizon)
-            if key.target_name in target_columns.quantile_regression:
-                expected_family = ModelFamily.QUANTILE
-            elif key.target_name in target_columns.classification:
-                expected_family = ModelFamily.CLASSIFICATION
-            elif key.target_name == target_columns.relevance_score:
-                expected_family = ModelFamily.RANKING
-            else:
+            try:
+                task = schema.prediction_task(key.horizon, key.target_name)
+            except (TypeError, ValueError) as error:
                 raise ModelTrainingError(
                     f"Unsupported configured model target: {key.target_name!r}."
-                )
+                ) from error
+            if task == "regression":
+                expected_family = ModelFamily.QUANTILE
+            elif task == "classification":
+                expected_family = ModelFamily.CLASSIFICATION
+            else:
+                expected_family = ModelFamily.RANKING
             if key.family is not expected_family:
                 raise ModelTrainingError(
                     f"Target {key.target_name!r} requires the "

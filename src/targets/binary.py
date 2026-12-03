@@ -45,21 +45,27 @@ class BinaryOutcomeGenerator:
         return_threshold = float(
             np.asarray(self.config.return_threshold, dtype=self.config.float_dtype)
         )
-        drawdown_threshold = float(
+        downside_threshold = float(
             np.asarray(
                 self.config.maximum_drawdown_threshold,
                 dtype=self.config.float_dtype,
             )
         )
+        downside = (
+            arrays.maximum_adverse_excursion
+            if arrays.maximum_adverse_excursion is not None
+            else arrays.pre_peak_drawdown
+        )
+        downside_target = columns.classification[1]
         result = frame.copy(deep=True)
         result[columns.return_at_least_threshold] = self._nullable_binary(
             arrays.available,
             arrays.maximum_return >= return_threshold,
             index=frame.index,
         )
-        result[columns.drawdown_at_most_threshold] = self._nullable_binary(
+        result[downside_target] = self._nullable_binary(
             arrays.available,
-            arrays.maximum_drawdown <= drawdown_threshold,
+            downside <= downside_threshold,
             index=frame.index,
         )
         TargetSetValidator(self.config).validate_arrays(result, stage="binary")

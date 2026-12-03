@@ -31,11 +31,16 @@ Public imports are available from `src.evaluation.metrics`.
 
 ## 1. Quantile forecasting
 
-The targets are maximum return, maximum drawdown before the peak, and time to
-peak. Q10, Q50 and Q90 are conditional quantiles, not three possible scenarios
-with equal probabilities. Q50 is a **median**, not necessarily an expected mean.
-For drawdown and time, smaller values are generally preferable; Q90 is therefore
-not automatically an optimistic outcome.
+Schema v1 evaluates maximum return, its legacy pre-peak drawdown target, and
+time to peak. Schema v2 evaluates maximum return, `Target_PrePeakDrawdown`,
+`Target_MaxAdverseExcursion`, and time to peak as four independent routes.
+Schema v3 evaluates only `Target_MaxReturn` and
+`Target_MaxAdverseExcursion` as quantile routes; pre-peak drawdown and time to
+peak are not evaluation targets in v3. Q10, Q50 and Q90 are conditional
+quantiles, not three possible scenarios with equal probabilities. Q50 is a
+**median**, not necessarily an expected mean. For loss-magnitude targets,
+smaller values are generally preferable; Q90 is therefore not automatically an
+optimistic outcome.
 
 Names use `raw_` for original predictions and `effective_` for predictions after
 the configured crossing policy. They may be identical when no correction occurs.
@@ -92,10 +97,10 @@ The quantile evaluator also emits these metrics for each representation:
 | `{prefix}_map_at_{k}` | Mean daily AP@K using realized Top-K membership as relevant | Maximize |
 | `{prefix}_top_{k}_mean_realized_target` | Mean actual target among selected stocks, averaged over eligible dates | Maximize for return; minimize for drawdown/time |
 
-Selection favors larger maximum returns and smaller drawdowns/times. Return
-relevance is shifted upward if necessary to be nonnegative. Drawdown/time
+Selection favors larger maximum returns and smaller loss magnitudes/times.
+Return relevance is shifted upward if necessary to be nonnegative. Downside/time
 relevance is the daily maximum minus the observed target, and scores are negated.
-Spearman still compares observed versus predicted target values: a good drawdown
+Spearman still compares observed versus predicted target values: a good downside
 forecast should have **positive**, not negative, correlation.
 
 These Top-K target statistics are not executable portfolio returns. In
@@ -105,9 +110,11 @@ achievable exit price.
 ## 2. Binary classifiers
 
 Let `y` be 0 or 1 and `p` be the predicted probability of **y = 1**.
-Always confirm the target definition: `DrawdownAtMost5Pct` is the limited-drawdown
-event, not its complementary event of breaching the drawdown limit. Its meaning
-also depends on the configured drawdown path/window definition.
+Always confirm the target definition. In schema v1, `DrawdownAtMost5Pct` is the
+limited pre-peak-drawdown event. In schema v2,
+`MaxAdverseExcursionAtMost5Pct` is the full-horizon limited-adverse-excursion
+event. Both encode safety as `1`, not the complementary event of breaching the
+configured limit.
 
 `{prefix}` is `raw` or `calibrated`. Calibration adjusts probability values; it
 does not guarantee profitable trades or remove temporal distribution changes.
@@ -220,7 +227,9 @@ correlation. The metric's `groups` count describes defined aggregated groups.
 The coordinator adds names beyond this package's direct family metrics:
 
 - `baseline__<metric>`: the corresponding metric of a fold-specific baseline
-  fitted using training data only.
+  fitted using training data only. Baselines are keyed by exact target, horizon,
+  fold, and partition; the two schema-v2 downside targets never share fitted
+  baseline values or acceptance evidence.
 - `improvement__<metric>`: `baseline - model` for minimized losses, or
   `model - baseline` for maximized scores. Positive is better; these are absolute
   differences. Improvement for directionless diagnostics is undefined.

@@ -19,7 +19,12 @@ from src.core.cache import fingerprint
 from src.core.exceptions import DataValidationError
 
 from .configuration import TargetConfig
-from .schema import TargetNameSchema
+from .schema import (
+    TargetColumns,
+    TargetColumnsV2,
+    TargetColumnsV3,
+    TargetNameSchema,
+)
 
 
 TargetValidationStage: TypeAlias = Literal["forward_path", "binary", "complete"]
@@ -48,13 +53,58 @@ class TargetValidationReport:
 
 @dataclass(frozen=True, slots=True)
 class ValidatedTargetArrays:
-    """Validated numeric views reused by downstream target generators."""
+    """Common validated arrays shared by all target schema versions."""
 
     available: np.ndarray = field(repr=False)
     horizons: np.ndarray = field(repr=False)
     maximum_return: np.ndarray = field(repr=False)
+    schema_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedTargetArraysV1(ValidatedTargetArrays):
+    """Validated arrays for schema v1."""
+
     maximum_drawdown: np.ndarray = field(repr=False)
     time_to_peak: np.ndarray = field(repr=False)
+
+    @property
+    def pre_peak_drawdown(self) -> np.ndarray:
+        """Expose v1 drawdown under the v2-compatible name."""
+        return self.maximum_drawdown
+
+    @property
+    def maximum_adverse_excursion(self) -> None:
+        """Schema v1 has no maximum-adverse-excursion target."""
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedTargetArraysV2(ValidatedTargetArrays):
+    """Validated arrays for schema v2."""
+
+    pre_peak_drawdown: np.ndarray = field(repr=False)
+    maximum_adverse_excursion: np.ndarray = field(repr=False)
+    time_to_peak: np.ndarray = field(repr=False)
+
+    @property
+    def maximum_drawdown(self) -> np.ndarray:
+        """Expose the historical v1 name as a compatibility view."""
+        return self.pre_peak_drawdown
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedTargetArraysV3(ValidatedTargetArrays):
+    """Validated arrays for schema v3."""
+
+    maximum_adverse_excursion: np.ndarray = field(repr=False)
+
+
+ValidatedTargetArraySet: TypeAlias = (
+    ValidatedTargetArraysV1
+    | ValidatedTargetArraysV2
+    | ValidatedTargetArraysV3
+)
 
 
 class TargetSetValidator:
@@ -98,38 +148,69 @@ class TargetSetValidator:
         frame: pd.DataFrame,
         *,
         stage: TargetValidationStage,
-    ) -> ValidatedTargetArrays:
+    ) -> ValidatedTargetArraySet:
         """Validate a lifecycle stage and return reusable aligned arrays."""
         self._validate_stage(stage)
         self._validate_frame_and_schema(frame, stage)
         available, horizons = self._validate_identity(frame)
-        maximum_return, maximum_drawdown, time_to_peak = self._validate_continuous(
-            frame,
-            available,
-            horizons,
+        continuous = self._validate_continuous(frame, available, horizons)
+        columns = self.schema.for_horizon(self.config.horizons[0])
+        if isinstance(columns, TargetColumns):
+            arrays: ValidatedTargetArraySet = ValidatedTargetArraysV1(
+                available=available,
+                horizons=horizons,
+                maximum_return=continuous[0],
+                schema_version=self.schema.version,
+                maximum_drawdown=continuous[1],
+                time_to_peak=continuous[2],
+            )
+        elif isinstance(columns, TargetColumnsV2):
+            arrays = ValidatedTargetArraysV2(
+                available=available,
+                horizons=horizons,
+                maximum_return=continuous[0],
+                schema_version=self.schema.version,
+                pre_peak_drawdown=continuous[1],
+                maximum_adverse_excursion=continuous[2],
+                time_to_peak=continuous[3],
+            )
+        else:
+            arrays = ValidatedTargetArraysV3(
+                available=available,
+                horizons=horizons,
+                maximum_return=continuous[0],
+                schema_version=self.schema.version,
+                maximum_adverse_excursion=continuous[1],
+            )
+        maximum_return = arrays.maximum_return
+        pre_peak_drawdown = getattr(arrays, "pre_peak_drawdown", None)
+        if pre_peak_drawdown is None:
+            pre_peak_drawdown = getattr(arrays, "maximum_drawdown", None)
+        maximum_adverse_excursion = getattr(
+            arrays, "maximum_adverse_excursion", None
         )
+        time_to_peak = getattr(arrays, "time_to_peak", None)
         if stage in ("binary", "complete"):
             self._validate_binary(
                 frame,
                 available,
                 maximum_return,
-                maximum_drawdown,
+                pre_peak_drawdown,
+                maximum_adverse_excursion,
             )
         if stage == "complete":
             self._validate_relevance(
                 frame,
                 available,
                 maximum_return,
-                maximum_drawdown,
+                (
+                    maximum_adverse_excursion
+                    if isinstance(columns, TargetColumnsV3)
+                    else pre_peak_drawdown
+                ),
                 time_to_peak,
             )
-        return ValidatedTargetArrays(
-            available=available,
-            horizons=horizons,
-            maximum_return=maximum_return,
-            maximum_drawdown=maximum_drawdown,
-            time_to_peak=time_to_peak,
-        )
+        return arrays
 
     @staticmethod
     def _validate_stage(stage: str) -> None:
@@ -286,7 +367,7 @@ class TargetSetValidator:
         frame: pd.DataFrame,
         available: np.ndarray,
         horizons: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, ...]:
         columns = self.schema.for_horizon(self.config.horizons[0])
         for name in columns.quantile_regression:
             series = frame[name]
@@ -302,23 +383,55 @@ class TargetSetValidator:
         )
         if not np.isfinite(continuous[available]).all():
             raise DataValidationError(
-                "Available paths must contain finite MR, DD, and TP values."
+                "Available paths must contain finite continuous target values."
             )
         if not np.isnan(continuous[~available]).all():
             raise DataValidationError(
-                "Unavailable forward paths must have missing MR, DD, and TP values."
+                "Unavailable forward paths must have missing continuous target values."
             )
         maximum_return = continuous[:, 0]
-        maximum_drawdown = continuous[:, 1]
-        time_to_peak = continuous[:, 2]
+        if isinstance(columns, TargetColumns):
+            pre_peak_drawdown = continuous[:, 1]
+            maximum_adverse_excursion = None
+            time_to_peak = continuous[:, 2]
+        elif isinstance(columns, TargetColumnsV2):
+            pre_peak_drawdown = continuous[:, 1]
+            maximum_adverse_excursion = continuous[:, 2]
+            time_to_peak = continuous[:, 3]
+        else:
+            pre_peak_drawdown = None
+            maximum_adverse_excursion = continuous[:, 1]
+            time_to_peak = None
         if (maximum_return[available] <= -1.0).any():
             raise DataValidationError("Maximum return must be greater than -1.")
-        if (
-            (maximum_drawdown[available] < 0.0).any()
-            or (maximum_drawdown[available] > 1.0).any()
+        if pre_peak_drawdown is not None and (
+            (pre_peak_drawdown[available] < 0.0).any()
+            or (pre_peak_drawdown[available] > 1.0).any()
         ):
-            raise DataValidationError("Maximum drawdown must be in [0, 1].")
-        if (
+            name = (
+                "Pre-peak drawdown"
+                if isinstance(columns, TargetColumnsV2)
+                else "Maximum drawdown"
+            )
+            raise DataValidationError(f"{name} must be in [0, 1].")
+        if maximum_adverse_excursion is not None:
+            if (
+                (maximum_adverse_excursion[available] < 0.0).any()
+                or (maximum_adverse_excursion[available] > 1.0).any()
+            ):
+                raise DataValidationError(
+                    "Maximum adverse excursion must be in [0, 1]."
+                )
+            storage_tolerance = float(np.finfo(np.dtype(self.config.float_dtype)).eps)
+            if pre_peak_drawdown is not None and (
+                pre_peak_drawdown[available]
+                > maximum_adverse_excursion[available] + storage_tolerance
+            ).any():
+                raise DataValidationError(
+                    "Maximum adverse excursion cannot be smaller than "
+                    "pre-peak drawdown."
+                )
+        if time_to_peak is not None and (
             (time_to_peak[available] < 1.0).any()
             or (time_to_peak[available] > horizons[available]).any()
             or not np.equal(
@@ -329,14 +442,24 @@ class TargetSetValidator:
             raise DataValidationError(
                 "Time to peak must be an integer between 1 and Horizon."
             )
-        return maximum_return, maximum_drawdown, time_to_peak
+        if isinstance(columns, TargetColumns):
+            return maximum_return, pre_peak_drawdown, time_to_peak
+        if isinstance(columns, TargetColumnsV2):
+            return (
+                maximum_return,
+                pre_peak_drawdown,
+                maximum_adverse_excursion,
+                time_to_peak,
+            )
+        return maximum_return, maximum_adverse_excursion
 
     def _validate_binary(
         self,
         frame: pd.DataFrame,
         available: np.ndarray,
         maximum_return: np.ndarray,
-        maximum_drawdown: np.ndarray,
+        pre_peak_drawdown: np.ndarray,
+        maximum_adverse_excursion: np.ndarray | None,
     ) -> None:
         columns = self.schema.for_horizon(self.config.horizons[0])
         for name in columns.classification:
@@ -361,15 +484,21 @@ class TargetSetValidator:
         drawdown_threshold = self._stored_threshold(
             self.config.maximum_drawdown_threshold
         )
+        downside = (
+            maximum_adverse_excursion
+            if maximum_adverse_excursion is not None
+            else pre_peak_drawdown
+        )
         expected = np.column_stack(
             (
                 maximum_return[available] >= return_threshold,
-                maximum_drawdown[available] <= drawdown_threshold,
+                downside[available] <= drawdown_threshold,
             )
         ).astype(np.float64, copy=False)
         if not np.array_equal(binary[available], expected):
             raise DataValidationError(
-                "Binary outcomes are inconsistent with MR, DD, and configured thresholds."
+                "Binary outcomes are inconsistent with their continuous targets "
+                "and configured thresholds."
             )
 
     def _validate_relevance(
@@ -377,8 +506,8 @@ class TargetSetValidator:
         frame: pd.DataFrame,
         available: np.ndarray,
         maximum_return: np.ndarray,
-        maximum_drawdown: np.ndarray,
-        time_to_peak: np.ndarray,
+        downside: np.ndarray | None,
+        time_to_peak: np.ndarray | None,
     ) -> None:
         name = self.schema.for_horizon(
             self.config.horizons[0]
@@ -403,33 +532,56 @@ class TargetSetValidator:
             )
         expected = self.calculate_relevance(
             maximum_return[available],
-            maximum_drawdown[available],
-            time_to_peak[available],
+            downside[available] if downside is not None else None,
+            time_to_peak[available] if time_to_peak is not None else None,
         )
         if not np.array_equal(relevance[available], expected.astype(np.float64)):
             raise DataValidationError(
-                "Relevance scores are inconsistent with MR, DD, TP, and configuration."
+                "Relevance scores are inconsistent with maximum return, downside "
+                "risk, time to peak, and configuration."
             )
 
     def calculate_relevance(
         self,
         maximum_return: np.ndarray,
-        maximum_drawdown: np.ndarray,
-        time_to_peak: np.ndarray,
+        downside: np.ndarray | None,
+        time_to_peak: np.ndarray | None,
     ) -> np.ndarray:
-        """Return validated relevance values in the configured storage dtype."""
+        """Return the configured version-aware relevance score.
+
+        Formula v1/v2 use pre-peak downside and time-to-peak. Formula v3 uses
+        full-horizon maximum adverse excursion and deliberately omits time
+        decay. Stored decimal ratios are converted to percentage points for
+        every formula except the explicitly legacy ratio-based formula v1.
+        """
+        if downside is None:
+            raise DataValidationError("Relevance calculation requires downside values.")
+        if self.config.relevance_formula_version == "3":
+            if time_to_peak is not None:
+                raise DataValidationError(
+                    "Relevance formula v3 does not accept time-to-peak values."
+                )
+        elif time_to_peak is None:
+            raise DataValidationError(
+                "Historical relevance formulas require time-to-peak values."
+            )
+        input_scale = self.config.relevance_input_scale
+        maximum_return_points = maximum_return * input_scale
+        downside_points = downside * input_scale
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             values = (
                 np.power(
-                    np.maximum(maximum_return, 0.0),
+                    np.maximum(maximum_return_points, 0.0),
                     self.config.relevance_return_power,
                 )
-                * np.exp(-self.config.relevance_time_decay * time_to_peak)
                 / (
                     1.0
-                    + self.config.relevance_drawdown_weight * maximum_drawdown
+                    + self.config.relevance_drawdown_weight
+                    * downside_points
                 )
             )
+            if self.config.relevance_formula_version != "3":
+                values *= np.exp(-self.config.relevance_time_decay * time_to_peak)
         if not np.isfinite(values).all() or (values < 0.0).any():
             raise DataValidationError(
                 "Configured relevance formula produced invalid scores."

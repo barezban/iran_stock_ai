@@ -13,7 +13,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from config.constants import DATE_COLUMN, SYMBOL_COLUMN
+from config.constants import CLOSE, DATE_COLUMN, HIGH, LOW, OPEN, SYMBOL_COLUMN
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError, DataValidationError
 from src.core.provenance import configuration_fingerprint
@@ -21,6 +21,7 @@ from src.core.provenance import configuration_fingerprint
 from .configuration import BacktestConfig, ExitPolicyConfig
 from .contracts import BacktestKey
 from .execution_model import (
+    ExecutionEvent,
     ExecutionFill,
     ExecutionOrder,
     ExecutionOrderKind,
@@ -30,6 +31,7 @@ from .market_data import (
     IS_OBSERVED,
     IS_SUSPENDED,
     IS_TRADABLE,
+    BacktestMarketLookup,
     BacktestMarketPanel,
 )
 from .transaction_costs import TransactionSide
@@ -177,7 +179,7 @@ class ExitPosition:
         fill: ExecutionFill,
         *,
         horizon: int,
-    ) -> ExitPosition:
+    ) -> "ExitPosition":
         """Create an independent position lot from one completed entry fill."""
         if not isinstance(fill, ExecutionFill):
             raise TypeError("fill must be ExecutionFill.")
@@ -186,9 +188,7 @@ class ExitPosition:
             or fill.order.side is not TransactionSide.BUY
         ):
             raise ValueError("Only buy entry fills can create an ExitPosition.")
-        identity = sha256(
-            f"{fill.fill_id}|h{horizon}".encode("utf-8")
-        ).hexdigest()
+        identity = sha256(f"{fill.fill_id}|h{horizon}".encode("utf-8")).hexdigest()
         return cls(
             position_id=identity,
             symbol=fill.order.symbol,
@@ -200,6 +200,42 @@ class ExitPosition:
             horizon=horizon,
             currency=fill.order.currency,
             source_fingerprint=fill.data_fingerprint,
+        )
+
+
+@dataclass(slots=True)
+class ExitPositionState:
+    """Incremental causal state for one open position.
+
+    A state is advanced at most once per market session.  The three exit phases
+    then read the cached observation instead of rebuilding the position history.
+    """
+
+    position_id: str
+    holding_sessions: int = 0
+    running_peak: float = 0.0
+    last_session_date: pd.Timestamp | None = None
+    tradable: bool = False
+    close_price: float | None = None
+    observed_return: float | None = None
+    trailing_drawdown: float | None = None
+    stop_touched: bool = False
+    target_touched: bool = False
+    barrier: tuple[ExitTrigger, tuple[ExitTrigger, ...], float] | None = None
+    barrier_peak: float | None = None
+    scheduled_timeout: tuple[ExitTrigger, ...] = ()
+    observation_fingerprint: str = ""
+
+    @classmethod
+    def for_position(cls, position: ExitPosition) -> "ExitPositionState":
+        if not isinstance(position, ExitPosition):
+            raise TypeError("position must be ExitPosition.")
+        return cls(
+            position_id=position.position_id,
+            running_peak=position.entry_price,
+            observation_fingerprint=fingerprint(
+                {"position": position.data_fingerprint, "observations": ()}
+            ),
         )
 
 
@@ -361,16 +397,30 @@ class ExitDecision:
             ExitTrigger.FIXED_HORIZON,
             ExitTrigger.MAXIMUM_HOLDING,
         )
+        barrier = primary in (ExitTrigger.STOP_LOSS, ExitTrigger.PROFIT_TARGET)
+        after_close = primary in (
+            ExitTrigger.TRAILING_STOP,
+            ExitTrigger.RANK_REPLACEMENT,
+        )
         scheduled_triggers = {
             ExitTrigger.FIXED_HORIZON,
             ExitTrigger.MAXIMUM_HOLDING,
         }
+        barrier_triggers = {ExitTrigger.STOP_LOSS, ExitTrigger.PROFIT_TARGET}
+        after_close_triggers = {
+            ExitTrigger.TRAILING_STOP,
+            ExitTrigger.RANK_REPLACEMENT,
+        }
         if scheduled and any(value not in scheduled_triggers for value in triggered):
             raise ValueError("Scheduled decisions cannot include after-close triggers.")
-        if not scheduled and any(value in scheduled_triggers for value in triggered):
-            raise ValueError("After-close decisions cannot include scheduled triggers.")
-        if scheduled == self.created_after_close:
-            raise ValueError("Scheduled and after-close trigger timing is inconsistent.")
+        if barrier and any(value not in barrier_triggers for value in triggered):
+            raise ValueError("Intraday barrier decisions cannot mix trigger timings.")
+        if after_close and any(value not in after_close_triggers for value in triggered):
+            raise ValueError("After-close decisions cannot mix trigger timings.")
+        if not (scheduled or barrier or after_close):
+            raise ValueError("Exit decision has an unsupported trigger timing.")
+        if self.created_after_close != after_close:
+            raise ValueError("Exit order timing differs from its trigger event.")
         object.__setattr__(self, "primary_trigger", primary)
         object.__setattr__(self, "triggered_policies", triggered)
         object.__setattr__(self, "observation_date", date)
@@ -567,7 +617,7 @@ class ExitPolicyEngine:
         rankings: RankReplacementPanel | None = None,
         *,
         through_date: pd.Timestamp | str | None = None,
-        timing: Literal["all", "scheduled", "after_close"] = "all",
+        timing: Literal["all", "intraday", "scheduled", "after_close"] = "all",
     ) -> ExitPolicyResult:
         """Evaluate positions chronologically and emit execution-ready exits."""
         if not isinstance(market, BacktestMarketPanel):
@@ -579,8 +629,10 @@ class ExitPolicyEngine:
         if len(position_ids) != len(set(position_ids)):
             raise ValueError("positions cannot repeat position IDs.")
         self._validate_inputs(positions, market, rankings)
-        if timing not in ("all", "scheduled", "after_close"):
-            raise ValueError("timing must be 'all', 'scheduled' or 'after_close'.")
+        if timing not in ("all", "intraday", "scheduled", "after_close"):
+            raise ValueError(
+                "timing must be 'all', 'intraday', 'scheduled' or 'after_close'."
+            )
         cutoff = (
             market.calendar.end_date
             if through_date is None
@@ -596,11 +648,13 @@ class ExitPolicyEngine:
                 drop=False,
             )
         )
+        market_lookup = BacktestMarketLookup(market)
         decisions: list[ExitDecision] = []
         for position in positions:
             decision = self._evaluate_position(
                 position,
                 market,
+                market_lookup,
                 rank_lookup,
                 cutoff=cutoff,
                 timing=timing,
@@ -677,80 +731,128 @@ class ExitPolicyEngine:
         self,
         position: ExitPosition,
         market: BacktestMarketPanel,
+        market_lookup: BacktestMarketLookup,
         rank_lookup: pd.DataFrame | None,
         *,
         cutoff: pd.Timestamp,
-        timing: Literal["all", "scheduled", "after_close"],
+        timing: Literal["all", "intraday", "scheduled", "after_close"],
     ) -> ExitDecision | None:
-        policy = self.config.exit_policy
-        symbol_rows = market.values.loc[
-            market.values[SYMBOL_COLUMN].eq(position.symbol)
-            & market.values[DATE_COLUMN].ge(position.entry_date)
-            & market.values[DATE_COLUMN].le(cutoff)
-        ].reset_index(drop=True)
-        holding_sessions = 0
-        peak_price = position.entry_price
+        state = ExitPositionState.for_position(position)
+        symbol_rows = market_lookup.history(
+            position.symbol, start=position.entry_date, end=cutoff
+        )
         for _, row in symbol_rows.iterrows():
-            date = pd.Timestamp(row[DATE_COLUMN])
-            tradable = self._tradable(row)
-            if not tradable:
-                continue
-            holding_sessions += 1
-            trigger_price = self._price(row, policy)
-            peak_price = max(peak_price, trigger_price)
-            observed_return = trigger_price / position.entry_price - 1.0
-            trailing_drawdown = max(peak_price - trigger_price, 0.0) / peak_price
-            if timing == "scheduled":
-                current_rank, replacement = None, None
-            else:
-                current_rank, replacement = self._rank_observation(
-                    date,
-                    position.symbol,
-                    rank_lookup,
-                    policy,
-                )
-
-            scheduled = (
-                ()
-                if timing == "after_close"
-                else self._scheduled_triggers(
-                    holding_sessions,
-                    position.horizon,
-                    policy,
-                )
+            self.advance_state(position, state, row)
+            decision = self.decision_for_timing(
+                position,
+                state,
+                market,
+                rank_lookup,
+                timing=timing,
             )
-            if scheduled:
-                primary = (
-                    ExitTrigger.MAXIMUM_HOLDING
-                    if ExitTrigger.MAXIMUM_HOLDING in scheduled
-                    else ExitTrigger.FIXED_HORIZON
-                )
-                return self._decision(
-                    position,
-                    market,
-                    primary,
-                    scheduled,
-                    date,
-                    False,
-                    holding_sessions,
-                    trigger_price,
-                    observed_return,
-                    peak_price,
-                    trailing_drawdown,
-                    current_rank,
-                    replacement,
-                )
+            if decision is not None:
+                return decision
+        return None
 
-            early = (
-                ()
-                if timing == "scheduled"
-                else self._early_triggers(
-                    observed_return,
-                    trailing_drawdown,
-                    current_rank,
-                    replacement,
-                    policy,
-                )
+    def advance_state(
+        self,
+        position: ExitPosition,
+        state: ExitPositionState,
+        row: pd.Series,
+    ) -> None:
+        """Advance one position from only the current session observation."""
+        if state.position_id != position.position_id:
+            raise ArtifactContractError("Exit state belongs to a different position.")
+        date = pd.Timestamp(row[DATE_COLUMN]).normalize()
+        if state.last_session_date is not None:
+            if date < state.last_session_date:
+                raise DataValidationError("Exit state cannot move backwards in time.")
+            if date == state.last_session_date:
+                return
+        state.last_session_date = date
+        state.tradable = self._tradable(row)
+        state.close_price = None
+        state.observed_return = None
+        state.trailing_drawdown = None
+        state.stop_touched = False
+        state.target_touched = False
+        state.barrier = None
+        state.barrier_peak = None
+        state.scheduled_timeout = ()
+        state.observation_fingerprint = fingerprint(
+            {
+                "previous": state.observation_fingerprint,
+                "row": fingerprint(row.to_dict()),
+            }
+        )
+        if not state.tradable:
+            return
+        policy = self.config.exit_policy
+        state.holding_sessions += 1
+        close_price = self._price(row, policy)
+        state.close_price = close_price
+        state.barrier = self._barrier_trigger(row, position.entry_price, policy)
+        if state.barrier is not None:
+            _, touched, trigger_price = state.barrier
+            state.stop_touched = ExitTrigger.STOP_LOSS in touched
+            state.target_touched = ExitTrigger.PROFIT_TARGET in touched
+            state.barrier_peak = max(state.running_peak, trigger_price)
+        state.running_peak = max(state.running_peak, close_price)
+        state.observed_return = close_price / position.entry_price - 1.0
+        state.trailing_drawdown = (
+            max(state.running_peak - close_price, 0.0) / state.running_peak
+        )
+        state.scheduled_timeout = self._scheduled_triggers(
+            state.holding_sessions, position.horizon, policy
+        )
+
+    def decision_for_timing(
+        self,
+        position: ExitPosition,
+        state: ExitPositionState,
+        market: BacktestMarketPanel,
+        rank_lookup: pd.DataFrame | None,
+        *,
+        timing: Literal["all", "intraday", "scheduled", "after_close"],
+    ) -> ExitDecision | None:
+        """Read the current cached state and create at most one exit decision."""
+        if timing not in ("all", "intraday", "scheduled", "after_close"):
+            raise ValueError("Unsupported exit timing.")
+        if not state.tradable or state.last_session_date is None:
+            return None
+        date = state.last_session_date
+        policy = self.config.exit_policy
+        if timing in ("all", "intraday") and state.barrier is not None:
+            primary, triggered, trigger_price = state.barrier
+            event_peak = float(state.barrier_peak)
+            observed_return = trigger_price / position.entry_price - 1.0
+            trailing = max(event_peak - trigger_price, 0.0) / event_peak
+            return self._decision(
+                position, market, primary, triggered, date, False,
+                state.holding_sessions, trigger_price, observed_return,
+                event_peak, trailing, None, None,
+                observation_fingerprint=state.observation_fingerprint,
+            )
+        if timing in ("all", "scheduled") and state.scheduled_timeout:
+            primary = (
+                ExitTrigger.MAXIMUM_HOLDING
+                if ExitTrigger.MAXIMUM_HOLDING in state.scheduled_timeout
+                else ExitTrigger.FIXED_HORIZON
+            )
+            return self._decision(
+                position, market, primary, state.scheduled_timeout, date, False,
+                state.holding_sessions, float(state.close_price),
+                float(state.observed_return), state.running_peak,
+                float(state.trailing_drawdown), None, None,
+                observation_fingerprint=state.observation_fingerprint,
+            )
+        if timing in ("all", "after_close"):
+            current_rank, replacement = self._rank_observation(
+                date, position.symbol, rank_lookup, policy
+            )
+            early = self._early_triggers(
+                float(state.observed_return), float(state.trailing_drawdown),
+                current_rank, replacement, policy,
             )
             if early:
                 try:
@@ -759,19 +861,11 @@ class ExitPolicyEngine:
                     return None
                 primary = next(value for value in self._EARLY_PRIORITY if value in early)
                 return self._decision(
-                    position,
-                    market,
-                    primary,
-                    early,
-                    date,
-                    True,
-                    holding_sessions,
-                    trigger_price,
-                    observed_return,
-                    peak_price,
-                    trailing_drawdown,
-                    current_rank,
-                    replacement,
+                    position, market, primary, early, date, True,
+                    state.holding_sessions, float(state.close_price),
+                    float(state.observed_return), state.running_peak,
+                    float(state.trailing_drawdown), current_rank, replacement,
+                    observation_fingerprint=state.observation_fingerprint,
                 )
         return None
 
@@ -799,20 +893,10 @@ class ExitPolicyEngine:
     ) -> tuple[ExitTrigger, ...]:
         triggers: list[ExitTrigger] = []
         if (
-            policy.stop_loss_return is not None
-            and observed_return <= -policy.stop_loss_return
-        ):
-            triggers.append(ExitTrigger.STOP_LOSS)
-        if (
             policy.trailing_stop_drawdown is not None
             and trailing_drawdown >= policy.trailing_stop_drawdown
         ):
             triggers.append(ExitTrigger.TRAILING_STOP)
-        if (
-            policy.profit_target_return is not None
-            and observed_return >= policy.profit_target_return
-        ):
-            triggers.append(ExitTrigger.PROFIT_TARGET)
         if (
             policy.rank_replacement_max_rank is not None
             and current_rank is not None
@@ -824,6 +908,60 @@ class ExitPolicyEngine:
         ):
             triggers.append(ExitTrigger.RANK_REPLACEMENT)
         return tuple(triggers)
+
+    @staticmethod
+    def _barrier_trigger(
+        row: pd.Series,
+        entry_price: float,
+        policy: ExitPolicyConfig,
+    ) -> tuple[ExitTrigger, tuple[ExitTrigger, ...], float] | None:
+        """Resolve Open gaps first, then daily High/Low touches conservatively."""
+        if policy.stop_loss_return is None and policy.profit_target_return is None:
+            return None
+        prices = {
+            name: float(row[name])
+            for name in (OPEN, HIGH, LOW)
+            if isinstance(row[name], (int, float, np.number))
+            and not isinstance(row[name], bool)
+            and math.isfinite(float(row[name]))
+            and float(row[name]) > 0.0
+        }
+        if len(prices) != 3:
+            raise DataValidationError("Tradable barrier evaluation requires Open/High/Low.")
+        open_price, high_price, low_price = (
+            prices[OPEN],
+            prices[HIGH],
+            prices[LOW],
+        )
+        stop_price = (
+            None
+            if policy.stop_loss_return is None
+            else entry_price * (1.0 - policy.stop_loss_return)
+        )
+        target_price = (
+            None
+            if policy.profit_target_return is None
+            else entry_price * (1.0 + policy.profit_target_return)
+        )
+        if stop_price is not None and open_price <= stop_price:
+            return ExitTrigger.STOP_LOSS, (ExitTrigger.STOP_LOSS,), open_price
+        if target_price is not None and open_price >= target_price:
+            return ExitTrigger.PROFIT_TARGET, (ExitTrigger.PROFIT_TARGET,), open_price
+        stop_touched = stop_price is not None and low_price <= stop_price
+        target_touched = target_price is not None and high_price >= target_price
+        if not stop_touched and not target_touched:
+            return None
+        triggered = tuple(
+            value
+            for value, touched in (
+                (ExitTrigger.STOP_LOSS, stop_touched),
+                (ExitTrigger.PROFIT_TARGET, target_touched),
+            )
+            if touched
+        )
+        if stop_touched:
+            return ExitTrigger.STOP_LOSS, triggered, float(stop_price)
+        return ExitTrigger.PROFIT_TARGET, triggered, float(target_price)
 
     def _decision(
         self,
@@ -840,17 +978,14 @@ class ExitPolicyEngine:
         trailing_drawdown: float,
         current_rank: int | None,
         replacement_available: bool | None,
+        *,
+        observation_fingerprint: str,
     ) -> ExitDecision:
         earliest = market.calendar.offset(date, 1) if created_after_close else date
         source = fingerprint(
             {
                 "position": position.data_fingerprint,
-                "market_prefix": fingerprint(
-                    market.values.loc[
-                        market.values[SYMBOL_COLUMN].eq(position.symbol)
-                        & market.values[DATE_COLUMN].le(date)
-                    ]
-                ),
+                "market_observations": observation_fingerprint,
                 "configuration": configuration_fingerprint(self.config.exit_policy),
                 "primary": primary.value,
                 "triggered": tuple(value.value for value in triggered),
@@ -880,6 +1015,19 @@ class ExitPolicyEngine:
             ),
             currency=position.currency,
             source_fingerprint=source,
+            execution_event={
+                ExitTrigger.STOP_LOSS: ExecutionEvent.STOP_LOSS,
+                ExitTrigger.PROFIT_TARGET: ExecutionEvent.TAKE_PROFIT,
+                ExitTrigger.FIXED_HORIZON: ExecutionEvent.TIMEOUT_CLOSE,
+                ExitTrigger.MAXIMUM_HOLDING: ExecutionEvent.TIMEOUT_CLOSE,
+                ExitTrigger.TRAILING_STOP: ExecutionEvent.AFTER_CLOSE,
+                ExitTrigger.RANK_REPLACEMENT: ExecutionEvent.AFTER_CLOSE,
+            }[primary],
+            reference_price=(
+                trigger_price
+                if primary in (ExitTrigger.STOP_LOSS, ExitTrigger.PROFIT_TARGET)
+                else None
+            ),
         )
         return ExitDecision(
             position=position,
@@ -940,6 +1088,7 @@ __all__ = [
     "ExitPolicyReport",
     "ExitPolicyResult",
     "ExitPosition",
+    "ExitPositionState",
     "ExitTrigger",
     "RankReplacementPanel",
 ]

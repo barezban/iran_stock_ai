@@ -10,7 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator, cast
 
 from config.paths import DEFAULT_PATHS, Paths
 from src.core.artifacts import (
@@ -24,12 +24,13 @@ from src.core.cache import fingerprint
 from src.core.run_manifest import RunManifestStore, RunReference
 from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
+from src.targets.configuration import TargetConfig
 from src.targets.dataset_writer import TargetDatasetReference
+from src.targets.schema import TargetNameSchema
 from src.validation import WalkForwardFold
 
 import pandas as pd
 
-from config.constants import TARGET_RELEVANCE
 from .feature_selector import SelectionResult, TrainingProvenance
 from .supervised import SupervisedFeatureSelectionPipeline
 from .unsupervised import UnsupervisedFeatureSelectionPipeline
@@ -425,22 +426,29 @@ class SupervisedSelectionArtifactWriter:
             raise ArtifactContractError(
                 "Persisted prediction_task must equal the fitted pipeline task."
             )
-        if (target_name == TARGET_RELEVANCE) != (prediction_task == "ranking"):
-            raise ArtifactContractError(
-                "Only the relevance-score selection may use the ranking task."
-            )
+        if not isinstance(fold, WalkForwardFold):
+            raise TypeError("fold must be WalkForwardFold.")
         result = pipeline.get_result()
         provenance = _validate_result(result, supervised=True)
         candidate = UnsupervisedSelectionArtifactReader(self.paths).read(
             candidate_reference
         )
-        target_reference.load(Path(self.paths.data_dir))
+        target_manifest = target_reference.load(Path(self.paths.data_dir))
+        target_config = TargetConfig(
+            **cast(dict[str, Any], target_manifest.target_config)
+        )
+        expected_task = TargetNameSchema(target_config).prediction_task(
+            fold.horizon, target_name
+        )
+        if prediction_task != expected_task:
+            raise ArtifactContractError(
+                f"Target {target_name!r} requires the {expected_task} "
+                "feature-selection task."
+            )
         if tuple(provenance.columns) != candidate.selected_features:
             raise ArtifactContractError(
                 "Supervised fitted columns must exactly equal the candidate schema."
             )
-        if not isinstance(fold, WalkForwardFold):
-            raise TypeError("fold must be WalkForwardFold.")
         if provenance.metadata.get("fold_fingerprint") != fold.data_fingerprint:
             raise ArtifactContractError(
                 "Selection provenance must identify the exact persisted fold."
@@ -692,7 +700,6 @@ class SupervisedSelectionArtifactReader:
             or manifest.attributes.get("fold_fingerprint") != fold.data_fingerprint
             or manifest.attributes.get("prediction_task") != task
             or task not in ("regression", "classification", "ranking")
-            or (target_name == TARGET_RELEVANCE) != (task == "ranking")
             or provenance.metadata.get("fold_fingerprint") != fold.data_fingerprint
         ):
             raise ArtifactContractError("Supervised selection identity is invalid.")
@@ -715,7 +722,22 @@ class SupervisedSelectionArtifactReader:
             raise ArtifactContractError("Supervised provenance does not match candidates.")
         if any(name not in candidate_schema.selected_features for name in selected):
             raise ArtifactContractError("Final features are absent from candidate schema.")
-        target.load(Path(self.paths.data_dir))
+        target_manifest = target.load(Path(self.paths.data_dir))
+        target_config = TargetConfig(
+            **cast(dict[str, Any], target_manifest.target_config)
+        )
+        try:
+            expected_task = TargetNameSchema(target_config).prediction_task(
+                fold.horizon, target_name
+            )
+        except (TypeError, ValueError) as error:
+            raise ArtifactContractError(
+                "Supervised selection target is absent from its target schema."
+            ) from error
+        if task != expected_task:
+            raise ArtifactContractError(
+                "Supervised selection task disagrees with its target schema."
+            )
         return SupervisedSelectionSchema(
             name,
             target_name,

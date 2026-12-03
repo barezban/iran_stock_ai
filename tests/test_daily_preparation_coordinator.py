@@ -27,7 +27,9 @@ from config.paths import Paths
 from config.settings import Settings
 from src.core import StockData
 from src.core.artifacts import ArtifactReference, ArtifactStage
+from src.core.run_manifest import RunManifestStore
 from src.execution import (
+    DAILY_LIQUIDITY_FEATURE_COLUMNS,
     DAILY_PREPARATION_STAGE_ORDER,
     DailyPreparationCoordinator,
     DailyPreparationError,
@@ -195,7 +197,12 @@ def _coordinator(
     settings = Settings(paths=base_paths, n_jobs=1)
     calls: list[object] = []
     processed = _reference(ArtifactStage.PROCESSED, "A", "1")
-    feature = _reference(ArtifactStage.FEATURES, "A", "2")
+    feature = _reference(
+        ArtifactStage.FEATURES,
+        "A",
+        "2",
+        source_artifacts=(processed,),
+    )
     cross_sectional_reference = _reference(
         ArtifactStage.FEATURES,
         "market_cross_sectional",
@@ -287,6 +294,140 @@ def test_daily_preparation_executes_exact_four_stage_graph(tmp_path) -> None:
     assert coordinator.paths.model_data_dir == coordinator.base_paths.model_data_dir
 
 
+def test_daily_preparation_supports_explicit_preprocessing_handoff(tmp_path) -> None:
+    coordinator, calls, cross_sectional_reference = _coordinator(tmp_path)
+    raw_source = tmp_path / "incoming"
+
+    preprocessed = coordinator.prepare_processed(raw_source)
+
+    assert [value[0] for value in calls] == ["ingestion", "preprocessing"]
+    assert tuple(stage.name for stage in preprocessed.stages) == (
+        "ingestion",
+        "preprocessing",
+    )
+    assert tuple(preprocessed.processed_artifacts) == ("A",)
+    assert coordinator.last_result is None
+
+    result = coordinator.generate_features(preprocessed)
+
+    assert [value[0] for value in calls] == list(DAILY_PREPARATION_STAGE_ORDER)
+    assert result.cross_sectional_reference == cross_sectional_reference
+    assert result.processed_artifacts == preprocessed.processed_artifacts
+    assert coordinator.last_result is result
+
+
+def test_daily_preparation_honors_loader_skip_policy_and_preserves_failures(
+    tmp_path,
+) -> None:
+    coordinator, calls, _cross_sectional_reference = _coordinator(tmp_path)
+    failure = SimpleNamespace(
+        source=tmp_path / "EMPTY.csv",
+        symbol="EMPTY",
+        error_type="DataValidationError",
+        message="Stock data cannot be empty.",
+    )
+    coordinator.loader.config = SimpleNamespace(error_policy="skip")
+
+    def load_with_report(source=None):
+        calls.append(("ingestion", source))
+        return DirectoryLoadResult(
+            stocks={"A": object()},
+            report=SimpleNamespace(
+                failures=(failure,),
+                loaded_symbols=("A",),
+            ),
+        )
+
+    coordinator.loader.load_with_report = load_with_report
+
+    result = coordinator.prepare_processed()
+
+    assert result.ingestion.failures == (failure,)
+    assert tuple(result.processed_artifacts) == ("A",)
+    assert [value[0] for value in calls] == ["ingestion", "preprocessing"]
+
+
+def test_daily_preparation_remains_fail_closed_without_loader_skip_policy(
+    tmp_path,
+) -> None:
+    coordinator, calls, _cross_sectional_reference = _coordinator(tmp_path)
+    failure = SimpleNamespace(message="Stock data cannot be empty.")
+
+    def load_with_report(source=None):
+        calls.append(("ingestion", source))
+        return DirectoryLoadResult(
+            stocks={"A": object()},
+            report=SimpleNamespace(failures=(failure,), loaded_symbols=("A",)),
+        )
+
+    coordinator.loader.load_with_report = load_with_report
+
+    with pytest.raises(DailyPreparationError, match="Ingestion reported 1"):
+        coordinator.prepare_processed()
+
+    assert [value[0] for value in calls] == ["ingestion"]
+
+
+def test_daily_preparation_supports_explicit_per_symbol_handoff(tmp_path) -> None:
+    coordinator, calls, cross_sectional_reference = _coordinator(tmp_path)
+    preprocessed = coordinator.prepare_processed()
+
+    per_symbol = coordinator.generate_per_symbol_features(preprocessed)
+
+    assert [value[0] for value in calls] == [
+        "ingestion",
+        "preprocessing",
+        "per_symbol_features",
+    ]
+    assert tuple(stage.name for stage in per_symbol.stages) == (
+        "ingestion",
+        "preprocessing",
+        "per_symbol_features",
+    )
+    assert tuple(per_symbol.per_symbol_feature_artifacts) == ("A",)
+    assert coordinator.last_result is None
+
+    result = coordinator.generate_cross_sectional_features(per_symbol)
+
+    assert [value[0] for value in calls] == list(DAILY_PREPARATION_STAGE_ORDER)
+    assert result.cross_sectional_reference == cross_sectional_reference
+    assert result.per_symbol_feature_artifacts == (
+        per_symbol.per_symbol_feature_artifacts
+    )
+    assert coordinator.last_result is result
+
+
+def test_daily_preparation_resumes_from_persisted_per_symbol_collection(tmp_path) -> None:
+    coordinator, calls, cross_sectional_reference = _coordinator(tmp_path)
+    processed = coordinator.preprocessing.run({"A": object()}).artifacts["A"]
+    feature = coordinator.feature_generation.run((processed,)).artifacts["A"]
+    calls.clear()
+    run_reference = RunManifestStore(
+        coordinator.paths.data_dir,
+        coordinator.paths.feature_data_dir / "runs",
+    ).publish_collection(
+        "per_symbol_features",
+        {"A": feature},
+        expected_symbols=("A",),
+        stage=ArtifactStage.FEATURES,
+        configuration_fingerprint="a" * 64,
+        code_version="test-v1",
+        sources={"A": processed},
+    )
+
+    result = coordinator.generate_cross_sectional_from_collection(run_reference)
+
+    assert [value[0] for value in calls] == ["cross_sectional_features"]
+    assert result.per_symbol_run_reference == run_reference
+    assert result.processed_artifacts == {"A": processed}
+    assert result.per_symbol_feature_artifacts == {"A": feature}
+    assert result.cross_sectional_reference == cross_sectional_reference
+    assert result.run_reference is not None
+    manifest = coordinator.run_store.read(result.run_reference)
+    assert manifest.details["per_symbol_run_id"] == run_reference.run_id
+    assert manifest.details["resume_mode"] == "persisted_per_symbol_collection"
+
+
 def test_daily_preparation_run_identity_is_artifact_deterministic(tmp_path) -> None:
     coordinator, _calls, _cross_sectional_reference = _coordinator(tmp_path)
 
@@ -345,6 +486,22 @@ def test_daily_preparation_requires_explicit_feature_factories(tmp_path) -> None
             daily_paths=base_paths.for_daily_inference({}),
             settings=Settings(paths=base_paths),
         )
+
+
+def test_daily_default_cross_sectional_liquidity_uses_available_ohlcv_proxy(
+    tmp_path,
+) -> None:
+    base_paths = Paths(project_root=tmp_path)
+    coordinator = DailyPreparationCoordinator(
+        generator_factories=(_RollingFeature,),
+        paths=base_paths,
+        daily_paths=base_paths.for_daily_inference({}),
+        settings=Settings(paths=base_paths, n_jobs=1),
+    )
+
+    assert coordinator.cross_sectional.generator.config.liquidity_feature_columns == (
+        DAILY_LIQUIDITY_FEATURE_COLUMNS
+    )
 
 
 def test_daily_preparation_isolates_writes_and_preserves_rolling_history(

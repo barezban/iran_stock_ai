@@ -14,8 +14,13 @@ from src.core.artifacts import ArtifactStage
 from src.core.exceptions import ArtifactContractError
 from src.core.provenance import configuration_fingerprint
 from src.evaluation import DiagnosticContextFrame, DiagnosticContextLoader
+from src.utils.progress import ProgressReporter
 
 from .benchmark import BenchmarkEngine, BenchmarkResult
+from .acceptance import (
+    BacktestAcceptanceEvaluator,
+    BacktestAcceptanceResult,
+)
 from .calendar import TradingSessionCalendar
 from .configuration import BacktestConfig
 from .contracts import BacktestInputBundle, BacktestKey, BacktestRunReference
@@ -95,7 +100,16 @@ class _ArtifactWriter(Protocol):
         analytics: BacktestAnalyticsResult,
         *,
         code_version: str,
+        acceptance: BacktestAcceptanceResult | None = None,
     ) -> BacktestRunReference: ...
+
+
+class _AcceptanceEvaluator(Protocol):
+    def evaluate(
+        self,
+        analytics: BacktestAnalyticsResult,
+        simulation: PortfolioSimulationResult,
+    ) -> BacktestAcceptanceResult: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +130,8 @@ class BacktestExecutionSummary:
     market_fingerprint: str
     simulation_fingerprint: str
     analytics_fingerprint: str
+    acceptance_status: str
+    acceptance_fingerprint: str
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, BacktestKey):
@@ -144,11 +160,14 @@ class BacktestExecutionSummary:
             raise ValueError("Backtest execution counts must be non-negative integers.")
         if self.signal_rows <= 0 or self.signal_dates <= 0 or self.sessions <= 0:
             raise ValueError("Signal and session coverage must be positive.")
+        if self.acceptance_status not in ("pass", "fail", "inconclusive"):
+            raise ValueError("acceptance_status is unsupported.")
         for name in (
             "signal_fingerprint",
             "market_fingerprint",
             "simulation_fingerprint",
             "analytics_fingerprint",
+            "acceptance_fingerprint",
         ):
             value = getattr(self, name)
             if (
@@ -180,9 +199,11 @@ class BacktestCoordinator:
         context_loader: _ContextLoader | None = None,
         simulator: _Simulator | None = None,
         analytics_engine: _AnalyticsEngine | None = None,
+        acceptance_evaluator: _AcceptanceEvaluator | None = None,
         artifact_writer: _ArtifactWriter | None = None,
         memory_releaser: Callable[[], object] | None = None,
         logger: logging.Logger | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if not isinstance(calendar, TradingSessionCalendar):
             raise TypeError("calendar must be TradingSessionCalendar.")
@@ -208,9 +229,14 @@ class BacktestCoordinator:
             paths,
         )
         self.context_loader = context_loader or DiagnosticContextLoader(paths)
-        self.simulator = simulator or EventDrivenPortfolioSimulator(self.config)
+        self.simulator = simulator or EventDrivenPortfolioSimulator(
+            self.config, progress=progress
+        )
         self.analytics_engine = analytics_engine or BacktestAnalyticsEngine(
             self.config
+        )
+        self.acceptance_evaluator = (
+            acceptance_evaluator or BacktestAcceptanceEvaluator(self.config)
         )
         self.artifact_writer = artifact_writer or BacktestArtifactWriter(paths)
         self.memory_releaser = memory_releaser or gc.collect
@@ -245,6 +271,7 @@ class BacktestCoordinator:
         context: DiagnosticContextFrame | None = None
         simulation: PortfolioSimulationResult | None = None
         analytics: BacktestAnalyticsResult | None = None
+        acceptance: BacktestAcceptanceResult | None = None
         self.last_summary = None
         try:
             self.logger.info("Reading accepted OOF backtest signals for %s", inputs.key.name)
@@ -311,12 +338,20 @@ class BacktestCoordinator:
                 "analytics",
             )
 
+            self.logger.info("Evaluating the independent backtest acceptance gate")
+            acceptance = self.acceptance_evaluator.evaluate(analytics, simulation)
+            if not isinstance(acceptance, BacktestAcceptanceResult):
+                raise ArtifactContractError(
+                    "Backtest acceptance evaluator returned an invalid result."
+                )
+
             self.logger.info("Publishing the immutable backtest artifact")
             reference = self.artifact_writer.publish(
                 inputs,
                 simulation,
                 analytics,
                 code_version=code_version.strip(),
+                acceptance=acceptance,
             )
             if not isinstance(reference, BacktestRunReference):
                 raise ArtifactContractError(
@@ -341,10 +376,13 @@ class BacktestCoordinator:
                 market_fingerprint=market.data_fingerprint,
                 simulation_fingerprint=simulation.data_fingerprint,
                 analytics_fingerprint=analytics.data_fingerprint,
+                acceptance_status=acceptance.status.value,
+                acceptance_fingerprint=acceptance.data_fingerprint,
             )
             return reference
         finally:
             analytics = None
+            acceptance = None
             simulation = None
             context = None
             benchmark = None
@@ -409,6 +447,7 @@ class BacktestCoordinator:
             "context_loader": "load",
             "simulator": "simulate",
             "analytics_engine": "evaluate",
+            "acceptance_evaluator": "evaluate",
             "artifact_writer": "publish",
         }
         for name, method in requirements.items():

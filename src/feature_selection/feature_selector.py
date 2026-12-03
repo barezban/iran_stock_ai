@@ -12,6 +12,7 @@ from .progress import operation
 
 import importlib
 import logging
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -1279,7 +1280,20 @@ class SHAPSelector(XGBoostImportanceSelector):
     @staticmethod
     def _load_shap() -> Any:
         try:
-            return importlib.import_module("shap")
+            # SHAP imports ``tqdm.auto``. In notebook frontends such as
+            # PyCharm, tqdm may select its experimental notebook adapter and
+            # emit a warning even though feature selection does not request a
+            # progress bar. Suppress only that exact dependency warning; all
+            # other SHAP/tqdm warnings remain visible.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=(
+                        r"Using `tqdm\.autonotebook\.tqdm` in notebook mode\."
+                        r".*"
+                    ),
+                )
+                return importlib.import_module("shap")
         except ImportError as cause:
             raise ImportError(
                 "SHAPSelector requires the optional 'shap' package."

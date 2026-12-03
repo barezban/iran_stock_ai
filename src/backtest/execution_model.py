@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
@@ -19,7 +19,7 @@ from src.core.provenance import configuration_fingerprint
 
 from .configuration import BacktestConfig
 from .contracts import BacktestKey
-from .market_data import BacktestMarketPanel
+from .market_data import BacktestMarketLookup, BacktestMarketPanel
 from .signal_builder import (
     COHORT_ID,
     EARLIEST_EXECUTION_DATE,
@@ -52,6 +52,18 @@ class ExecutionOrderKind(StrEnum):
 
     ENTRY = "entry"
     EXIT = "exit"
+
+
+class ExecutionEvent(StrEnum):
+    """Market event that determines an order's reference price and slippage."""
+
+    GENERIC = "generic"
+    ENTRY_OPEN = "entry_open"
+    STOP_LOSS = "stop_loss"
+    TAKE_PROFIT = "take_profit"
+    TIMEOUT_CLOSE = "timeout_close"
+    AFTER_CLOSE = "after_close"
+    DELAYED_EXIT = "delayed_exit"
 
 
 class ExecutionOrderStatus(StrEnum):
@@ -145,6 +157,8 @@ class ExecutionOrder:
     time_to_live_sessions: int
     currency: str
     source_fingerprint: str
+    execution_event: ExecutionEvent | str = ExecutionEvent.GENERIC
+    reference_price: float | None = None
     data_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -180,6 +194,29 @@ class ExecutionOrder:
             raise ValueError("time_to_live_sessions must be a positive integer.")
         currency = _currency(self.currency)
         source = _sha256(self.source_fingerprint, "source_fingerprint")
+        try:
+            event = ExecutionEvent(self.execution_event)
+        except (TypeError, ValueError) as error:
+            raise ValueError("execution_event is unsupported.") from error
+        reference = (
+            None
+            if self.reference_price is None
+            else _positive(self.reference_price, "reference_price")
+        )
+        if kind is ExecutionOrderKind.ENTRY and event not in (
+            ExecutionEvent.GENERIC,
+            ExecutionEvent.ENTRY_OPEN,
+        ):
+            raise ValueError("Entry orders require the entry-open execution event.")
+        if kind is ExecutionOrderKind.EXIT and event is ExecutionEvent.ENTRY_OPEN:
+            raise ValueError("Exit orders cannot use the entry-open execution event.")
+        if reference is not None and event not in (
+            ExecutionEvent.STOP_LOSS,
+            ExecutionEvent.TAKE_PROFIT,
+        ):
+            raise ValueError(
+                "Only intraday stop/target events may pin a reference price."
+            )
         object.__setattr__(self, "order_id", order_id)
         object.__setattr__(self, "symbol", symbol)
         object.__setattr__(self, "cohort_id", cohort)
@@ -191,6 +228,8 @@ class ExecutionOrder:
         object.__setattr__(self, "price_column", price_column)
         object.__setattr__(self, "currency", currency)
         object.__setattr__(self, "source_fingerprint", source)
+        object.__setattr__(self, "execution_event", event)
+        object.__setattr__(self, "reference_price", reference)
         object.__setattr__(
             self,
             "data_fingerprint",
@@ -208,6 +247,8 @@ class ExecutionOrder:
                     "ttl": self.time_to_live_sessions,
                     "currency": currency,
                     "source": source,
+                    "execution_event": event.value,
+                    "reference_price": reference,
                 }
             ),
         )
@@ -256,6 +297,14 @@ class ExecutionFill:
             or self.costs.request.currency != self.order.currency
         ):
             raise ValueError("Transaction costs differ from the fill facts.")
+        expected_event = (
+            ExecutionEvent.DELAYED_EXIT.value
+            if self.order.kind is ExecutionOrderKind.EXIT
+            and date > self.order.created_date
+            else self.order.execution_event.value
+        )
+        if self.costs.request.execution_event.value != expected_event:
+            raise ValueError("Transaction-cost event differs from the fill event.")
         constraint = _sha256(
             self.constraint_fingerprint,
             "constraint_fingerprint",
@@ -814,14 +863,12 @@ class ExecutionModel:
         }
         attempts: list[ExecutionAttempt] = []
         fills: list[ExecutionFill] = []
-        values = market.values.set_index([DATE_COLUMN, SYMBOL_COLUMN], drop=False)
+        market_lookup = BacktestMarketLookup(market)
+        values = market_lookup.by_identity
         ordinal_by_date = {
             date: ordinal for ordinal, date in enumerate(market.calendar.sessions)
         }
-        symbol_frames = {
-            str(symbol): group.reset_index(drop=True)
-            for symbol, group in market.values.groupby(SYMBOL_COLUMN, sort=False)
-        }
+        symbol_frames = market_lookup.by_symbol
         expiry_by_order = {
             order.order_id: ordinal_by_date[order.earliest_execution_date]
             + order.time_to_live_sessions
@@ -958,6 +1005,9 @@ class ExecutionModel:
         requests: Sequence[SessionExecutionRequest],
         market: BacktestMarketPanel,
         execution_date: pd.Timestamp | str,
+        *,
+        consumed_capacity: MutableMapping[str, tuple[float, float]] | None = None,
+        market_lookup: BacktestMarketLookup | None = None,
     ) -> SessionExecutionResult:
         """Attempt pending quantities once using only the current and prior rows.
 
@@ -967,6 +1017,9 @@ class ExecutionModel:
         """
         if not isinstance(market, BacktestMarketPanel):
             raise TypeError("market must be BacktestMarketPanel.")
+        lookup = market_lookup or BacktestMarketLookup(market)
+        if not isinstance(lookup, BacktestMarketLookup) or lookup.panel is not market:
+            raise ArtifactContractError("market_lookup must belong to market.")
         date = _normalized_date(execution_date, "execution_date")
         if not market.calendar.contains(date):
             raise DataValidationError("execution_date must belong to the market calendar.")
@@ -1004,14 +1057,13 @@ class ExecutionModel:
                 )
             )
         states.sort(key=self._session_priority)
-        values = market.values.set_index([DATE_COLUMN, SYMBOL_COLUMN], drop=False)
-        symbol_frames = {
-            str(symbol): group.reset_index(drop=True)
-            for symbol, group in market.values.groupby(SYMBOL_COLUMN, sort=False)
-        }
+        values = lookup.by_identity
+        symbol_frames = lookup.by_symbol
         fills: list[ExecutionFill] = []
         attempts: list[ExecutionAttempt] = []
-        used: dict[str, tuple[float, float]] = {}
+        used: MutableMapping[str, tuple[float, float]] = (
+            {} if consumed_capacity is None else consumed_capacity
+        )
         for state in states:
             order = state.order
             row = values.loc[(date, order.symbol)]
@@ -1029,6 +1081,7 @@ class ExecutionModel:
                 history,
                 consumed_volume=consumed_volume,
                 consumed_value=consumed_value,
+                reference_price_override=self._reference_price(order, date, row),
             )
             fill, rejection_reason = self._build_fill(
                 order,
@@ -1100,6 +1153,7 @@ class ExecutionModel:
             time_to_live_sessions=self.config.execution.entry_order_ttl_sessions,
             currency=self.config.portfolio.currency,
             source_fingerprint=signals.data_fingerprint,
+            execution_event=ExecutionEvent.ENTRY_OPEN,
         )
 
     def _validate_orders(
@@ -1164,6 +1218,12 @@ class ExecutionModel:
                     reference_price=decision.reference_price,
                     quantity=decision.proposed_fill_quantity,
                     currency=order.currency,
+                    execution_event=(
+                        ExecutionEvent.DELAYED_EXIT.value
+                        if order.kind is ExecutionOrderKind.EXIT
+                        and date > order.created_date
+                        else order.execution_event.value
+                    ),
                 )
             )
         except TransactionCostScheduleError:
@@ -1202,6 +1262,18 @@ class ExecutionModel:
             ),
             None,
         )
+
+    @staticmethod
+    def _reference_price(
+        order: ExecutionOrder,
+        date: pd.Timestamp,
+        row: pd.Series,
+    ) -> float | None:
+        """Resolve the event price without using later bars or fabricating fills."""
+        if order.kind is ExecutionOrderKind.EXIT and date > order.created_date:
+            raw = row.get("Open")
+            return None if pd.isna(raw) else float(raw)
+        return order.reference_price
 
     @staticmethod
     def _blocked_attempt(
@@ -1273,6 +1345,7 @@ class ExecutionModel:
 
 
 __all__ = [
+    "ExecutionEvent",
     "ExecutionAttempt",
     "ExecutionAttemptStatus",
     "ExecutionFill",

@@ -190,6 +190,7 @@ class TradingConstraintEvaluator:
         *,
         consumed_volume: float = 0.0,
         consumed_value: float = 0.0,
+        reference_price_override: float | None = None,
     ) -> TradingConstraintDecision:
         """Return the maximum conservative fill available to one order."""
         if not isinstance(market_row, pd.Series):
@@ -258,7 +259,11 @@ class TradingConstraintEvaluator:
         ):
             return blocked(ConstraintReason.UNADJUSTED_CORPORATE_ACTION)
 
-        reference_price = self._optional_price(market_row.get(order.price_column))
+        reference_price = self._optional_price(
+            market_row.get(order.price_column)
+            if reference_price_override is None
+            else reference_price_override
+        )
         if reference_price is None:
             return blocked(ConstraintReason.INVALID_REFERENCE_PRICE)
         if lower is None or upper is None or not (

@@ -7,32 +7,22 @@ import pandas as pd
 
 from src.core.cache import fingerprint
 from src.core.exceptions import ArtifactContractError
+from src.inference import DailyInferenceConfig
 
 from .configuration import PortfolioConfig
 from .contracts import CandidateSelectionResult, PortfolioCandidate
 from .prediction_input import ValidatedPortfolioPredictionInput
 
 
-_CANDIDATE_COLUMNS = (
+_BASE_CANDIDATE_COLUMNS = (
     "Date",
     "Symbol",
     "Horizon",
     "DailyRank",
     "RankingScore",
     "ExpectedReturn",
-    "ReturnAtLeast10PctCalibratedProbability",
-    "DrawdownAtMost5PctCalibratedProbability",
     "DownsideRisk",
     "Uncertainty",
-    "MaximumReturnQ10",
-    "MaximumReturnQ50",
-    "MaximumReturnQ90",
-    "MaximumDrawdownQ10",
-    "MaximumDrawdownQ50",
-    "MaximumDrawdownQ90",
-    "TimeToPeakQ10",
-    "TimeToPeakQ50",
-    "TimeToPeakQ90",
 )
 
 
@@ -59,6 +49,13 @@ class PortfolioCandidateSelector:
             raise ArtifactContractError(
                 "Prediction input was validated with a different portfolio policy."
             )
+        if (
+            predictions.lineage.target_schema_version
+            != self.config.target_schema_version
+        ):
+            raise ArtifactContractError(
+                "Prediction target schema differs from portfolio policy."
+            )
         if predictions.horizons != self.config.horizons:
             raise ArtifactContractError(
                 "Prediction input does not cover every portfolio horizon."
@@ -68,7 +65,7 @@ class PortfolioCandidateSelector:
             raise ArtifactContractError(
                 "Prediction input changed after checksum validation."
             )
-        missing = set(_CANDIDATE_COLUMNS).difference(frame.columns)
+        missing = set(self._candidate_columns()).difference(frame.columns)
         if missing:
             raise ArtifactContractError(
                 f"Candidate input columns are missing: {sorted(missing)}."
@@ -190,9 +187,8 @@ class PortfolioCandidateSelector:
             )
         return ranked
 
-    @staticmethod
-    def _candidate(row: pd.Series, source: pd.DataFrame) -> PortfolioCandidate:
-        PortfolioCandidateSelector._validate_corrected_quantiles(row)
+    def _candidate(self, row: pd.Series, source: pd.DataFrame) -> PortfolioCandidate:
+        self._validate_corrected_quantiles(row)
         identity = (
             (source["Date"] == row["Date"])
             & (source["Symbol"] == row["Symbol"])
@@ -203,6 +199,8 @@ class PortfolioCandidateSelector:
             raise ArtifactContractError(
                 "Selected candidate does not map to exactly one prediction row."
             )
+        return_prefix = self.config.return_event_target.removeprefix("Target_")
+        safety_prefix = self.config.downside_safety_target.removeprefix("Target_")
         return PortfolioCandidate(
             symbol=str(row["Symbol"]),
             horizon=int(row["Horizon"]),
@@ -210,22 +208,27 @@ class PortfolioCandidateSelector:
             ranking_score=float(row["RankingScore"]),
             expected_return=float(row["ExpectedReturn"]),
             return_probability=float(
-                row["ReturnAtLeast10PctCalibratedProbability"]
+                row[f"{return_prefix}CalibratedProbability"]
             ),
             drawdown_safety_probability=float(
-                row["DrawdownAtMost5PctCalibratedProbability"]
+                row[f"{safety_prefix}CalibratedProbability"]
             ),
             downside_risk=float(row["DownsideRisk"]),
             uncertainty=float(row["Uncertainty"]),
-            median_time_to_peak=float(row["TimeToPeakQ50"]),
+            median_time_to_peak=(
+                None
+                if "TimeToPeakQ50" not in row
+                else float(row["TimeToPeakQ50"])
+            ),
             source_row_fingerprint=fingerprint(
                 source_row.reset_index(drop=True)
             ),
+            downside_safety_target=self.config.downside_safety_target,
         )
 
-    @staticmethod
-    def _validate_corrected_quantiles(row: pd.Series) -> None:
-        for prefix in ("MaximumReturn", "MaximumDrawdown", "TimeToPeak"):
+    def _validate_corrected_quantiles(self, row: pd.Series) -> None:
+        inference = DailyInferenceConfig.from_target_config(self.config.target_config)
+        for _, prefix in inference.quantile_target_routes:
             q10 = float(row[f"{prefix}Q10"])
             q50 = float(row[f"{prefix}Q50"])
             q90 = float(row[f"{prefix}Q90"])
@@ -251,6 +254,21 @@ class PortfolioCandidateSelector:
                 raise ArtifactContractError(
                     f"{name} was not derived from corrected maximum-return quantiles."
                 )
+
+    def _candidate_columns(self) -> tuple[str, ...]:
+        inference = DailyInferenceConfig.from_target_config(self.config.target_config)
+        return (
+            *_BASE_CANDIDATE_COLUMNS,
+            *(
+                f"{prefix}CalibratedProbability"
+                for _, prefix in inference.classification_target_routes
+            ),
+            *(
+                f"{prefix}Q{level}"
+                for _, prefix in inference.quantile_target_routes
+                for level in (10, 50, 90)
+            ),
+        )
 
 
 StageBCandidateSelector = PortfolioCandidateSelector

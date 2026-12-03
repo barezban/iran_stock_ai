@@ -183,6 +183,59 @@ def test_router_emits_three_joint_quantile_two_classifier_and_one_ranker_specs()
     )
 
 
+def test_router_emits_schema_v2_four_quantile_two_classifier_and_one_ranker_specs() -> (
+    None
+):
+    config = TargetConfig(horizons=(5,), schema_version="2")
+    schema = TargetNameSchema(config).for_horizon(5)
+
+    plan = ModelTargetRouter(ModelTrainingConfig()).route(_complete_catalog(config))
+
+    by_family = {
+        family: {
+            spec.key.target_name
+            for spec in plan.specifications
+            if spec.key.family is family
+        }
+        for family in ModelFamily
+    }
+    assert len(plan.specifications) == 7
+    assert by_family[ModelFamily.QUANTILE] == set(schema.quantile_regression)
+    assert by_family[ModelFamily.CLASSIFICATION] == set(schema.classification)
+    assert by_family[ModelFamily.RANKING] == set(schema.ranking)
+    assert all(
+        spec.key.quantiles == (0.1, 0.5, 0.9)
+        for spec in plan.specifications
+        if spec.key.family is ModelFamily.QUANTILE
+    )
+
+
+def test_router_emits_schema_v3_two_quantile_two_classifier_and_one_ranker_specs() -> (
+    None
+):
+    config = TargetConfig(
+        horizons=(5,),
+        schema_version="3",
+        relevance_formula_version="3",
+    )
+    schema = TargetNameSchema(config).for_horizon(5)
+
+    plan = ModelTargetRouter(ModelTrainingConfig()).route(_complete_catalog(config))
+
+    by_family = {
+        family: {
+            spec.key.target_name
+            for spec in plan.specifications
+            if spec.key.family is family
+        }
+        for family in ModelFamily
+    }
+    assert len(plan.specifications) == 5
+    assert by_family[ModelFamily.QUANTILE] == set(schema.quantile_regression)
+    assert by_family[ModelFamily.CLASSIFICATION] == set(schema.classification)
+    assert by_family[ModelFamily.RANKING] == set(schema.ranking)
+
+
 def test_router_uses_dynamic_target_schema_and_relevance_grade() -> None:
     catalog = _complete_catalog()
     plan = ModelTargetRouter().route(catalog)

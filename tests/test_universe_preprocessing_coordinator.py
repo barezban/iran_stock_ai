@@ -20,11 +20,16 @@ from config.constants import (
 from config.paths import Paths
 from src.core import ArtifactReference, StockData
 from src.preprocessing import (
+    ProcessedDataReader,
     UniversePreprocessingConfig,
     UniversePreprocessingCoordinator,
     PreprocessingPipeline,
     StockDataPreprocessor,
     UniversePreprocessingError,
+)
+from src.preprocessing.progress import (
+    PreprocessingProgressEvent,
+    PreprocessingProgressStatus,
 )
 
 
@@ -41,6 +46,26 @@ def _stock(symbol: str, offset: float = 0.0) -> StockData:
             LOW: [9.0 + offset, 10.0 + offset, 11.0 + offset],
             CLOSE: [10.5 + offset, 11.5 + offset, 12.5 + offset],
             FINAL: [10.4 + offset, 11.4 + offset, 12.4 + offset],
+        }
+    )
+    return StockData(symbol, frame)
+
+
+def _long_stock(symbol: str, rows: int = 200) -> StockData:
+    dates = pd.date_range("2025-01-01", periods=rows, freq="D")
+    close = pd.Series(range(100, 100 + rows), dtype="float64")
+    frame = pd.DataFrame(
+        {
+            DATE_COLUMN: dates,
+            JALALI_DATE_COLUMN: ["1403/10/12"] * rows,
+            WEEKDAY_COLUMN: dates.day_name(),
+            VALUE: close * 1_000.0,
+            VOLUME: close * 10.0,
+            OPEN: close - 0.25,
+            HIGH: close + 1.0,
+            LOW: close - 1.0,
+            CLOSE: close,
+            FINAL: close,
         }
     )
     return StockData(symbol, frame)
@@ -137,6 +162,9 @@ def test_coordinator_raises_after_batch_with_result_attached(tmp_path) -> None:
         {"max_workers": 0},
         {"min_processed_rows": False},
         {"min_processed_rows": 0},
+        {"maximum_input_rows": False},
+        {"maximum_input_rows": 0},
+        {"min_processed_rows": 100, "maximum_input_rows": 99},
         {"error_policy": "invalid"},
     ),
 )
@@ -158,3 +186,55 @@ def test_history_gate_counts_rows_after_cleaning(tmp_path):
     assert result.run_reference is not None
     with pytest.raises(ValueError, match="no processed collection"):
         coordinator.run([_stock("SHORT")])
+
+
+def test_history_cap_keeps_only_most_recent_rows_before_preprocessing(tmp_path) -> None:
+    paths = Paths(project_root=tmp_path)
+    source = _long_stock("LONG", rows=200)
+    coordinator = UniversePreprocessingCoordinator(
+        paths,
+        config=UniversePreprocessingConfig(
+            min_processed_rows=100,
+            maximum_input_rows=150,
+        ),
+    )
+
+    result = coordinator.run([source])
+    loaded = ProcessedDataReader(paths).read(result.artifacts["LONG"])
+
+    assert len(loaded.dataframe) == 150
+    assert loaded.dataframe[DATE_COLUMN].iloc[0] == source.data[DATE_COLUMN].iloc[-150]
+    assert loaded.dataframe[DATE_COLUMN].iloc[-1] == source.data[DATE_COLUMN].iloc[-1]
+    assert result.symbols[0].rows_before == 150
+    assert result.symbols[0].rows_after == 150
+    assert result.report.input_rows == 200
+    assert result.report.output_rows == 150
+
+
+class _ProgressRecorder:
+    def __init__(self) -> None:
+        self.events: list[PreprocessingProgressEvent] = []
+
+    def report(self, event: PreprocessingProgressEvent) -> None:
+        self.events.append(event)
+
+
+def test_coordinator_reports_processing_and_publication_progress(tmp_path) -> None:
+    paths = Paths(project_root=tmp_path)
+    progress = _ProgressRecorder()
+    coordinator = UniversePreprocessingCoordinator(
+        paths,
+        config=UniversePreprocessingConfig(max_workers=2, min_processed_rows=3),
+        progress=progress,
+    )
+
+    coordinator.run([_stock("A"), _stock("B", 1.0)])
+
+    processing = [event for event in progress.events if event.task_id == "processing"]
+    publication = [event for event in progress.events if event.task_id == "publication"]
+    assert processing[0].status is PreprocessingProgressStatus.STARTED
+    assert processing[-1].status is PreprocessingProgressStatus.COMPLETED
+    assert processing[-1].completed == processing[-1].total == 2
+    assert publication[0].status is PreprocessingProgressStatus.STARTED
+    assert publication[-1].status is PreprocessingProgressStatus.COMPLETED
+    assert publication[-1].completed == publication[-1].total == 2

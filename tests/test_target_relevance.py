@@ -12,8 +12,12 @@ from src.core.exceptions import DataValidationError
 from src.targets import (
     BinaryOutcomeGenerator,
     ForwardPathCalculator,
+    LEGACY_RELEVANCE_FORMULA_VERSION,
     RelevanceScoreGenerator,
     TargetConfig,
+    TargetGenerator,
+    TargetSetValidator,
+    UniverseTargetAssembler,
 )
 
 
@@ -35,10 +39,18 @@ def _binary(config: TargetConfig | None = None) -> pd.DataFrame:
     return BinaryOutcomeGenerator(selected).generate(forward)
 
 
+def _binary_v2(*, post_peak_low: float = 97.0) -> tuple[pd.DataFrame, TargetConfig]:
+    config = TargetConfig(horizons=(3,), schema_version="2")
+    prices = _prices()
+    prices.loc[pd.Timestamp("2024-01-04"), LOW] = post_peak_low
+    forward = ForwardPathCalculator(config).calculate(prices, symbol="TEST")
+    return BinaryOutcomeGenerator(config).generate(forward), config
+
+
 def test_calculates_configured_relevance_formula() -> None:
     config = TargetConfig(horizons=(3,))
     result = RelevanceScoreGenerator(config).generate(_binary(config))
-    expected = 0.10**1.5 * np.exp(-0.05 * 2.0) / (1.0 + 0.05)
+    expected = 10.0**1.5 * np.exp(-0.001 * 2.0) / (1.0 + 0.2 * 5.0)
 
     assert result.loc[0, "Target_Relevance"] == pytest.approx(expected)
 
@@ -51,7 +63,7 @@ def test_formula_parameters_are_configuration_driven() -> None:
         relevance_drawdown_weight=2.0,
     )
     result = RelevanceScoreGenerator(config).generate(_binary(config))
-    expected = 0.10**2.0 * np.exp(-0.10 * 2.0) / (1.0 + 2.0 * 0.05)
+    expected = 10.0**2.0 * np.exp(-0.10 * 2.0) / (1.0 + 2.0 * 5.0)
 
     assert result.loc[0, "Target_Relevance"] == pytest.approx(expected)
 
@@ -65,6 +77,66 @@ def test_negative_maximum_return_receives_zero_relevance() -> None:
     result = RelevanceScoreGenerator(config).generate(binary)
 
     assert result.loc[0, "Target_Relevance"] == pytest.approx(0.0)
+
+
+def test_legacy_formula_version_remains_ratio_based() -> None:
+    config = TargetConfig(
+        horizons=(3,),
+        relevance_formula_version=LEGACY_RELEVANCE_FORMULA_VERSION,
+    )
+    result = RelevanceScoreGenerator(config).generate(_binary(config))
+    expected = 0.10**1.5 * np.exp(-0.001 * 2.0) / (1.0 + 0.2 * 0.05)
+
+    assert config.relevance_input_scale == pytest.approx(1.0)
+    assert result.loc[0, "Target_Relevance"] == pytest.approx(expected)
+
+
+def test_v3_relevance_uses_percentage_points_and_mae_only() -> None:
+    config = TargetConfig(
+        horizons=(3,),
+        schema_version="3",
+        relevance_formula_version="3",
+    )
+    validator = TargetSetValidator(config)
+
+    score = validator.calculate_relevance(
+        np.asarray([0.10]),
+        np.asarray([0.30]),
+        None,
+    )
+    expected = 10.0**1.5 / (1.0 + 0.2 * 30.0)
+
+    assert score[0] == pytest.approx(expected)
+
+    with pytest.raises(DataValidationError, match="does not accept time-to-peak"):
+        validator.calculate_relevance(
+            np.asarray([0.10]),
+            np.asarray([0.30]),
+            np.asarray([1.0]),
+        )
+
+
+def test_v3_relevance_is_monotonic_in_return_and_mae() -> None:
+    config = TargetConfig(
+        horizons=(3,),
+        schema_version="3",
+        relevance_formula_version="3",
+    )
+    validator = TargetSetValidator(config)
+
+    higher_return = validator.calculate_relevance(
+        np.asarray([0.10, 0.20]),
+        np.asarray([0.10, 0.10]),
+        None,
+    )
+    higher_mae = validator.calculate_relevance(
+        np.asarray([0.10, 0.10]),
+        np.asarray([0.10, 0.20]),
+        None,
+    )
+
+    assert higher_return[1] > higher_return[0]
+    assert higher_mae[1] < higher_mae[0]
 
 
 def test_higher_return_faster_peak_and_lower_drawdown_rank_higher() -> None:
@@ -179,3 +251,100 @@ def test_unrepresentable_float32_score_is_rejected() -> None:
 
     with pytest.raises(DataValidationError, match="not representable"):
         RelevanceScoreGenerator(config).generate(source)
+
+
+def test_schema_v2_uses_percentage_point_relevance_formula() -> None:
+    binary, config = _binary_v2(post_peak_low=70.0)
+
+    result = RelevanceScoreGenerator(config).generate(binary)
+    expected = 10.0**1.5 * np.exp(-0.001 * 2.0) / (1.0 + 0.2 * 5.0)
+
+    assert result.loc[0, "Target_PrePeakDrawdown"] == pytest.approx(0.05)
+    assert result.loc[0, "Target_MaxAdverseExcursion"] == pytest.approx(0.30)
+    assert result.loc[0, "Target_Relevance"] == pytest.approx(expected)
+
+
+def test_schema_v2_relevance_ignores_post_peak_mae_changes() -> None:
+    shallow_binary, config = _binary_v2(post_peak_low=97.0)
+    deep_binary, _ = _binary_v2(post_peak_low=70.0)
+
+    shallow = RelevanceScoreGenerator(config).generate(shallow_binary)
+    deep = RelevanceScoreGenerator(config).generate(deep_binary)
+
+    assert shallow.loc[0, "Target_PrePeakDrawdown"] == deep.loc[
+        0,
+        "Target_PrePeakDrawdown",
+    ]
+    assert shallow.loc[0, "Target_MaxAdverseExcursion"] < deep.loc[
+        0,
+        "Target_MaxAdverseExcursion",
+    ]
+    assert shallow.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] == 1
+    assert deep.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] == 0
+    assert shallow.loc[0, "Target_Relevance"] == deep.loc[0, "Target_Relevance"]
+
+
+def test_schema_v2_relevance_changes_when_pre_peak_drawdown_changes() -> None:
+    binary, config = _binary_v2(post_peak_low=70.0)
+    lower_pre_peak = binary.copy(deep=True)
+    lower_pre_peak.loc[0, "Target_PrePeakDrawdown"] = np.float32(0.02)
+
+    baseline = RelevanceScoreGenerator(config).generate(binary)
+    changed = RelevanceScoreGenerator(config).generate(lower_pre_peak)
+
+    assert baseline.loc[0, "Target_MaxAdverseExcursion"] == changed.loc[
+        0,
+        "Target_MaxAdverseExcursion",
+    ]
+    assert baseline.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] == changed.loc[
+        0,
+        "Target_MaxAdverseExcursionAtMost5Pct",
+    ]
+    assert changed.loc[0, "Target_Relevance"] > baseline.loc[0, "Target_Relevance"]
+
+
+def test_schema_v1_and_v2_relevance_are_identical_for_same_forward_path() -> None:
+    v1_config = TargetConfig(horizons=(3,))
+    v1 = RelevanceScoreGenerator(v1_config).generate(_binary(v1_config))
+    v2_binary, v2_config = _binary_v2()
+    v2 = RelevanceScoreGenerator(v2_config).generate(v2_binary)
+
+    assert v1.loc[0, "Target_MaxDrawdown"] == v2.loc[
+        0,
+        "Target_PrePeakDrawdown",
+    ]
+    assert v1.loc[0, "Target_Relevance"] == v2.loc[0, "Target_Relevance"]
+
+
+def test_schema_v1_and_v2_universe_relevance_grades_are_identical() -> None:
+    first = _prices()
+    second = _prices()
+    second.loc[pd.Timestamp("2024-01-03"), HIGH] = 120.0
+    inputs = {"A": first, "B": second}
+    v1_config = TargetConfig(horizons=(3,))
+    v2_config = TargetConfig(horizons=(3,), schema_version="2")
+    v1_targets = {
+        symbol: TargetGenerator(v1_config).generate(frame, symbol=symbol)
+        for symbol, frame in inputs.items()
+    }
+    v2_targets = {
+        symbol: TargetGenerator(v2_config).generate(frame, symbol=symbol)
+        for symbol, frame in inputs.items()
+    }
+
+    v1 = UniverseTargetAssembler(v1_config).assemble(v1_targets).dataframe
+    v2 = UniverseTargetAssembler(v2_config).assemble(v2_targets).dataframe
+    keys = ["Date", "Symbol", "Horizon"]
+    v1_values = v1.sort_values(keys, kind="stable").reset_index(drop=True)
+    v2_values = v2.sort_values(keys, kind="stable").reset_index(drop=True)
+
+    pdt.assert_series_equal(
+        v1_values["Target_Relevance"],
+        v2_values["Target_Relevance"],
+        check_names=False,
+    )
+    pdt.assert_series_equal(
+        v1_values["Target_RelevanceGrade"],
+        v2_values["Target_RelevanceGrade"],
+        check_names=False,
+    )

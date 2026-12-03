@@ -173,3 +173,52 @@ def test_values_just_across_thresholds_receive_negative_safe_labels() -> None:
 
     assert result.loc[0, "Target_ReturnAtLeast10Pct"] == 0
     assert result.loc[0, "Target_DrawdownAtMost5Pct"] == 0
+
+
+def test_schema_v2_safety_outcome_uses_full_horizon_mae() -> None:
+    prices = _prices()
+    prices.loc[pd.Timestamp("2024-01-04"), LOW] = 70.0
+    config = TargetConfig(horizons=(3,), schema_version="2")
+    forward = ForwardPathCalculator(config).calculate(prices, symbol="TEST")
+
+    result = BinaryOutcomeGenerator(config).generate(forward)
+
+    assert result.loc[0, "Target_PrePeakDrawdown"] == pytest.approx(0.05)
+    assert result.loc[0, "Target_MaxAdverseExcursion"] == pytest.approx(0.30)
+    assert result.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] == 0
+    assert "Target_DrawdownAtMost5Pct" not in result
+
+
+def test_schema_v2_mae_threshold_is_inclusive() -> None:
+    config = TargetConfig(horizons=(3,), schema_version="2")
+    forward = ForwardPathCalculator(config).calculate(_prices(), symbol="TEST")
+
+    result = BinaryOutcomeGenerator(config).generate(forward)
+
+    assert result.loc[0, "Target_MaxAdverseExcursion"] == pytest.approx(0.05)
+    assert result.loc[0, "Target_MaxAdverseExcursionAtMost5Pct"] == 1
+
+
+def test_schema_v2_threshold_name_remains_configuration_driven() -> None:
+    config = TargetConfig(
+        horizons=(3,),
+        maximum_drawdown_threshold=0.025,
+        schema_version="2",
+    )
+    forward = ForwardPathCalculator(config).calculate(_prices(), symbol="TEST")
+
+    result = BinaryOutcomeGenerator(config).generate(forward)
+
+    assert "Target_MaxAdverseExcursionAtMost2p5Pct" in result
+    assert result.loc[0, "Target_MaxAdverseExcursionAtMost2p5Pct"] == 0
+
+
+def test_schema_v2_incomplete_mae_outcomes_are_nullable() -> None:
+    config = TargetConfig(horizons=(3,), schema_version="2")
+    forward = ForwardPathCalculator(config).calculate(_prices(), symbol="TEST")
+
+    result = BinaryOutcomeGenerator(config).generate(forward)
+    tail = result.loc[~result["LabelAvailable"]]
+
+    assert str(result["Target_MaxAdverseExcursionAtMost5Pct"].dtype) == "Int8"
+    assert tail["Target_MaxAdverseExcursionAtMost5Pct"].isna().all()

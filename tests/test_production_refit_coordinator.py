@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import MethodType, SimpleNamespace
 
@@ -217,8 +218,14 @@ class _Promoter:
         )
 
 
-def _inputs(promote: bool, horizons: tuple[int, ...] = (5,)):
-    config = ProductionRefitConfig.from_target_config(TargetConfig(horizons=horizons))
+def _inputs(
+    promote: bool,
+    horizons: tuple[int, ...] = (5,),
+    target_schema_version: str = "1",
+):
+    config = ProductionRefitConfig.from_target_config(
+        TargetConfig(horizons=horizons, schema_version=target_schema_version)
+    )
     feature = _artifact(
         ArtifactStage.FEATURES,
         CROSS_SECTIONAL_ARTIFACT_NAME,
@@ -229,7 +236,7 @@ def _inputs(promote: bool, horizons: tuple[int, ...] = (5,)):
         dataset_name="market_targets",
         manifest_path="targets/market_targets/manifest.json",
         manifest_sha256="3" * 64,
-        schema_version="1",
+        schema_version=target_schema_version,
         data_fingerprint="4" * 64,
     )
     evaluation = EvaluationRunReference(
@@ -442,6 +449,32 @@ def test_refit_coordinator_fails_closed_during_evidence_validation(tmp_path) -> 
     assert calls == []
 
 
+def test_refit_evidence_rejects_target_schema_mismatch_before_artifact_reads(
+    tmp_path,
+) -> None:
+    config, request, _, _ = _inputs(
+        promote=False,
+        target_schema_version="2",
+    )
+    mismatched = replace(
+        request,
+        target_reference=replace(request.target_reference, schema_version="1"),
+    )
+
+    class UnusedReader:
+        def read(self, _reference):
+            raise AssertionError("schema mismatch must fail before artifact reads")
+
+    coordinator = ProductionModelRefitCoordinator(
+        config,
+        Paths(project_root=tmp_path),
+        evaluation_reader=UnusedReader(),
+    )
+
+    with pytest.raises(ArtifactContractError, match="target schema differs"):
+        coordinator._validate_evidence(mismatched)
+
+
 def test_full_synthetic_two_horizon_refit_is_complete_and_deterministic(
     tmp_path,
 ) -> None:
@@ -482,6 +515,50 @@ def test_full_synthetic_two_horizon_refit_is_complete_and_deterministic(
     assert first.data_fingerprint == second.data_fingerprint
     assert first.bundle_reference == second.bundle_reference
     assert first_calls == second_calls
+
+
+def test_schema_v2_refit_runs_four_quantile_models_and_complete_bundle(
+    tmp_path,
+) -> None:
+    config, request, parameters, schemas = _inputs(
+        False,
+        horizons=(5, 10),
+        target_schema_version="2",
+    )
+    calls: list[str] = []
+    coordinator = ProductionModelRefitCoordinator(
+        config,
+        Paths(project_root=tmp_path),
+        evaluation_reader=SimpleNamespace(),
+        backtest_reader=SimpleNamespace(),
+        parameter_selector=_ParameterSelector(parameters, calls),
+        feature_schema_selector=_SchemaSelector(schemas, calls),
+        observation_builder=_ObservationBuilder(calls),
+        calibration_splitter=_CalibrationSplitter(calls),
+        estimator_refitter=_Refitter(calls),
+        model_reader=_ModelReader(calls),
+        bundle_writer=_BundleWriter(calls),
+        acceptance_gate=_AcceptanceGate(calls),
+        promoter=_Promoter(calls),
+    )
+    coordinator._validate_evidence = MethodType(
+        lambda _self, _request: calls.append("evidence_validation"),
+        coordinator,
+    )
+
+    result = coordinator.run(request, code_version="test-code")
+
+    assert len(result.run.references) == 14
+    assert result.bundle_reference.key.target_schema_version == "2"
+    assert all(
+        sum(reference.key.horizon == horizon for reference in result.run.references)
+        == 7
+        for horizon in (5, 10)
+    )
+    refit_calls = [value for value in calls if value.startswith("refit:")]
+    assert refit_calls.count("refit:quantile") == 8
+    assert refit_calls.count("refit:classification") == 4
+    assert refit_calls.count("refit:ranking") == 2
 
 
 def test_calibration_split_identity_fails_in_partition_phase(tmp_path) -> None:

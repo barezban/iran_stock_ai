@@ -14,12 +14,22 @@ from src.utils import notebook_inputs
 
 @pytest.mark.parametrize("mode", ["disk", "memory", "missing", "stale"])
 def test_cross_sectional_cell_resolves_persisted_inputs(tmp_path, monkeypatch, mode):
-    path = Path(__file__).resolve().parents[1] / "notebooks/whole_market_processed_to_features.ipynb"
+    path = Path(__file__).resolve().parents[1] / "notebooks/feature_generator.ipynb"
     notebook = json.loads(path.read_text())
     cells = ["".join(c["source"]) for c in notebook["cells"] if c["cell_type"] == "code"]
     for source in cells:
         compile(source, str(path), "exec")
     source = cells[3].split("panel = DiskBackedCrossSectionalCoordinator(")[0]
+    source = source.replace(
+        "cross_sectional_input_mode = 'latest_completed'",
+        "cross_sectional_input_mode = 'explicit'"
+        if mode == "memory" else "cross_sectional_input_mode = 'latest_completed'",
+    )
+    source = source.replace(
+        "explicit_feature_references = None",
+        "explicit_feature_references = '" + "a" * 64 + "'"
+        if mode == "memory" else "explicit_feature_references = None",
+    )
     processed = NS(name="A")
     manifest = NS(source_artifacts=(processed,) if mode != "stale" else (), rows=100)
     feature = NS(name="A", load=lambda root: manifest)
@@ -28,14 +38,17 @@ def test_cross_sectional_cell_resolves_persisted_inputs(tmp_path, monkeypatch, m
         reads.append(1)
         return () if mode == "missing" else (feature,)
     monkeypatch.setattr(FeatureDataReader, "latest_references", latest)
-    monkeypatch.setattr(notebook_inputs, "pin_symbol_collection",
-                        lambda *a, **k: (None, latest(None)))
+    collection_ids = []
+    def pin_collection(*args, **kwargs):
+        run_id = kwargs.get("run_id")
+        collection_ids.append(run_id)
+        references = (feature,) if run_id is not None else latest(None)
+        return NS(run_id=run_id), references
+    monkeypatch.setattr(notebook_inputs, "pin_symbol_collection", pin_collection)
     monkeypatch.setattr(notebook_inputs, "display_upstream_inputs", lambda **k: None)
     namespace = dict(paths=Paths(project_root=tmp_path), expected={"A"},
                      processed_refs=(processed,),
                      pin_notebook_input=pin_notebook_input,
-                     cross_sectional_input_mode="explicit" if mode == "memory" else "latest_completed",
-                     explicit_feature_references=(feature,) if mode == "memory" else None,
                      NotebookProgressReporter=lambda **kwargs: NullProgressReporter(),
                      CrossSectionalGroupProgressReporter=CrossSectionalGroupProgressReporter)
     if mode == "memory":
@@ -51,3 +64,4 @@ def test_cross_sectional_cell_resolves_persisted_inputs(tmp_path, monkeypatch, m
         assert namespace["feature_refs"] == (feature,)
         assert namespace["expected_feature_rows"] == 100
     assert len(reads) == (0 if mode == "memory" else 1)
+    assert collection_ids == (["a" * 64] if mode == "memory" else [None])

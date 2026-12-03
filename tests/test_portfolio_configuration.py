@@ -99,10 +99,7 @@ def test_configuration_fingerprints_are_deterministic_and_policy_sensitive() -> 
             estimated_transaction_cost_bps=75.0,
         ),
     )
-    changed_schema = replace(
-        baseline,
-        output=replace(baseline.output, schema_version="2"),
-    )
+    changed_schema = PortfolioConfig(target_schema_version="2")
 
     assert baseline.configuration_fingerprint == PortfolioConfig().configuration_fingerprint
     assert baseline.output_schema_fingerprint == PortfolioOutputSchema().data_fingerprint
@@ -110,6 +107,26 @@ def test_configuration_fingerprints_are_deterministic_and_policy_sensitive() -> 
     assert baseline.configuration_fingerprint != changed_cost.configuration_fingerprint
     assert baseline.configuration_fingerprint != changed_schema.configuration_fingerprint
     assert baseline.output_schema_fingerprint != changed_schema.output_schema_fingerprint
+
+
+def test_schema_v2_routes_mae_safety_and_versions_portfolio_output() -> None:
+    config = PortfolioConfig(target_schema_version="2")
+
+    assert config.target_schema_version == "2"
+    assert config.return_event_target == "Target_ReturnAtLeast10Pct"
+    assert (
+        config.downside_safety_target
+        == "Target_MaxAdverseExcursionAtMost5Pct"
+    )
+    assert config.output.schema_version == "2"
+
+
+def test_output_schema_cannot_be_decoupled_from_target_schema() -> None:
+    with pytest.raises(ValueError, match="match the configured target schema"):
+        PortfolioConfig(
+            target_schema_version="2",
+            output=PortfolioOutputSchema(schema_version="1"),
+        )
 
 
 @pytest.mark.parametrize(

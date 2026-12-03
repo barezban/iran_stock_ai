@@ -54,11 +54,15 @@ SIGNAL_IDENTITY_COLUMNS = (
     PARTITION_COLUMN,
 )
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_MAXIMUM_RETURN_PROXY_PORTFOLIO_REASON = (
+    "Undefined for maximum-return proxy outcomes because overlapping forward-label "
+    "excursions are not realized holding-period returns."
+)
 
 
 @dataclass(frozen=True, slots=True)
 class SignalOutcomeFrame:
-    """Exact held-out realized returns aligned to one evaluation identity."""
+    """Exact held-out outcomes aligned under explicit return semantics."""
 
     key: EvaluationMetricKey
     values: pd.DataFrame
@@ -385,7 +389,7 @@ def simulate_top_k_signal(
 
 
 class TopKSignalEvaluator:
-    """Evaluate Top-K score selections using explicit realized-return outcomes."""
+    """Evaluate Top-K score selections under explicit outcome semantics."""
 
     def __init__(self, config: EvaluationConfig | None = None) -> None:
         self.config = config or EvaluationConfig()
@@ -486,37 +490,11 @@ class TopKSignalEvaluator:
             [value.transaction_cost for value in daily],
             dtype=np.float64,
         )
-        annualization = math.sqrt(config.annual_trading_periods / simulation.horizon)
-        sharpe = _annualized_ratio(
-            net,
-            annualization,
-            undefined_reason=(
-                "Annualized Sharpe is undefined for fewer than two dates or "
-                "zero net-return variability."
-            ),
-        )
-        information_ratio = _annualized_ratio(
-            active,
-            annualization,
-            undefined_reason=(
-                "Information Ratio is undefined for fewer than two dates or "
-                "zero active-return variability."
-            ),
-        )
-        cumulative = float(np.prod(1.0 + net) - 1.0)
-        drawdown = _maximum_drawdown(net)
-        semantic = (
-            "holding_return"
-            if simulation.semantics == "holding_return"
-            else "maximum_return_proxy"
-        )
-        prefix = f"top_{simulation.requested_k}_{semantic}"
+        prefix = f"top_{simulation.requested_k}_{simulation.semantics}"
         observations = simulation.dates
         defined = (
             ("mean_gross", float(gross.mean()), MetricDirection.MAXIMIZE),
             ("mean_net", float(net.mean()), MetricDirection.MAXIMIZE),
-            ("cumulative_net", cumulative, MetricDirection.MAXIMIZE),
-            ("maximum_drawdown", drawdown, MetricDirection.MINIMIZE),
             ("mean_turnover", float(turnover.mean()), MetricDirection.MINIMIZE),
             ("mean_transaction_cost", float(costs.mean()), MetricDirection.MINIMIZE),
             (
@@ -534,14 +512,61 @@ class TopKSignalEvaluator:
                 direction,
                 observations,
             )
-        for suffix, computation in (
-            ("annualized_sharpe", sharpe),
-            ("annualized_information_ratio", information_ratio),
+
+        portfolio_metrics = (
+            ("cumulative_net", MetricDirection.MAXIMIZE),
+            ("maximum_drawdown", MetricDirection.MINIMIZE),
+            ("annualized_sharpe", MetricDirection.MAXIMIZE),
+            ("annualized_information_ratio", MetricDirection.MAXIMIZE),
+        )
+        if simulation.semantics == "maximum_return_proxy":
+            unavailable = MetricComputation(
+                None,
+                _MAXIMUM_RETURN_PROXY_PORTFOLIO_REASON,
+            )
+            for suffix, direction in portfolio_metrics:
+                name = f"{prefix}_{suffix}"
+                metrics[name] = metric_value(
+                    name,
+                    direction,
+                    unavailable,
+                    observations=observations,
+                )
+            return
+
+        annualization = math.sqrt(config.annual_trading_periods / simulation.horizon)
+        cumulative = _cumulative_return(net)
+        drawdown = MetricComputation(_maximum_drawdown(net))
+        sharpe = _annualized_ratio(
+            net,
+            annualization,
+            undefined_reason=(
+                "Annualized Sharpe is undefined for fewer than two dates or "
+                "zero net-return variability."
+            ),
+        )
+        information_ratio = _annualized_ratio(
+            active,
+            annualization,
+            undefined_reason=(
+                "Information Ratio is undefined for fewer than two dates or "
+                "zero active-return variability."
+            ),
+        )
+        for suffix, computation, direction in (
+            ("cumulative_net", cumulative, MetricDirection.MAXIMIZE),
+            ("maximum_drawdown", drawdown, MetricDirection.MINIMIZE),
+            ("annualized_sharpe", sharpe, MetricDirection.MAXIMIZE),
+            (
+                "annualized_information_ratio",
+                information_ratio,
+                MetricDirection.MAXIMIZE,
+            ),
         ):
             name = f"{prefix}_{suffix}"
             metrics[name] = metric_value(
                 name,
-                MetricDirection.MAXIMIZE,
+                direction,
                 computation,
                 observations=observations,
             )
@@ -718,10 +743,22 @@ def _annualized_ratio(
     )
 
 
+def _cumulative_return(returns: np.ndarray) -> MetricComputation:
+    log_growth = float(np.log1p(returns).sum(dtype=np.float64))
+    if log_growth > math.log(np.finfo(np.float64).max):
+        return MetricComputation(
+            None,
+            "Cumulative return exceeds the finite float64 reporting range.",
+        )
+    return MetricComputation(float(np.expm1(log_growth)))
+
+
 def _maximum_drawdown(returns: np.ndarray) -> float:
-    equity = np.concatenate(([1.0], np.cumprod(1.0 + returns)))
-    peaks = np.maximum.accumulate(equity)
-    return float(np.max(1.0 - equity / peaks))
+    log_equity = np.concatenate(
+        ([0.0], np.cumsum(np.log1p(returns), dtype=np.float64))
+    )
+    log_peaks = np.maximum.accumulate(log_equity)
+    return float(np.max(-np.expm1(log_equity - log_peaks)))
 
 
 def _finite_vector(values: object, *, name: str) -> np.ndarray:

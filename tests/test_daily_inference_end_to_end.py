@@ -18,8 +18,10 @@ from config.constants import (
     JALALI_DATE_COLUMN,
     LOW,
     OPEN,
+    TARGET_MAX_ADVERSE_EXCURSION,
     TARGET_MAX_DRAWDOWN,
     TARGET_MAX_RETURN,
+    TARGET_PRE_PEAK_DRAWDOWN,
     TARGET_TIME_TO_PEAK,
     VALUE,
     VOLUME,
@@ -125,9 +127,13 @@ class _ApproveCandidate:
         )
 
 
-def _bundle(*, horizons: tuple[int, ...]) -> ProductionModelBundle:
+def _bundle(
+    *,
+    horizons: tuple[int, ...],
+    target_schema_version: str = "1",
+) -> ProductionModelBundle:
     refit_config = ProductionRefitConfig.from_target_config(
-        TargetConfig(horizons=horizons)
+        TargetConfig(horizons=horizons, schema_version=target_schema_version)
     )
     config_fingerprint = configuration_fingerprint(refit_config)
     training_features = _artifact(
@@ -140,7 +146,7 @@ def _bundle(*, horizons: tuple[int, ...]) -> ProductionModelBundle:
         dataset_name="canonical-targets",
         manifest_path="targets/canonical-targets/fixture/manifest.json",
         manifest_sha256=_digest(12),
-        schema_version="1",
+        schema_version=target_schema_version,
         data_fingerprint=_digest(13),
     )
     refit_key = ProductionRefitKey(
@@ -335,6 +341,8 @@ class _Adapter:
         values = {
             TARGET_MAX_RETURN: (0.30, 0.20, 0.40),
             TARGET_MAX_DRAWDOWN: (0.01, 0.02, 0.03),
+            TARGET_PRE_PEAK_DRAWDOWN: (0.01, 0.02, 0.03),
+            TARGET_MAX_ADVERSE_EXCURSION: (0.04, 0.07, 0.12),
             TARGET_TIME_TO_PEAK: (1.0, 2.0, 3.0),
         }[self.model_key.target_name]
         labels = tuple(quantile_label(value) for value in self.model_key.quantiles)
@@ -417,9 +425,20 @@ class _ModelReader:
         )
 
 
-def _coordinator_environment(paths: Paths, *, invalid_probability: bool = False):
-    config = DailyInferenceConfig(horizons=(5, 10))
-    bundle = _bundle(horizons=config.horizons)
+def _coordinator_environment(
+    paths: Paths,
+    *,
+    invalid_probability: bool = False,
+    target_schema_version: str = "1",
+):
+    config = DailyInferenceConfig(
+        horizons=(5, 10),
+        target_schema_version=target_schema_version,
+    )
+    bundle = _bundle(
+        horizons=config.horizons,
+        target_schema_version=target_schema_version,
+    )
     source_validator = _AcceptBundleSources()
     bundle_reference = (
         ProductionModelBundleWriter(
@@ -520,6 +539,60 @@ def test_daily_inference_end_to_end_pins_scores_and_publishes_two_horizons(
         "predictions.joblib",
     }
     assert len(_prediction_manifests(paths)) == 1
+
+
+def test_schema_v2_daily_inference_publishes_complete_four_quantile_coverage(
+    tmp_path,
+) -> None:
+    paths = Paths(project_root=tmp_path)
+    coordinator, config, bundle, _, cross_section, model_reader = (
+        _coordinator_environment(paths, target_schema_version="2")
+    )
+
+    result = coordinator.run(
+        DailyInferenceRequest(feature_reference=cross_section.reference),
+        code_version="integration-inference-schema-v2",
+    )
+    loaded = DailyPredictionArtifactReader(paths).read(result.prediction_reference)
+    frame = loaded.dataframe
+
+    assert config.target_schema_version == "2"
+    assert config.expected_models_per_horizon == 7
+    assert len(bundle.model_references) == 14
+    assert model_reader.calls == len(config.expected_model_keys())
+    assert loaded.manifest.schema_version == "3"
+    assert loaded.manifest.attributes["model_count"] == 14
+    assert tuple(frame.columns) == config.output.columns
+    assert set(frame["PrePeakDrawdownQ50"]) == {0.02}
+    assert set(frame["MaximumAdverseExcursionQ50"]) == {0.07}
+    assert set(frame["MaxAdverseExcursionAtMost5PctRawProbability"]) == {0.4}
+    assert set(
+        frame["MaxAdverseExcursionAtMost5PctCalibratedProbability"]
+    ) == {0.5}
+    assert "MaximumDrawdownQ50" not in frame
+    assert "DrawdownAtMost5PctRawProbability" not in frame
+
+
+def test_daily_inference_rejects_champion_from_different_target_schema_before_load(
+    tmp_path,
+) -> None:
+    paths = Paths(project_root=tmp_path)
+    coordinator, _, _, _, _, model_reader = _coordinator_environment(
+        paths,
+        target_schema_version="2",
+    )
+    wrong_config = DailyInferenceConfig(horizons=(5, 10))
+    loader = ChampionModelBundleLoader(
+        paths,
+        config=wrong_config,
+        champion_reader=coordinator.model_bundle_loader.champion_reader,
+        model_reader=model_reader,
+    )
+
+    with pytest.raises(ArtifactContractError, match="partial, duplicate, or unexpected"):
+        loader.pin_champion()
+
+    assert model_reader.calls == 0
 
 
 def test_daily_inference_uses_isolated_features_and_shared_production_state(

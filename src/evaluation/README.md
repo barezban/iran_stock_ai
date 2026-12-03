@@ -27,6 +27,17 @@ Inputs must cover the configured horizons, folds, families, and partitions.
 Outputs include per-model, pooled, temporal, baseline, and top-k metrics plus a
 lineage-complete acceptance decision.
 
+Coverage is target-schema-driven. Schema v1 requires three quantile routes,
+two classifier routes, and one ranker for every horizon/fold/partition. Schema
+v2 requires four quantile routes: maximum return, pre-peak drawdown, maximum
+adverse excursion, and time to peak. Schema v3 removes pre-peak drawdown and
+time to peak and therefore requires exactly two quantile routes (maximum return
+and maximum adverse excursion), two classifier routes, and one relevance
+ranker. Each route receives its own aligned label table, OOF pool, fold metrics,
+leakage-safe training baseline, and acceptance evidence. Missing or extra routes
+fail complete coverage; a v3 evaluation must not be padded with stale v2
+pre-peak/time-to-peak artifacts.
+
 ## Public API
 
 Use `ModelEvaluationCoordinator` with `ModelEvaluationRequest` and
