@@ -398,7 +398,7 @@ class VolatilityFeatures(BaseFeatureGenerator):
         # Unlike ATRRatio this represents only the current bar's volatility.
         # -------------------------------------------------------------------------
 
-        true_range_ratio = external_cache.true_range / (external_cache.close.abs() + EPS)
+        true_range_ratio = external_cache.atr / (external_cache.close.abs() + EPS)
 
         self._add_feature(
             df,

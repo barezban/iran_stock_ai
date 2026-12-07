@@ -1172,7 +1172,7 @@ class SwingStructureFeatures(BaseFeatureGenerator):
 
         # 1. Compute ATR if not already available (self-contained)
         atr_window = config.amplitude_atr_window
-        atr = cache.true_range.ewm(alpha=1.0 / atr_window, adjust=False).mean()
+        atr = cache.atr.ewm(alpha=1.0 / atr_window, adjust=False).mean()
         atr_safe = atr.abs() + EPS
 
         # 2. Get confirmed swing flags and prices for the primary window

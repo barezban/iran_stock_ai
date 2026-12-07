@@ -371,6 +371,52 @@ def clip01(
         upper=1.0,
     )
 
+def inverse_score(
+    value: pd.Series,
+    threshold: float,
+) -> pd.Series:
+    """
+    High score when value approaches zero.
+
+    Example
+    -------
+    body_ratio
+
+    smaller body -> larger score
+
+    Formulation
+    -------
+
+    1 - value / threshold
+    """
+
+    score = 1.0 - value / (threshold + EPS)
+
+    return score.clip(0.0, 1.0)
+
+def direct_score(
+    value: pd.Series,
+    threshold: float,
+) -> pd.Series:
+    """
+    High score when value exceeds threshold.
+
+        Example
+    -------
+    body_ratio
+
+    larger body -> larger score
+
+    Formulation
+    -------
+
+    value / threshold
+    """
+
+    score = value / (threshold + EPS)
+
+    return score.clip(0.0, 1.0)
+
 def center_oscillator(
     series: pd.Series,
     midpoint: float = 50.0,

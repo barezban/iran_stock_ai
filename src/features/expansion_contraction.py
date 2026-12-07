@@ -315,7 +315,7 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
         # True Range
         # ==========================================================
 
-        true_range = cache.true_range
+        true_range = cache.atr
 
         # ==========================================================
         # 1. One-bar range expansion / contraction

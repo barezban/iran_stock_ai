@@ -7366,7 +7366,7 @@ Then use:
 
 ```python
 cache.close
-cache.true_range
+cache.atr
 cache.log_returns
 ```
 
@@ -7913,7 +7913,7 @@ Then use:
 ```python
 cache.close
 cache.previous_close
-cache.true_range
+cache.atr
 cache.returns
 cache.typical_price
 ```

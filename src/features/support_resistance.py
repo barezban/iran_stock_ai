@@ -471,7 +471,7 @@ class SupportResistanceFeatures(BaseFeatureGenerator):
             ###################################################################
 
             atr = (
-                cache.true_range
+                cache.atr
                 .ewm(
                     alpha=1.0 / window,
                     adjust=False,

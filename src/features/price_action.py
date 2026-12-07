@@ -21,6 +21,8 @@ from .configuration import (
     validate_positive_integer,
 )
 
+from . import utils
+
 from .shared_cache import get_shared_feature_cache, SharedFeatureCache
 
 ###############################################################################

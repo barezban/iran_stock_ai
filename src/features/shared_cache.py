@@ -19,8 +19,10 @@ from typing import Final
 
 import numpy as np
 import pandas as pd
+from pandas.core.arrays import period
 
 from config.constants import OPEN, HIGH, LOW, CLOSE, FINAL, VOLUME, VALUE
+
 from src.core.ohlc_validation import (
     VALIDATED_OHLC_FRAME_CACHE_KEY,
     ValidatedOHLCFrameEntry,
@@ -29,6 +31,7 @@ from src.core.ohlc_validation import (
 from src.features.base import FeatureContext
 
 EPS = 1e-12
+
 SHARED_FEATURE_CACHE_KEY: Final[str] = "features.shared_ohlcv_cache"
 
 @dataclass(frozen=True, slots=True)
@@ -43,21 +46,22 @@ class SharedFeatureCache:
     volume: pd.Series | None
     value: pd.Series
 
-    safe_close: pd.Series
-
     previous_open: pd.Series
     previous_high: pd.Series
     previous_low: pd.Series
     previous_close: pd.Series
 
+    body: pd.Series
+    abs_body: pd.Series
+    candle_range: pd.Series
+    upper_shadow: pd.Series
+    lower_shadow: pd.Series
+
     close_returns: pd.Series
     final_returns: pd.Series
-    close_returns: pd.Series
     log_returns: pd.Series
 
-    true_range: pd.Series
-
-    typical_price: pd.Series
+    atr: pd.Series
 
 @dataclass(frozen=True, slots=True)
 class SharedFeatureCacheEntry:
@@ -145,33 +149,37 @@ def clear_shared_feature_cache(context: FeatureContext) -> None:
 def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     """Build reusable source and derived OHLCV series."""
 
-    open_ = df[OPEN].astype(np.float64, copy=False)
-    high = df[HIGH].astype(np.float64, copy=False)
-    low = df[LOW].astype(np.float64, copy=False)
-    close = df[CLOSE].astype(np.float64, copy=False)
+    open_ = df[OPEN].astype(np.float32, copy=False)
+    high = df[HIGH].astype(np.float32, copy=False)
+    low = df[LOW].astype(np.float32, copy=False)
+    close = df[CLOSE].astype(np.float32, copy=False)
     final = (
-        df[FINAL].astype(np.float64, copy=False)
+        df[FINAL].astype(np.float32, copy=False)
         if FINAL in df.columns
         else close
     )
     volume = (
-        df[VOLUME].astype(np.float64, copy=False)
+        df[VOLUME].astype(np.float32, copy=False)
         if VOLUME in df.columns
         else None
     )
     if VALUE in df.columns:
-        value = df[VALUE].astype(np.float64, copy=False)
+        value = df[VALUE].astype(np.float32, copy=False)
     elif volume is not None:
         value = close * volume
     else:
-        value = pd.Series(np.nan, index=df.index, dtype=np.float64)
-
-    safe_close = close.replace(0, np.nan)
+        value = pd.Series(np.nan, index=df.index, dtype=np.float32)
 
     previous_open = open_.shift(1)
     previous_high = high.shift(1)
     previous_low = low.shift(1)
     previous_close = close.shift(1)
+
+    body = close - open_
+    abs_body = body.abs()
+    candle_range = high - low
+    upper_shadow = high - pd.concat([open_, close], axis=1).max(axis=1)
+    lower_shadow = pd.concat([open_, close], axis=1).min(axis=1) - low
 
     close_returns = close.pct_change()
     final_returns = final.pct_change()
@@ -187,7 +195,13 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
         axis=1,
     ).max(axis=1)
 
-    typical_price = (high + low + close) / 3.0
+    atr_period = 14
+
+    atr = true_range.ewm(
+        alpha=1/atr_period,
+        adjust=False,
+        min_periods=atr_period,
+    ).mean()
 
     return SharedFeatureCache(
         open=open_,
@@ -197,16 +211,19 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
         final=final,
         volume=volume,
         value=value,
-        safe_close=safe_close,
         previous_open=previous_open,
         previous_high=previous_high,
         previous_low=previous_low,
         previous_close=previous_close,
+        body=body,
+        abs_body=abs_body,
+        candle_range=candle_range,
+        upper_shadow=upper_shadow,
+        lower_shadow=lower_shadow,
         close_returns=close_returns,
         final_returns=final_returns,
         log_returns=log_returns,
-        true_range=true_range,
-        typical_price=typical_price,
+        atr=atr,
     )
 
 def _available_source_columns(df: pd.DataFrame) -> tuple[str, ...]:
