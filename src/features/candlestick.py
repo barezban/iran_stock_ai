@@ -316,15 +316,15 @@ class CandlestickFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._single_candle_patterns(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._double_candle_patterns(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._triple_candle_patterns(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._pattern_intelligence(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._double_candle_patterns(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._triple_candle_patterns(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._pattern_intelligence(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -436,9 +436,11 @@ class CandlestickFeatures(BaseFeatureGenerator):
         external_cache: SharedFeatureCache,
         internal_cache: CandleCache,
     ) -> pd.DataFrame:
+        range_atr_ratio_thr = 0.3
 
         o = external_cache.open
         c = external_cache.close
+        atr = external_cache.atr
 
         bullish = c > o
         bearish = c < o
@@ -446,32 +448,15 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ###############################################################
         # Frequently reused scores
         ################################ ###############################
-
+        
+        range_atr_ratio = external_cache.candle_range / (atr + EPS)
         body_ratio = internal_cache.body_range_ratio
         upper_ratio = internal_cache.upper_shadow_range_ratio
         lower_ratio = internal_cache.lower_shadow_range_ratio
 
-        long_range_normal = pd.Series(
-            (internal_cache.range_normal / 0.6).clip(0.0, 1.0),
-            index=df.index,
-        )
+        valid = range_atr_ratio > 0
 
-        atr = external_cache.atr
-        range_atr_ratio = external_cache.candle_range / atr
-        
-        long_body_range_ratio  = body_ratio
-        long_upper_range_ratio = pd.Series(((upper_ratio - 0.75) / 0.25).clip(0.0, 1.0), index=df.index)
-        long_lower_range_ratio = lower_ratio # pd.Series(((lower_ratio - 0.75) / 0.25).clip(0.0, 1.0), index=df.index)
-        
         small_body_score  = pd.Series(1 - (body_ratio / 0.15).clip(0.0, 1.0), index=df.index)
-        small_upper_range_ratio = 1 - upper_ratio # pd.Series(1 - (upper_ratio / 0.1).clip(0.0, 1.0), index=df.index)
-        small_lower_range_ratio = pd.Series(1 - (lower_ratio / 0.1).clip(0.0, 1.0), index=df.index)
-
-        dissimilarity = abs(upper_ratio - lower_ratio) / (upper_ratio + lower_ratio)
-
-        similarity_score = pd.Series(
-            1.0 - dissimilarity / 0.33, index = df.index
-        ).clip(0.0, 1.0)
 
         centered = self._score_from_interval(
             internal_cache.body_center,
@@ -501,7 +486,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="FlatCandle",
-            values=(long_range_normal == 0.0),
+            values=~valid,
             dtype=np.int8,
         )
 
@@ -529,13 +514,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Dragonfly Doji
         ####################################################################
 
-        dragonfly_score = pd.concat(
+        dragonfly = pd.concat(
             [
-                # long_range_normal,
+                range_atr_ratio,
                 doji,
-                long_lower_range_ratio,
-                small_upper_range_ratio,
-                # upper_position
+                lower_ratio,
+                (1 - upper_ratio),
+                upper_position,
             ],
             axis=1,
         ).mean(axis=1)
@@ -543,14 +528,22 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="DragonflyDojiScore",
-            values=dragonfly_score,
+            values=dragonfly,
             dtype=np.float32,
+        )
+
+        dragonfly_doji = (
+            valid &
+            (body_ratio <= 0.1) &
+            (upper_ratio <= 0.3) &
+            (lower_ratio >= 0.7) &
+            (range_atr_ratio >= range_atr_ratio_thr)
         )
 
         self._add_feature(
             df=df,
             name="DragonflyDoji",
-            values=(lower_ratio >= 0.7) & (upper_ratio <= 0.3) & (body_ratio <= 0.1) & (range_atr_ratio >= 0.5),
+            values=dragonfly_doji,
             dtype=np.int8
         )
 
@@ -560,11 +553,11 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         gravestone = pd.concat(
             [
-                long_range_normal,
+                range_atr_ratio,
                 doji,
-                long_upper_range_ratio,
-                small_lower_range_ratio,
-                # lower_position,
+                upper_ratio,
+                (1 - lower_ratio),
+                lower_position,
             ],
             axis=1,
         ).mean(axis=1)
@@ -575,29 +568,42 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=gravestone,
             dtype=np.float32,
         )
+
+        gravestone_doji = (
+            valid &
+            (body_ratio <= 0.1) &
+            (upper_ratio >= 0.7) &
+            (lower_ratio <= 0.3) &
+            (range_atr_ratio >= range_atr_ratio_thr)
+        )
+        
         self._add_feature(
             df=df,
             name="GravestoneDoji",
-            values=(upper_ratio >= 0.7) & (lower_ratio <= 0.3) & (body_ratio <= 0.1) & (range_atr_ratio >= 0.5),
+            values=gravestone_doji,
             dtype=np.int8,
         )
 
         ####################################################################
         # Long-legged Doji
         ####################################################################
-        small_body = (body_ratio <= 0.15)
-        small_dissimilarity = (dissimilarity <= 0.33)
-
+        
+        dissimilarity = (
+                abs(upper_ratio - lower_ratio) / 
+                (upper_ratio + lower_ratio).replace(0.0, np.nan)
+        )
+        
         long_legged = pd.concat(
             [
-                long_range_normal,
+                range_atr_ratio,
                 doji,
-                similarity_score,
+                upper_ratio,
+                lower_ratio,
+                (1 - dissimilarity),
+                centered
             ],
             axis=1,
         ).mean(axis=1)
-
-        long_legged *= small_body * small_dissimilarity
 
         self._add_feature(
             df=df,
@@ -605,10 +611,17 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=long_legged,
             dtype=np.float32,
         )
+
+        long_legged_doji = (
+                (body_ratio <= 0.1) &
+                (upper_ratio / (lower_ratio + EPS)).between(0.8, 1.2) &
+                (range_atr_ratio >= range_atr_ratio_thr)
+        )
+
         self._add_feature(
             df=df,
             name="LongLeggedDoji",
-            values=(body_ratio <= 0.1) & (upper_ratio / (lower_ratio + EPS)).between(0.8, 1.2) & (range_atr_ratio >= 0.5),
+            values=long_legged_doji,
             dtype=np.int8
         )
 
@@ -618,10 +631,10 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         hammer = pd.concat(
             [
-                long_range_normal,
-                long_lower_range_ratio,
-                small_upper_range_ratio,
-                small_body_score,
+                range_atr_ratio,
+                lower_ratio,
+                (1 - upper_ratio),
+                (1 - body_ratio),
                 upper_position,
             ],
             axis=1,
@@ -635,10 +648,20 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=hammer,
             dtype=np.float32,
         )
+
+        is_hammer = (
+            valid &
+            bullish &
+            (body_ratio.between(0.1, 0.25)) &
+            (upper_ratio <= 0.15) &
+            (lower_ratio >= 0.6) &
+            (range_atr_ratio >= range_atr_ratio_thr)
+        )
+
         self._add_feature(
             df=df,
             name="Hammer",
-            values=(hammer >= 0.7),
+            values=is_hammer,
             dtype=np.int8,
         )
 
@@ -648,10 +671,10 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         hanging = pd.concat(
             [
-                long_range_normal,
-                long_lower_range_ratio,
-                small_upper_range_ratio,
-                small_body_score,
+                range_atr_ratio,
+                lower_ratio,
+                (1 - upper_ratio),
+                (1 - body_ratio),
                 upper_position,
             ],
             axis=1,
@@ -665,10 +688,20 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=hanging,
             dtype=np.float32,
         )
+
+        is_hanging = (
+            valid &
+            bearish &
+            (body_ratio.between(0.1, 0.25)) &
+            (upper_ratio <= 0.15) &
+            (lower_ratio >= 0.6) &
+            (range_atr_ratio >= range_atr_ratio_thr)
+        )
+
         self._add_feature(
             df=df,
             name="HangingMan",
-            values=(hanging >= 0.7),
+            values=is_hanging,
             dtype=np.int8,
         )
 
@@ -678,10 +711,10 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         inverted_hammer = pd.concat(
             [
-                long_range_normal,
-                long_upper_range_ratio,
-                small_lower_range_ratio,
-                small_body_score,
+                range_atr_ratio,
+                upper_ratio,
+                (1 - lower_ratio),
+                (1 - body_ratio),
                 lower_position,
             ],
             axis=1,
@@ -695,10 +728,20 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=inverted_hammer,
             dtype=np.float32,
         )
+
+        is_inverted_hammer = (
+                valid &
+                bullish &
+                (body_ratio.between(0.1, 0.25)) &
+                (upper_ratio >= 0.6) &
+                (lower_ratio <= 0.15) &
+                (range_atr_ratio >= range_atr_ratio_thr)
+        )
+
         self._add_feature(
             df=df,
             name="InvertedHammer",
-            values=(inverted_hammer >= 0.7),
+            values=is_inverted_hammer,
             dtype=np.int8,
         )
 
@@ -708,10 +751,10 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         shooting = pd.concat(
             [
-                long_range_normal,
-                long_upper_range_ratio,
-                small_lower_range_ratio,
-                small_body_score,
+                range_atr_ratio,
+                upper_ratio,
+                (1 - lower_ratio),
+                (1 - body_ratio),
                 lower_position,
             ],
             axis=1,
@@ -725,10 +768,20 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=shooting,
             dtype=np.float32,
         )
+
+        is_shooting = (
+            valid &
+            bearish &
+            (body_ratio.between(0.1, 0.25)) &
+            (upper_ratio >= 0.6) &
+            (lower_ratio <= 0.15) &
+            (range_atr_ratio >= range_atr_ratio_thr)
+        )
+
         self._add_feature(
             df=df,
             name="ShootingStar",
-            values=(shooting >= 0.65),
+            values=is_shooting,
             dtype=np.int8,
         )
 
@@ -738,8 +791,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         marubozu = pd.concat(
             [
-                long_range_normal,
-                long_body_range_ratio,
+                range_atr_ratio,
+                body_ratio
             ],
             axis=1,
         ).mean(axis=1)
@@ -750,10 +803,19 @@ class CandlestickFeatures(BaseFeatureGenerator):
             values=marubozu,
             dtype=np.float32,
         )
+
+        is_marubozu = (
+            valid &
+            (body_ratio >= 0.8) &
+            (upper_ratio <= 0.1) &
+            (lower_ratio <= 0.1) &
+            (range_atr_ratio >= 0.6)
+        )
+
         self._add_feature(
             df=df,
             name="Marubozu",
-            values=(marubozu >= 0.7),
+            values=is_marubozu,
             dtype=np.int8,
         )
 
@@ -772,7 +834,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BullishMarubozu",
-            values=(bullish_marubozu >= 0.7),
+            values=(is_marubozu & bullish),
             dtype=np.int8,
         )
         self._add_feature(
@@ -783,31 +845,16 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BearishMarubozu",
-            values=(bearish_marubozu >= 0.7),
+            values=(is_marubozu & bearish),
             dtype=np.int8,
         )
-
-        ####################################################################
-        # Spinning Top
-        ####################################################################
-
-        spinning = pd.concat(
-            [
-                long_range_normal,
-                small_body_score,
-                long_upper_range_ratio,
-                long_lower_range_ratio,
-                centered,
-            ],
-            axis=1,
-        ).mean(axis=1)
 
         ####################################################################
         # Confidence
         ####################################################################
 
         bullish_single_pattern_score = pd.concat(
-            [hammer, dragonfly_score, inverted_hammer, bullish_marubozu],
+            [hammer, dragonfly, inverted_hammer, bullish_marubozu],
             axis=1,
         ).max(axis=1)
 
@@ -851,31 +898,27 @@ class CandlestickFeatures(BaseFeatureGenerator):
         l2 = external_cache.low
         c2 = external_cache.close
 
+        atr = external_cache.atr
+
         body2 = external_cache.abs_body
         body1 = (c1 - o1).abs()
 
-        body_strength = pd.Series((body2 / body1).clip(0.0, 2.0) / 2.0)
+        upper_ratio_2 = internal_cache.upper_shadow_range_ratio
+        lower_ratio_2 = internal_cache.lower_shadow_range_ratio
 
-        body_normal2= internal_cache.body_range_ratio * internal_cache.range_normal
-        body_normal1 = body_normal2.shift(1)
+        upper_ratio_1 = upper_ratio_2.shift(1)
+        lower_ratio_1 = lower_ratio_2.shift(1)
+
+        body_strength = pd.Series((body2 / (body1 + EPS)).clip(0.0, 2.0) / 2.0)
+
+        body_atr_ratio_2= body2 / atr
+        body_atr_ratio_1 = body1 / atr
 
         bull1 = c1 > o1
         bear1 = c1 < o1
 
         bull2 = c2 > o2
         bear2 = c2 < o2
-
-        long_body_range_ratio = internal_cache.body_range_ratio
-
-        long_range_normal = pd.Series(
-            (internal_cache.range_normal / 0.6).clip(0.0, 1.0),
-            index=df.index
-        )
-
-        long_body_normal1 = pd.Series((body_normal1 / 0.5).clip(0.0, 1.0), index=df.index)
-        long_body_normal2 = pd.Series((body_normal2 / 0.5).clip(0.0, 1.0), index=df.index)
-
-        small_body_normal2 = pd.Series((1 - (body_normal2 / 0.3).clip(0.0, 1.0)), index=df.index)
 
         ###############################################################
         # Bullish Engulfing
@@ -884,7 +927,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         engulf_body = ((o2 <= c1) & (c2 >= o1))
 
         engulf_score = pd.concat(
-            [long_body_normal2, body_strength],
+            [body_atr_ratio_1, body_atr_ratio_2, body_strength],
             axis=1
         ).mean(axis=1)
 
@@ -904,7 +947,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BullishEngulfing",
-            values=(bullish_engulfing >= 0.7),
+            values=(bullish_engulfing >= 0.5),
             dtype=np.int8,
         )
 
@@ -931,7 +974,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BearishEngulfing",
-            values=(bearish_engulfing >= 0.7),
+            values=(bearish_engulfing >= 0.5),
             dtype=np.int8,
         )
 
@@ -943,7 +986,8 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         harami_score = pd.concat(
             [
-                long_body_normal1,
+                body_atr_ratio_1,
+                body_atr_ratio_2,
                 1 - body_strength
             ],
             axis=1,
@@ -965,7 +1009,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BullishHarami",
-            values=(bullish_harami >= 0.7),
+            values=(bullish_harami >= 0.5),
         )
 
         ###############################################################
@@ -993,7 +1037,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="BearishHarami",
-            values=(bearish_harami >= 0.7),
+            values=(bearish_harami >= 0.5),
         )
 
         ###############################################################
@@ -1011,7 +1055,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         )
 
         piercing_score = pd.concat(
-            [long_body_normal2, body_strength, long_body_range_ratio],
+            [body_atr_ratio_1, body_atr_ratio_2, body_strength],
             axis=1,
         ).mean(axis=1)
 
@@ -1027,7 +1071,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="Piercing",
-            values=(piercing_score >= 0.6),
+            values=(piercing_score >= 0.5),
         )
 
         ###############################################################
@@ -1043,7 +1087,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         )
 
         dark_score = pd.concat(
-            [long_body_normal2, body_strength],
+            [body_atr_ratio_1, body_atr_ratio_2, body_strength],
             axis=1,
         ).mean(axis=1)
 
@@ -1058,7 +1102,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="DarkCloud",
-            values=(dark_score >= 0.6),
+            values=(dark_score >= 0.5),
             dtype=np.int8,
         )
 
@@ -1067,13 +1111,12 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ###############################################################
 
         high_similarity = pd.Series(
-            (1.0 - ((h2 - h1).abs() / (self._config.fluctuation_range * external_cache.close)) / 0.01).clip(0.0, 1.0),
+            (1.0 - ((h2 - h1).abs() / atr) / 0.01).clip(0.0, 1.0),
             index=df.index
         )
 
-
         tweezer_top = (
-            high_similarity * bull2 * bear1
+            high_similarity * bull1 * bear2
         )
 
         self._add_feature(
@@ -1085,7 +1128,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="TweezerTop",
-            values=(tweezer_top >= 0.7),
+            values=(tweezer_top >= 0.5),
             dtype=np.int8,
         )
 
@@ -1094,13 +1137,13 @@ class CandlestickFeatures(BaseFeatureGenerator):
         ###############################################################
 
         low_similarity = pd.Series(
-            ((1.0 - ((l2 - l1).abs() / (self._config.fluctuation_range * external_cache.close) / 0.01)).clip(0.0, 1.0)),
+            (1.0 - ((l2 - l1).abs() / atr / 0.01)).clip(0.0, 1.0),
             index=df.index
         )
 
 
         tweezer_bottom = (
-            low_similarity * bear2 * bull1
+            low_similarity * bear1 * bull2
         )
 
         self._add_feature(
@@ -1112,7 +1155,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="TweezerBottom",
-            values=(tweezer_bottom >= 0.7),
+            values=(tweezer_bottom >= 0.5),
             dtype=np.int8,
         )
 
@@ -1120,20 +1163,23 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Matching Low
         ###############################################################
 
-        matching_low = (
-            low_similarity * bear1 * bear2
+        close_similarity = pd.Series(
+            (1.0 - ((c2 - c1).abs() / atr / 0.01)).clip(0.0, 1.0),
+            index=df.index
         )
+
+        matching_low_score = close_similarity * bear1 * bear2
 
         self._add_feature(
             df=df,
             name="MatchingLowScore",
-            values=matching_low,
+            values=matching_low_score,
             dtype=np.float32,
         )
         self._add_feature(
             df=df,
             name="MatchingLow",
-            values=(matching_low >= 0.7),
+            values=(matching_low_score >= 0.7),
             dtype=np.int8,
         )
 
@@ -1141,20 +1187,18 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Matching High
         ###############################################################
 
-        matching_high = (
-            high_similarity * bull1 * bull2
-        )
+        matching_high_score = close_similarity * bull1 * bull2
 
         self._add_feature(
             df=df,
             name="MatchingHighScore",
-            values=matching_high,
+            values=matching_high_score,
             dtype=np.float32,
         )
         self._add_feature(
             df=df,
             name="MatchingHigh",
-            values=(matching_high >= 0.7),
+            values=(matching_high_score >= 0.7),
             dtype=np.int8,
         )
 
@@ -1162,22 +1206,33 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Meeting Line
         ###############################################################
 
-        close_similarity = (
-            1.0 - ((c2- c1).abs() / (external_cache.candle_range + EPS))
-        ).clip(0.0, 1.0)
-
-        meeting = close_similarity * (bull1 != bull2)
+        bullish_meeting_line = close_similarity * bear1 * bull2
 
         self._add_feature(
             df=df,
-            name="MeetingLineScore",
-            values=meeting,
+            name="BullishMeetingLineScore",
+            values=bullish_meeting_line,
             dtype=np.float32,
         )
         self._add_feature(
             df=df,
-            name="MeetingLine",
-            values=(meeting >= 0.7),
+            name="BullishMeetingLine",
+            values=(bullish_meeting_line >= 0.7),
+            dtype=np.int8,
+        )
+
+        bearish_meeting_line = close_similarity * bull1 * bear2
+
+        self._add_feature(
+            df=df,
+            name="BearingMeetingLineScore",
+            values=bearish_meeting_line,
+            dtype=np.float32,
+        )
+        self._add_feature(
+            df=df,
+            name="BearingMeetingLine",
+            values=(bearish_meeting_line >= 0.7),
             dtype=np.int8,
         )
 
@@ -1243,18 +1298,20 @@ class CandlestickFeatures(BaseFeatureGenerator):
         o3 = external_cache.open
         c3 = external_cache.close
 
+        atr = external_cache.atr
+
         ###################################################################
         # Candle properties
         ###################################################################
 
-        body1 = pd.Series((c1 - o1).abs(), index=df.index)
+        body1 = abs((c1 - o1))
         body2 = pd.Series((c2 - o2).abs(), index=df.index)
         body3 = pd.Series((c3 - o3).abs(), index=df.index)
 
-        body_normal3 = internal_cache.body_range_ratio * internal_cache.range_normal
-        body_normal2 = body_normal3.shift(1)
-        body_normal1 = body_normal3.shift(2)
 
+        body_atr_ratio_1 = pd.Series((body1 / atr).clip(upper=1.0), index=df.index)
+        body_atr_ratio_2 = pd.Series((body2 / atr).clip(upper=1.0), index=df.index)
+        body_atr_ratio_3 = pd.Series((body3 / atr).clip(upper=1.0), index=df.index)
 
         bull1 = c1 > o1
         bear1 = c1 < o1
@@ -1266,47 +1323,33 @@ class CandlestickFeatures(BaseFeatureGenerator):
         bear3 = c3 < o3
 
         ###################################################################
-        # Long / Small body scores
-        ###################################################################
-
-        long_body_normal1 = pd.Series((body_normal1 / 0.5).clip(0.0, 1.0), index=df.index)
-        long_body_normal2 = pd.Series((body_normal2 / 0.5).clip(0.0, 1.0), index=df.index)
-        long_body_normal3 = pd.Series((body_normal3 / 0.5).clip(0.0, 1.0), index=df.index)
-
-        small_body_normal2 = pd.Series((1 - (body_normal2 / 0.3).clip(0.0, 1.0)), index=df.index)
-
-        ###################################################################
         # Middle candle location
         ###################################################################
 
         middle1 = (o1 + c1) / 2
+        middle2 = (o2 + c2) / 2
 
-        close_strength_up = utils.direct_score(
-            (c3 - middle1).clip(lower=0),
-            (body1 + EPS),
-        )
+        close_strength_up = ((c3 - middle1) / (0.5 * body1 + EPS)).clip(0.0, 1.0)
 
-        close_strength_down = utils.direct_score(
-            (middle1 - c3).clip(lower=0),
-            (body1 + EPS),
-        )
+        close_strength_down = ((middle1 - c3) / (0.5 * body1 + EPS)).clip(0.0, 1.0)
 
         ###################################################################
         # Morning Star
         ###################################################################
 
-        morning = (())
+        gap_down = (middle1 > o2.combine(c2, max))
+        gap_up = (o3 > middle2)
 
-        morning = bear1 * bull3
+        morning = bear1 * bull3 * gap_down * gap_up
 
         morning *= pd.concat(
             [
-                long_body_normal1,
-                small_body_normal2,
-                long_body_normal3,
-                close_strength_up
+                body_atr_ratio_1,
+                (1 - body_atr_ratio_2),
+                body_atr_ratio_3,
+                close_strength_up,
             ],
-            axis=1
+            axis=1,
         ).mean(axis=1)
 
         self._add_feature(
@@ -1317,7 +1360,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="MorningStar",
-            values=(morning >= 0.6),
+            values=(morning >= 0.5),
             dtype=np.int8
         )
 
@@ -1325,13 +1368,16 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Evening Star
         ###################################################################
 
-        evening = bull1 * bear3
+        gap_up = (o2.combine(c2, min) > middle1)
+        gap_down = (o3 < middle2)
+
+        evening = bull1 * bear3 * gap_up * gap_down
 
         evening *= pd.concat(
             [
-                long_body_normal1,
-                small_body_normal2,
-                long_body_normal3,
+                body_atr_ratio_1,
+                (1 - body_atr_ratio_2),
+                body_atr_ratio_3,
                 close_strength_down
             ],
             axis=1
@@ -1345,7 +1391,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="EveningStar",
-            values=(evening >= 0.6),
+            values=(evening >= 0.5),
             dtype=np.int8
         )
 
@@ -1358,7 +1404,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         white = bull1 & bull2 & bull3 & higher_close
 
         soldier_score = pd.concat(
-            [long_body_normal1, long_body_normal2, long_body_normal3],
+            [body_atr_ratio_1, body_atr_ratio_2, body_atr_ratio_3],
             axis=1,
         ).mean(axis=1)
 
@@ -1372,7 +1418,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="ThreeWhiteSoldiers",
-            values=(soldiers >= 0.6),
+            values=(soldiers >= 0.5),
             dtype=np.int8
         )
 
@@ -1385,7 +1431,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         black = bear1 & bear2 & bear3 & lower_close
 
         crow_score = pd.concat(
-            [long_body_normal1, long_body_normal2, long_body_normal3],
+            [body_atr_ratio_1, body_atr_ratio_2, body_atr_ratio_3],
             axis=1,
         ).mean(axis=1)
 
@@ -1399,7 +1445,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="ThreeBlackCrows",
-            values=(crows >= 0.6),
+            values=(crows >= 0.5),
             dtype=np.int8
         )
 
@@ -1407,20 +1453,16 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Three Inside Up
         ###################################################################
 
-        bullish_harami_body = (
-            (o2 >= c1)
-            & (c2 <= o1)
-        )
         inside_up = (
             bear1
             & bull2
-            & bullish_harami_body
+            & (c2.between(middle1, o1))
             & bull3
             & (c3 > o1)
         )
 
         inside_up_score = pd.concat(
-            [long_body_normal1, small_body_normal2, close_strength_up],
+            [body_atr_ratio_1, (1 - body_atr_ratio_2)],
             axis=1,
         ).mean(axis=1)
 
@@ -1442,20 +1484,16 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Three Inside Down
         ###################################################################
 
-        bearish_harami_body = (
-            (o2 <= c1)
-            & (c2 >= o1)
-        )
         inside_down = (
             bull1
             & bear2
-            & bearish_harami_body
+            & c2.between(o1, middle1)
             & bear3
             & (c3 < o1)
         )
 
         inside_down_score = pd.concat(
-            [long_body_normal1, small_body_normal2, close_strength_down],
+            [body_atr_ratio_1, (1 - body_atr_ratio_2)],
             axis=1,
         ).mean(axis=1)
 
@@ -1484,7 +1522,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         )
 
         outside_up_score = pd.concat(
-            [self._get_feature(df, "BullishEngulfingScore").shift(1), long_body_normal3],
+            [self._get_feature(df, "BullishEngulfingScore").shift(1), body_atr_ratio_3],
             axis=1,
         ).mean(axis=1)
 
@@ -1498,7 +1536,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         self._add_feature(
             df=df,
             name="ThreeOutsideUp",
-            values=(outside_up_score >= 0.8),
+            values=(outside_up_score >= 0.6),
             dtype=np.int8
         )
 
@@ -1513,7 +1551,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
         )
 
         outside_down_score = pd.concat(
-            [self._get_feature(df, "BearishEngulfingScore").shift(1), long_body_normal3],
+            [self._get_feature(df, "BearishEngulfingScore").shift(1), body_atr_ratio_3],
             axis=1,
         ).mean(axis=1)
 
@@ -1541,7 +1579,7 @@ class CandlestickFeatures(BaseFeatureGenerator):
 
         advance_score = pd.concat(
             [
-                long_body_normal1,
+                body_atr_ratio_1,
                 pd.Series(1.0 - (body2 / (body1 + EPS)).clip(0.0, 1.0), index=df.index),
                 pd.Series(1.0 - (body3 / (body2 + EPS)).clip(0.0, 1.0), index=df.index),
             ],
@@ -1566,30 +1604,30 @@ class CandlestickFeatures(BaseFeatureGenerator):
         # Deliberation
         ###################################################################
 
-        deliberation = advance & (body3 < body2)
-
-        deliberation_score = pd.concat(
-            [
-                long_body_normal1,
-                long_body_normal2,
-                small_body_normal2
-            ],
-            axis=1,
-        ).mean(axis=1)
-
-        deliberation_score *= deliberation
-
-        self._add_feature(
-            df=df,
-            name="DeliberationScore",
-            values=deliberation_score,
-        )
-        self._add_feature(
-            df=df,
-            name="Deliberation",
-            values=(deliberation_score >= 0.6),
-            dtype=np.int8
-        )
+        # deliberation = advance & (body3 < body2)
+        #
+        # deliberation_score = pd.concat(
+        #     [
+        #         long_body_normal1,
+        #         long_body_normal2,
+        #         small_body_normal2
+        #     ],
+        #     axis=1,
+        # ).mean(axis=1)
+        #
+        # deliberation_score *= deliberation
+        #
+        # self._add_feature(
+        #     df=df,
+        #     name="DeliberationScore",
+        #     values=deliberation_score,
+        # )
+        # self._add_feature(
+        #     df=df,
+        #     name="Deliberation",
+        #     values=(deliberation_score >= 0.6),
+        #     dtype=np.int8
+        # )
 
         ###################################################################
         # Composite Scores

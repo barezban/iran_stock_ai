@@ -204,11 +204,9 @@ class GapFeatures(BaseFeatureGenerator):
 
         prev_range = prev_h - prev_l
 
-        safe_close = c.replace(0, np.nan)
         safe_prev_range = prev_range.replace(0, np.nan)
-        
-        fluctuation_range_coefficient = self._config.fluctuation_range
-        fluctuation_range = fluctuation_range_coefficient * safe_close
+
+        atr = cache.atr
 
         ################################################################
         # 1. Basic opening gap
@@ -222,7 +220,7 @@ class GapFeatures(BaseFeatureGenerator):
 
         open_gap = o - prev_c
 
-        open_gap_pct = open_gap / fluctuation_range
+        open_gap_pct = open_gap / atr
 
         self._add_feature(
             df,
@@ -394,7 +392,7 @@ class GapFeatures(BaseFeatureGenerator):
         # gap up + complete reversal
         # ==========================================================
 
-        close_vs_prev_close = (c - prev_c) / fluctuation_range
+        close_vs_prev_close = (c - prev_c) / atr
 
         self._add_feature(
             df,

@@ -178,8 +178,8 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
     body = close - open_
     abs_body = body.abs()
     candle_range = high - low
-    upper_shadow = high - pd.concat([open_, close], axis=1).max(axis=1)
-    lower_shadow = pd.concat([open_, close], axis=1).min(axis=1) - low
+    upper_shadow = high - df[[OPEN, CLOSE]].max(axis=1)
+    lower_shadow = df[[OPEN, CLOSE]].min(axis=1) - low
 
     close_returns = close.pct_change()
     final_returns = final.pct_change()

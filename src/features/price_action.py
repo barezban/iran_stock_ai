@@ -193,64 +193,135 @@ class PriceActionFeatures(BaseFeatureGenerator):
         h = cache.high
         l = cache.low  # noqa: E741
         c = cache.close
+        final = cache.final
+
+        atr = cache.atr
 
         fluctuation_range_coefficient = self._config.fluctuation_range
-        fluctuation_range = fluctuation_range_coefficient * c
+        fluctuation_range = fluctuation_range_coefficient * final
 
         ################################################################
         # Basic Geometry
         ################################################################
 
-        body = c - o
+        body = cache.body
 
-        abs_body = body.abs()
+        abs_body = cache.abs_body
 
-        candle_range = h - l
+        candle_range = cache.candle_range
 
-        upper_shadow = h - pd.concat([o, c], axis=1).max(axis=1)
+        upper_shadow = cache.upper_shadow
 
-        lower_shadow = pd.concat([o, c], axis=1).min(axis=1) - l
+        lower_shadow = cache.lower_shadow
 
         total_shadow = upper_shadow + lower_shadow
 
         midpoint = (h + l) / 2.0
 
         ################################################################
-        # Basic
+        # Basic Normalize
         ################################################################
 
         self._add_feature(
             df=df,
-            name="Body",
+            name="BodyNormal",
             values=body / fluctuation_range,
         )
 
         self._add_feature(
             df=df,
-            name="AbsBody",
+            name="AbsBodyNormal",
             values=abs_body / fluctuation_range,
             valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
-            name="Range",
+            name="RangeNormal",
             values=candle_range / fluctuation_range,
             valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
-            name="UpperShadow",
+            name="UpperShadowNormal",
             values=upper_shadow / fluctuation_range,
             valid_range=(0.0, None)
         )
 
         self._add_feature(
             df=df,
-            name="LowerShadow",
+            name="LowerShadowNormal",
             values=lower_shadow / fluctuation_range,
             valid_range=(0.0, None)
+        )
+
+        ################################################################
+        # Range Ratios
+        ################################################################
+
+        # Range-normalized candle geometry is undefined when High == Low.
+        # Preserve that information as missingness rather than manufacturing
+        # directional locations or a perfect marubozu score via epsilon division.
+        safe_range = candle_range.replace(0.0, np.nan)
+
+        self._add_feature(
+            df=df,
+            name="AbsBodyRangeRatio",
+            values=abs_body / safe_range,
+            normalized=True,
+            valid_range=(0, 1.0),
+        )
+
+        self._add_feature(
+            df=df,
+            name="UpperShadowRangeRatio",
+            values=upper_shadow / safe_range,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        self._add_feature(
+            df=df,
+            name="LowerShadowRangeRatio",
+            values=lower_shadow / safe_range,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        ################################################################
+        # ATR Ratios
+        ################################################################
+
+        self._add_feature(
+            df=df,
+            name="RangeAtrRatio",
+            values=candle_range / atr,
+            valid_range=(0.0, None)
+        )
+
+        self._add_feature(
+            df=df,
+            name="AbsBodyAtrRatio",
+            values=abs_body / atr,
+            normalized=True,
+            valid_range=(0, None),
+        )
+
+        self._add_feature(
+            df=df,
+            name="UpperShadowAtrRatio",
+            values=upper_shadow / atr,
+            normalized=True,
+            valid_range=(0.0, None),
+        )
+
+        self._add_feature(
+            df=df,
+            name="LowerShadowAtrRatio",
+            values=lower_shadow / atr,
+            normalized=True,
+            valid_range=(0.0, None),
         )
 
         bullish_bearish = pd.Series(
@@ -262,39 +333,6 @@ class PriceActionFeatures(BaseFeatureGenerator):
             "Bullish_Bearish",
             bullish_bearish,
             dtype=self._config.int_dtype,
-        )
-
-        ################################################################
-        # Ratios
-        ################################################################
-
-        # Range-normalized candle geometry is undefined when High == Low.
-        # Preserve that information as missingness rather than manufacturing
-        # directional locations or a perfect marubozu score via epsilon division.
-        safe_range = candle_range.replace(0.0, np.nan)
-
-        self._add_feature(
-            df=df,
-            name="AbsBodyRatio",
-            values=abs_body / safe_range,
-            normalized=True,
-            valid_range=(0, 1.0),
-        )
-
-        self._add_feature(
-            df=df,
-            name="UpperShadowRatio",
-            values=upper_shadow / safe_range,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
-        self._add_feature(
-            df=df,
-            name="LowerShadowRatio",
-            values=lower_shadow / safe_range,
-            normalized=True,
-            valid_range=(0.0, 1.0),
         )
 
         ################################################################
