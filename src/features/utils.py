@@ -333,6 +333,10 @@ def signed_tanh(
 ) -> pd.Series:
     """
     Robustly compress an unbounded signed feature into [-1, 1].
+
+        Example
+    -------
+    value --->   tanh(value / scale)
     """
 
     if scale <= 0:
@@ -353,6 +357,10 @@ def squash_signed(
 ) -> pd.Series | np.ndarray:
     """
     Smoothly compress a signed continuous quantity into [-1, 1].
+
+    Example
+    -------
+    value --->   tanh(scale * value)
     """
 
     return np.tanh(

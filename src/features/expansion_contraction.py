@@ -278,52 +278,38 @@ class ExpansionContractionFeatures(BaseFeatureGenerator):
     ) -> pd.DataFrame:
 
         o = cache.open
-        h = cache.high
-        l = cache.low  # noqa: E741
         c = cache.close
 
         # ==========================================================
         # Basic components
         # ==========================================================
 
-        body = c - o
-        abs_body = body.abs()
+        body = cache.body
+        abs_body = cache.abs_body
 
-        candle_range = h - l
+        candle_range = cache.candle_range
 
-        upper_shadow = h - pd.concat(
-            [o, c],
-            axis=1,
-        ).max(axis=1)
+        upper_shadow = cache.upper_shadow
 
-        lower_shadow = (
-            pd.concat(
-                [o, c],
-                axis=1,
-            ).min(axis=1)
-            - l
-        )
+        lower_shadow = cache.lower_shadow
 
         total_shadow = upper_shadow + lower_shadow
 
-        safe_range = candle_range.replace(
-            0,
-            np.nan,
-        )
+        safe_range = candle_range.replace(0, np.nan)
 
         # ==========================================================
         # True Range
         # ==========================================================
 
-        true_range = cache.atr
+        true_range = cache.true_range
 
         # ==========================================================
         # 1. One-bar range expansion / contraction
         # ==========================================================
 
-        prev_range = candle_range.shift(1)
+        prev_range = safe_range.shift(1)
 
-        range_ratio_1 = candle_range / prev_range.replace(0, np.nan)
+        range_ratio_1 = candle_range / prev_range
 
         self._add_feature(
             df,

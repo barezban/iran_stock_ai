@@ -136,7 +136,7 @@ class MovingAverageConfig:
     # Moving-average horizons
     ###########################################################################
 
-    ema_periods: tuple[int, ...] = (10, 20, 50, 100)
+    ema_periods: tuple[int, ...] = (5, 10, 20)
 
     # ------------------------------------------------------------------
     # Rolling regression
@@ -149,6 +149,8 @@ class MovingAverageConfig:
     # ------------------------------------------------------------------
 
     position_scale: float = 5.0
+
+    price_scale_atr: float = 10.0
 
     slope_scale: float = 100.0
 
@@ -320,16 +322,18 @@ class MovingAverageFeatures(BaseFeatureGenerator):
         #######################################################################
 
         data = self._trend_position(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._trend_alignment(data, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._trend_slopes(data, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._crossovers(data, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._distance_features(data, internal_cache)
-
-        data = self._trend_intelligence(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -439,6 +443,8 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         close = external_cache.close
 
+        atr = external_cache.atr
+
         ###########################################################################
         # Generate position features for every configured EMA
         ###########################################################################
@@ -458,7 +464,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             above = pd.Series(
                 np.where(
                     close.notna() & ema.notna(),
-                    (close > ema).astype(np.float64),
+                    (close > ema),
                     np.nan,
                 ),
                 index=df.index,
@@ -469,7 +475,6 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 name="PriceAboveEMA",
                 values=above,
                 postfix=str(period),
-                dtype=self._config.float_dtype,
                 valid_range=(0.0, 1.0),
             )
 
@@ -492,7 +497,25 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 name="PricePositionEMA",
                 values=position,
                 postfix=str(period),
+                dtype=self._config.float_dtype,
                 valid_range=(-1.0, 1.0),
+            )
+
+            raw_price_distance_atr = utils.safe_ratio(
+                numerator=close - ema,
+                denominator=atr,
+            )
+
+            price_distance_atr = utils.signed_tanh(
+                series=raw_price_distance_atr,
+                scale=self._config.price_scale_atr,
+            )
+
+            self._add_feature(
+                df=df,
+                name="PriceDistanceATR",
+                values=price_distance_atr,
+                postfix=str(period),
             )
 
         return df
@@ -820,6 +843,7 @@ class MovingAverageFeatures(BaseFeatureGenerator):
                 valid_range=(-1.0, 1.0),
             )
 
+
         return df
 
     ###############################################################################
@@ -960,31 +984,63 @@ class MovingAverageFeatures(BaseFeatureGenerator):
             )
 
             #######################################################################
-            # 3. Continuous crossover strength
-            #
-            # Raw distance:
-            #
-            #     (fast - slow) / slow
-            #
-            # This makes the feature scale-invariant across stocks.
+            # 3. Candles since the most recent crossover
             #######################################################################
 
-            raw_strength = utils.safe_ratio(
-                numerator=fast - slow,
-                denominator=slow,
+            # Most recent bullish crossover
+            bars_since_cross_above = (
+                pd.Series(
+                    np.arange(len(df), dtype=np.float64),
+                    index=df.index,
+                )
+                .where(bullish_cross == 1.0)
+                .ffill()
             )
 
-            strength = utils.squash_signed(
-                series=raw_strength,
-                scale=self._config.crossover_distance_scale,
+            bars_since_cross_above = (
+                pd.Series(
+                    np.arange(len(df), dtype=np.float64),
+                    index=df.index,
+                )
+                - bars_since_cross_above
             )
+
+            bars_since_cross_above[bullish_cross.isna()] = np.nan
 
             self._add_feature(
                 df=df,
-                name="EMACrossStrength",
-                values=strength,
+                name="EMABarsSinceCrossAbove",
+                values=bars_since_cross_above,
                 postfix=postfix,
-                valid_range=(-1.0, 1.0),
+                dtype=self._config.float_dtype,
+            )
+
+            # Most recent bearish crossover
+            bars_since_cross_below = (
+                pd.Series(
+                    np.arange(len(df), dtype=np.float64),
+                    index=df.index,
+                )
+                .where(bearish_cross == 1.0)
+                .ffill()
+            )
+
+            bars_since_cross_below = (
+                pd.Series(
+                    np.arange(len(df), dtype=np.float64),
+                    index=df.index,
+                )
+                - bars_since_cross_below
+            )
+
+            bars_since_cross_below[bearish_cross.isna()] = np.nan
+
+            self._add_feature(
+                df=df,
+                name="EMABarsSinceCrossBelow",
+                values=bars_since_cross_below,
+                postfix=postfix,
+                dtype=self._config.float_dtype,
             )
 
         return df
@@ -1270,490 +1326,3 @@ class MovingAverageFeatures(BaseFeatureGenerator):
 
         return df
 
-    ###############################################################################
-    # Iteration 8
-    # Trend Intelligence
-    ###############################################################################
-    
-    def _trend_intelligence(
-        self,
-        df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        """
-        Construct high-level moving-average trend intelligence.
-    
-        Generated Features
-        ------------------
-        TrendConfidence
-            Non-directional measure of trend quality/reliability.
-    
-            Range:
-                [0, 1]
-    
-            High values indicate:
-                - consistent EMA slopes,
-                - strong rolling-regression R²,
-                - orderly EMA alignment,
-                - organized EMA spacing.
-    
-        MovingAverageCompositeScore
-            Directional summary of the complete moving-average structure.
-    
-            Range:
-                [-1, 1]
-    
-            Positive:
-                bullish trend structure.
-    
-            Negative:
-                bearish trend structure.
-    
-            Near zero:
-                neutral, mixed, or weak trend structure.
-    
-        Notes
-        -----
-        Previously generated dataframe features are retrieved directly through
-        BaseFeatureGenerator._get_feature().
-    
-        Regression R² values are taken from ``self._regression_cache``,
-        populated during Iteration 5.
-        """
-    
-        periods = self._config.ema_periods
-    
-        if len(periods) < 2:
-            raise RuntimeError(
-                "Trend intelligence requires at least two configured EMA periods."
-            )
-    
-        if not self._regression_cache:
-            raise RuntimeError(
-                "Regression cache is empty. "
-                "Iteration 5 must run before Trend Intelligence."
-            )
-    
-        ###########################################################################
-        # 1. Retrieve directional structural features
-        ###########################################################################
-    
-        alignment = self._get_feature(
-            df=df,
-            name="EMAAlignmentScore",
-        ).astype(np.float64)
-    
-        trend_expansion = self._get_feature(
-            df=df,
-            name="TrendExpansion",
-        ).astype(np.float64)
-    
-        trend_compression = self._get_feature(
-            df=df,
-            name="TrendCompression",
-        ).astype(np.float64)
-    
-        spacing_uniformity = self._get_feature(
-            df=df,
-            name="EMASpacingUniformity",
-        ).astype(np.float64)
-    
-        hierarchy_spread = self._get_feature(
-            df=df,
-            name="EMAHierarchySpread",
-        ).astype(np.float64)
-    
-        ###########################################################################
-        # 2. Price position across all EMA horizons
-        ###########################################################################
-    
-        position_series = []
-    
-        for period in periods:
-    
-            position = self._get_feature(
-                df=df,
-                name="PricePositionEMA",
-                postfix=str(period),
-            )
-    
-            position_series.append(
-                position.to_numpy(dtype=np.float64)
-            )
-    
-        position_matrix = np.column_stack(
-            position_series
-        )
-        complete_position_hierarchy = np.all(
-            np.isfinite(position_matrix),
-            axis=1,
-        )
-    
-        mean_price_position = _rowwise_finite_mean(position_matrix)
-    
-        mean_price_position = np.clip(
-            mean_price_position,
-            -1.0,
-            1.0,
-        )
-        mean_price_position[~complete_position_hierarchy] = np.nan
-
-        valid_positions = np.isfinite(position_matrix)
-        available_position_count = valid_positions.sum(axis=1)
-        above_count = ((position_matrix > 0.0) & valid_positions).sum(axis=1)
-        price_above_stack = np.full(len(df), np.nan, dtype=np.float64)
-        np.divide(
-            above_count,
-            available_position_count,
-            out=price_above_stack,
-            where=complete_position_hierarchy,
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceAboveMAStack",
-            values=pd.Series(price_above_stack, index=df.index),
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-    
-        ###########################################################################
-        # 3. EMA slope + regression-quality matrix
-        ###########################################################################
-    
-        slope_series = []
-        r2_series = []
-    
-        for period in periods:
-    
-            #######################################################################
-            # Model-facing normalized slope
-            #######################################################################
-    
-            slope = self._get_feature(
-                df=df,
-                name="EMASlope",
-                postfix=self._slope_postfix(period),
-            )
-    
-            slope_series.append(
-                slope.to_numpy(dtype=np.float64)
-            )
-    
-            #######################################################################
-            # Internal regression quality
-            #######################################################################
-    
-            if period not in self._regression_cache:
-                raise RuntimeError(
-                    f"Missing rolling-regression result for EMA({period})."
-                )
-    
-            regression = self._regression_cache[
-                period
-            ]
-    
-            r2_series.append(
-                regression.r2.to_numpy(
-                    dtype=np.float64
-                )
-            )
-    
-        slope_matrix = np.column_stack(
-            slope_series
-        )
-    
-        r2_matrix = np.column_stack(
-            r2_series
-        )
-    
-        ###########################################################################
-        # R²-weighted slopes
-        ###########################################################################
-    
-        weighted_slope_matrix = (
-            slope_matrix
-            *
-            r2_matrix
-        )
-        complete_regression_hierarchy = np.all(
-            np.isfinite(slope_matrix) & np.isfinite(r2_matrix),
-            axis=1,
-        )
-    
-        ###########################################################################
-        # Directional slope consensus
-        #
-        # Range approximately [-1, 1].
-        ###########################################################################
-    
-        directional_slope = _rowwise_finite_mean(weighted_slope_matrix)
-    
-        directional_slope = np.clip(
-            directional_slope,
-            -1.0,
-            1.0,
-        )
-        directional_slope[~complete_regression_hierarchy] = np.nan
-
-        self._add_feature(
-            df=df,
-            name="MASlopeComposite",
-            values=pd.Series(directional_slope, index=df.index),
-            valid_range=(-1.0, 1.0),
-        )
-    
-        ###########################################################################
-        # Absolute slope quality
-        ###########################################################################
-    
-        slope_strength = _rowwise_finite_mean(np.abs(weighted_slope_matrix))
-    
-        slope_strength = np.clip(
-            slope_strength,
-            0.0,
-            1.0,
-        )
-        slope_strength[~complete_regression_hierarchy] = np.nan
-    
-        ###########################################################################
-        # Mean regression quality
-        ###########################################################################
-    
-        regression_quality = _rowwise_finite_mean(r2_matrix)
-    
-        regression_quality = np.clip(
-            regression_quality,
-            0.0,
-            1.0,
-        )
-        regression_quality[~complete_regression_hierarchy] = np.nan
-    
-        ###########################################################################
-        # 4. Crossover-state consensus
-        ###########################################################################
-    
-        cross_strength_series = []
-    
-        for fast_period, slow_period in self._adjacent_ema_pairs():
-    
-            cross_strength = self._get_feature(
-                df=df,
-                name="EMACrossStrength",
-                postfix=f"{fast_period}_{slow_period}",
-            )
-    
-            cross_strength_series.append(
-                cross_strength.to_numpy(
-                    dtype=np.float64
-                )
-            )
-    
-        cross_strength_matrix = np.column_stack(
-            cross_strength_series
-        )
-    
-        crossover_consensus = _rowwise_finite_mean(cross_strength_matrix)
-    
-        crossover_consensus = np.clip(
-            crossover_consensus,
-            -1.0,
-            1.0,
-        )
-        crossover_consensus[
-            ~np.all(np.isfinite(cross_strength_matrix), axis=1)
-        ] = np.nan
-    
-        ###########################################################################
-        # 5. Distance-dynamics consensus
-        ###########################################################################
-    
-        distance_delta_series = []
-    
-        for fast_period, slow_period in self._adjacent_ema_pairs():
-    
-            delta = self._get_feature(
-                df=df,
-                name="EMADistanceDelta",
-                postfix=f"{fast_period}_{slow_period}",
-            )
-    
-            distance_delta_series.append(
-                delta.to_numpy(
-                    dtype=np.float64
-                )
-            )
-    
-        distance_delta_matrix = np.column_stack(
-            distance_delta_series
-        )
-    
-        distance_expansion_direction = _rowwise_finite_mean(distance_delta_matrix)
-    
-        distance_expansion_direction = np.clip(
-            distance_expansion_direction,
-            -1.0,
-            1.0,
-        )
-        distance_expansion_direction[
-            ~np.all(np.isfinite(distance_delta_matrix), axis=1)
-        ] = np.nan
-    
-        ###########################################################################
-        # 6. Trend Confidence
-        #
-        # Confidence is intentionally NON-DIRECTIONAL.
-        #
-        # High confidence requires:
-        #
-        # - reliable regression fits,
-        # - meaningful EMA slope strength,
-        # - strong absolute alignment,
-        # - organized EMA spacing,
-        # - sufficiently developed EMA hierarchy.
-        ###########################################################################
-    
-        alignment_quality = np.abs(
-            alignment.to_numpy(
-                dtype=np.float64
-            )
-        )
-    
-        spacing_quality = spacing_uniformity.to_numpy(
-            dtype=np.float64
-        )
-    
-        hierarchy_quality = hierarchy_spread.to_numpy(
-            dtype=np.float64
-        )
-    
-        confidence = (
-            0.30 * regression_quality
-            +
-            0.25 * slope_strength
-            +
-            0.20 * alignment_quality
-            +
-            0.15 * spacing_quality
-            +
-            0.10 * hierarchy_quality
-        )
-    
-        confidence = np.clip(
-            confidence,
-            0.0,
-            1.0,
-        )
-    
-        self._add_feature(
-            df=df,
-            name="TrendConfidence",
-            values=pd.Series(
-                confidence,
-                index=df.index,
-            ),
-            valid_range=(0.0, 1.0),
-        )
-    
-        ###########################################################################
-        # 7. Directional Trend Score
-        #
-        # This score deliberately excludes TrendConfidence initially.
-        #
-        # It represents direction from several independent perspectives:
-        #
-        # - price location
-        # - EMA ordering
-        # - regression slope
-        # - long/short EMA expansion
-        # - pairwise crossover state
-        # - changing EMA spacing
-        ###########################################################################
-    
-        directional_score = (
-            0.20 * mean_price_position
-            +
-            0.20 * alignment.to_numpy(dtype=np.float64)
-            +
-            0.20 * directional_slope
-            +
-            0.15 * trend_expansion.to_numpy(dtype=np.float64)
-            +
-            0.15 * crossover_consensus
-            +
-            0.10 * distance_expansion_direction
-        )
-    
-        ###########################################################################
-        # Weight direction by confidence
-        #
-        # Low-quality trend:
-        #     directional signal is suppressed.
-        #
-        # High-quality trend:
-        #     directional structure is preserved.
-        ###########################################################################
-    
-        confidence_weight = (
-            0.50
-            +
-            0.50 * confidence
-        )
-    
-        composite = (
-            directional_score
-            *
-            confidence_weight
-        )
-    
-        ###########################################################################
-        # Penalize excessive compression
-        #
-        # TrendCompression:
-        #     1 -> compressed
-        #     0 -> widely separated
-        #
-        # We do NOT eliminate compressed setups because compression can precede
-        # breakouts. We apply only a mild quality adjustment.
-        ###########################################################################
-    
-        compression = trend_compression.to_numpy(
-            dtype=np.float64
-        )
-    
-        structure_weight = (
-            1.0
-            -
-            0.15 * compression
-        )
-    
-        composite = (
-            composite
-            *
-            structure_weight
-        )
-    
-        ###########################################################################
-        # Final robust bounding
-        ###########################################################################
-    
-        composite = np.tanh(
-            composite
-        )
-    
-        composite = np.clip(
-            composite,
-            -1.0,
-            1.0,
-        )
-    
-        self._add_feature(
-            df=df,
-            name="MovingAverageCompositeScore",
-            values=pd.Series(
-                composite,
-                index=df.index,
-            ),
-            valid_range=(-1.0, 1.0),
-        )
-    
-        return df

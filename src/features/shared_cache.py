@@ -61,6 +61,7 @@ class SharedFeatureCache:
     final_returns: pd.Series
     log_returns: pd.Series
 
+    true_range: pd.Series
     atr: pd.Series
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +224,7 @@ def _build_shared_feature_cache(df: pd.DataFrame) -> SharedFeatureCache:
         close_returns=close_returns,
         final_returns=final_returns,
         log_returns=log_returns,
+        true_range=true_range,
         atr=atr,
     )
 
