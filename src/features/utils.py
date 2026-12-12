@@ -1,3 +1,4 @@
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -12,12 +13,44 @@ EPS = 1e-12
 # General Rolling Utilities
 ###########################################################################
 
+
 def rolling_zscore(
     series: pd.Series,
     window: int,
 ) -> pd.Series:
     """
-    Causal rolling z-score using only current and historical observations.
+    Calculate the causal rolling z-score of a time series.
+
+    Formulation
+    -------
+    Z_t = (X_t - Mean_t) / (Std_t + EPS)
+
+    where Mean_t and Std_t are calculated using the current observation
+    and the preceding window - 1 observations.
+
+    Example
+    -------
+    Input:
+        series = [10, 12, 14, 16, 18]
+        window = 3
+
+    Output:
+        [NaN, NaN, 1.0, 1.0, 1.0]
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input numerical time series.
+
+    window : int
+        Number of observations used to calculate the rolling mean and
+        standard deviation. A complete window is required.
+
+    Returns
+    -------
+    pd.Series
+        Rolling z-score series with the same index as the input.
+        The first window - 1 observations are NaN.
     """
 
     mean = series.rolling(
@@ -40,9 +73,44 @@ def rolling_position(
     min_periods: int | None = None,
 ) -> pd.Series:
     """
-    Position of current value within its trailing rolling range.
+    Calculate the relative position of the current observation within
+    its trailing rolling minimum and maximum.
 
-    Returns approximately [0, 1].
+    Formulation
+    -------
+    Position_t = (X_t - Low_t) / (High_t - Low_t + EPS)
+
+    where Low_t and High_t represent the rolling minimum and maximum,
+    respectively.
+
+    Example
+    -------
+    Input:
+        series = [10, 12, 14, 16, 18]
+        window = 3
+
+    Output:
+        [NaN, NaN, 1.0, 1.0, 1.0]
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input numerical time series.
+
+    window : int
+        Number of trailing observations used to calculate the rolling
+        minimum and maximum.
+
+    min_periods : int or None, optional
+        Minimum number of valid observations required to calculate
+        the rolling range. Defaults to window.
+
+    Returns
+    -------
+    pd.Series
+        Rolling position values, generally within [0, 1], with the
+        same index as the input. Values are NaN when the minimum
+        number of observations is unavailable.
     """
 
     minimum_periods = window if min_periods is None else min_periods
@@ -63,11 +131,38 @@ def rolling_percentile(
     window: int,
 ) -> pd.Series:
     """
-    Percentile rank of the current observation in its trailing window.
+    Calculate the percentile rank of the current observation within
+    its trailing rolling window.
 
-    Result
-    ------
-    Values are approximately in [0, 1].
+    Formulation
+    -------
+    Percentile_t = Rank(X_t) / window
+
+    The average ranking method is used for tied observations.
+
+    Example
+    -------
+    Input:
+        series = [10, 20, 30, 40]
+        window = 3
+
+    Output:
+        [NaN, NaN, 1.0, 1.0]
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input numerical time series.
+
+    window : int
+        Number of observations used for percentile ranking.
+        A complete window is required.
+
+    Returns
+    -------
+    pd.Series
+        Rolling percentile ranks approximately within [0, 1],
+        with the same index as the input.
     """
 
     return series.rolling(
@@ -84,11 +179,45 @@ def rolling_slope(
     window: int,
 ) -> pd.Series:
     """
-    Rolling least-squares slope.
+    Calculate the rolling least-squares linear regression slope.
 
-    The method is scale preserving; later volume-trend features
-    should normalize the resulting slope before exposing it as a
-    cross-stock ML feature.
+    Formulation
+    -------
+    For each rolling window, fit:
+
+        Y_i = Intercept + Slope * X_i
+
+    The slope is calculated as:
+
+        Slope = Sum((X_i - Mean_X) * (Y_i - Mean_Y))
+                / Sum((X_i - Mean_X)^2)
+
+    where X represents equally spaced observation positions.
+
+    Example
+    -------
+    Input:
+        series = [10, 12, 14, 16, 18]
+        window = 3
+
+    Output:
+        [NaN, NaN, 2.0, 2.0, 2.0]
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input numerical time series.
+
+    window : int
+        Number of observations used for each regression window.
+        Must be greater than or equal to 2.
+
+    Returns
+    -------
+    pd.Series
+        Rolling regression slopes with the same index as the input.
+        Results are NaN for incomplete windows or windows containing
+        missing observations.
     """
 
     if window < 2:
@@ -141,7 +270,38 @@ def rolling_r2(
     window: int,
 ) -> pd.Series:
     """
-    Rolling linear regression coefficient of determination.
+    Calculate the coefficient of determination (R-squared) of a rolling
+    linear regression.
+
+    Formulation
+    -------
+    For each rolling window, fit:
+
+        Y_i = Intercept + Slope * X_i
+
+    Then calculate:
+
+        R2 = 1 - SS_res / SS_tot
+
+    where:
+
+        SS_res = Sum((Y_i - Y_pred_i)^2)
+        SS_tot = Sum((Y_i - Mean_Y)^2)
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input numerical time series.
+
+    window : int
+        Number of observations used for each regression window.
+
+    Returns
+    -------
+    pd.Series
+        Rolling R-squared values within [0, 1], with float32 dtype.
+        Returns NaN for incomplete windows, windows containing NaN,
+        or windows with zero variance.
     """
 
     x = np.arange(window, dtype=np.float64)
@@ -171,28 +331,84 @@ def rolling_r2(
         .astype(np.float32)
     )
 
-def binary_state(
-        condition: pd.Series,
-        *required: pd.Series,
-    ) -> pd.Series:
-        """Return numeric 0/1 while retaining unavailable observations."""
 
-        valid = pd.Series(True, index=condition.index)
-        for series in required:
-            valid &= series.notna()
-        return condition.astype(np.float64).where(valid)
+def binary_state(
+    condition: pd.Series,
+    *required: pd.Series,
+) -> pd.Series:
+    """
+    Convert a Boolean condition into a numerical binary state while
+    preserving unavailable observations.
+
+    Formulation
+    -------
+    State_t = 1, if Condition_t is True
+              0, if Condition_t is False
+              NaN, if any required input is unavailable
+
+    Example
+    -------
+    Condition:
+        [True, False, True, True]
+
+    Required input:
+        [1.0, 2.0, NaN, 4.0]
+
+    Output:
+        [1.0, 0.0, NaN, 1.0]
+
+    Parameters
+    ----------
+    condition : pd.Series
+        Boolean condition representing the state to be converted.
+
+    *required : pd.Series
+        Additional input series whose availability is required
+        for producing a valid binary state.
+
+    Returns
+    -------
+    pd.Series
+        Float64 binary state series containing 0.0, 1.0, or NaN,
+        with the same index as condition.
+    """
+
+    valid = pd.Series(True, index=condition.index)
+
+    for series in required:
+        valid &= series.notna()
+
+    return condition.astype(np.float64).where(valid)
+
 
 def consecutive_true_count(
     condition: pd.Series,
 ) -> pd.Series:
     """
-    Count consecutive True observations.
+    Count consecutive True observations in a Boolean time series.
+
+    Formulation
+    -------
+    Count_t = Count_(t-1) + 1, if Condition_t is True
+              0, otherwise
 
     Example
     -------
-    False, True, True, False, True
-    ->
-    0, 1, 2, 0, 1
+    Input:
+        [False, True, True, False, True]
+
+    Output:
+        [0, 1, 2, 0, 1]
+
+    Parameters
+    ----------
+    condition : pd.Series
+        Boolean condition series. Missing values are treated as False.
+
+    Returns
+    -------
+    pd.Series
+        Consecutive True counts as int32, with the same index as input.
     """
 
     condition = condition.fillna(False).astype(bool)
@@ -201,19 +417,40 @@ def consecutive_true_count(
 
     return condition.astype("int32").groupby(groups).cumsum()
 
+
 def fresh_event(
     condition: pd.Series,
 ) -> pd.Series:
     """
-    Convert a persistent boolean state into a one-bar event.
+    Convert a persistent Boolean state into a one-observation event.
+
+    An event is generated only when the condition changes from False
+    to True. Consecutive True observations do not generate additional
+    events.
+
+    Formulation
+    -------
+    Event_t = Condition_t AND NOT Condition_(t-1)
 
     Example
     -------
-    False, True, True, True, False, True
+    Input:
+        [False, True, True, True, False, True]
 
-        ->
+    Output:
+        [False, True, False, False, False, True]
 
-    False, True, False, False, False, True
+    Parameters
+    ----------
+    condition : pd.Series
+        Boolean condition representing a persistent state.
+        Missing values are treated as False.
+
+    Returns
+    -------
+    pd.Series
+        Boolean event series identifying the first observation of
+        each True sequence, with the same index as input.
     """
 
     condition = (
@@ -231,6 +468,7 @@ def fresh_event(
         )
     )
 
+
 def unchanged_run_length(
     series: pd.Series,
     *,
@@ -238,23 +476,44 @@ def unchanged_run_length(
     atol: float = 1e-12,
 ) -> pd.Series:
     """
-    Count consecutive candles for which a structural level has remained
+    Count consecutive observations for which a numerical value remains
     effectively unchanged.
 
-    Examples
-    --------
-    Level:
-        100, 100, 100, 102, 102, 102
+    Two consecutive observations are considered equal when they satisfy
+    NumPy's numerical closeness criteria.
+
+    Formulation
+    -------
+    Run_t = Run_(t-1) + 1, if isclose(X_t, X_(t-1))
+            1, otherwise
+
+    Missing or non-finite observations produce NaN and reset the run.
+
+    Example
+    -------
+    Input:
+        [100, 100, 100, 102, 102, 102]
 
     Output:
-          1,   2,   3,   1,   2,   3
+        [1, 2, 3, 1, 2, 3]
 
-    Notes
-    -----
-    np.isclose() is used rather than exact equality to make the calculation
-    robust to floating-point representation.
+    Parameters
+    ----------
+    series : pd.Series
+        Numerical time series representing a structural level or value.
 
-    Missing values produce NaN and restart the run.
+    rtol : float, optional
+        Relative tolerance used by np.isclose(). Defaults to 1e-10.
+
+    atol : float, optional
+        Absolute tolerance used by np.isclose(). Defaults to 1e-12.
+
+    Returns
+    -------
+    pd.Series
+        Consecutive unchanged run lengths as float64. Missing and
+        non-finite observations produce NaN. The original index
+        is preserved.
     """
 
     values = series.to_numpy(dtype=np.float64)
@@ -301,12 +560,42 @@ def unchanged_run_length(
 # Scaling Utilities
 ###########################################################################
 
+
 def safe_ratio(
     numerator: pd.Series,
     denominator: pd.Series,
 ) -> pd.Series:
     """
-    Numerically stable ratio.
+    Calculate a numerically stabilized ratio between two series.
+
+    A small positive constant is added to the denominator to reduce
+    division-by-zero and numerical instability.
+
+    Formulation
+    -------
+    Ratio = Numerator / (Denominator + EPS)
+
+    Example
+    -------
+    Input:
+        numerator   = [10, 20, 30]
+        denominator = [2, 4, 0]
+
+    Output:
+        [5.0, 5.0, 3e13]
+
+    Parameters
+    ----------
+    numerator : pd.Series
+        Numerator series.
+
+    denominator : pd.Series
+        Denominator series.
+
+    Returns
+    -------
+    pd.Series
+        Element-wise stabilized ratio, preserving pandas index alignment.
     """
 
     return numerator / (
@@ -314,29 +603,98 @@ def safe_ratio(
         + EPS
     )
 
+
 def min_max_normalize(
     value: pd.Series,
     minimum: float,
     maximum: float,
 ) -> pd.Series:
     """
-    Normalize values into [0, 1].
+    Apply fixed-bound min-max normalization to a numerical series.
+
+    Values below the specified minimum are mapped to zero, while values
+    above the specified maximum are mapped to one.
+
+    Formulation
+    -------
+    Normalized = (Value - Minimum) / (Maximum - Minimum + EPS)
+
+    Final values are clipped to [0, 1].
+
+    Example
+    -------
+    Input:
+        value   = [0, 25, 50, 75, 100]
+        minimum = 0
+        maximum = 100
+
+    Output:
+        [0.0, 0.25, 0.5, 0.75, 1.0]
+
+    Parameters
+    ----------
+    value : pd.Series
+        Input numerical series.
+
+    minimum : float
+        Lower normalization boundary.
+
+    maximum : float
+        Upper normalization boundary.
+
+    Returns
+    -------
+    pd.Series
+        Normalized series with values clipped to [0, 1], preserving
+        the original index.
     """
 
     x = (value - minimum) / (maximum - minimum + EPS)
 
     return x.clip(0.0, 1.0)
 
+
 def signed_tanh(
     series: pd.Series,
     scale: float = 1.0,
 ) -> pd.Series:
     """
-    Robustly compress an unbounded signed feature into [-1, 1].
+    Compress an unbounded signed numerical series into the interval
+    [-1, 1] using the hyperbolic tangent function.
 
-        Example
+    The scale parameter controls the sensitivity and saturation rate.
+
+    Formulation
     -------
-    value --->   tanh(value / scale)
+    Output = tanh(Value / Scale)
+
+    Example
+    -------
+    Input:
+        series = [-2, -1, 0, 1, 2]
+        scale = 1
+
+    Output:
+        Approximately [-0.964, -0.762, 0, 0.762, 0.964]
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input signed numerical series.
+
+    scale : float, optional
+        Positive scaling factor. Larger values reduce compression.
+        Must be greater than zero.
+
+    Returns
+    -------
+    pd.Series
+        Bounded signed series within [-1, 1], preserving the input index.
+
+    Raises
+    ------
+    ValueError
+        If scale is not positive.
     """
 
     if scale <= 0:
@@ -351,27 +709,78 @@ def signed_tanh(
         index=series.index,
     )
 
+
 def squash_signed(
     series: pd.Series | np.ndarray,
     scale: float,
 ) -> pd.Series | np.ndarray:
     """
-    Smoothly compress a signed continuous quantity into [-1, 1].
+    Smoothly compress an unbounded signed numerical quantity into
+    the interval [-1, 1] using the hyperbolic tangent function.
+
+    The scale parameter directly controls the compression strength.
+
+    Formulation
+    -------
+    Output = tanh(Scale * Value)
 
     Example
     -------
-    value --->   tanh(scale * value)
+    Input:
+        series = [-2, -1, 0, 1, 2]
+        scale = 0.5
+
+    Output:
+        Approximately [-0.762, -0.462, 0, 0.462, 0.762]
+
+    Parameters
+    ----------
+    series : pd.Series or np.ndarray
+        Input signed numerical series or array.
+
+    scale : float
+        Positive scaling coefficient controlling compression strength.
+
+    Returns
+    -------
+    pd.Series or np.ndarray
+        Bounded signed values within [-1, 1]. The output type follows
+        the input type through NumPy's ufunc behavior.
     """
 
     return np.tanh(
-            series * scale
-        )
+        series * scale
+    )
+
 
 def clip01(
     series: pd.Series,
 ) -> pd.Series:
     """
-    Clip continuous score to [0, 1].
+    Restrict numerical series values to the interval [0, 1].
+
+    Formulation
+    -------
+    Output = min(max(Value, 0), 1)
+
+    Example
+    -------
+    Input:
+        [-0.5, 0.2, 0.8, 1.5]
+
+    Output:
+        [0.0, 0.2, 0.8, 1.0]
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input numerical series.
+
+    Returns
+    -------
+    pd.Series
+        Series with all finite values clipped to [0, 1],
+        preserving the original index.
     """
 
     return series.clip(
@@ -379,51 +788,92 @@ def clip01(
         upper=1.0,
     )
 
+
 def inverse_score(
     value: pd.Series,
     threshold: float,
 ) -> pd.Series:
     """
-    High score when value approaches zero.
+    Calculate an inverse score that decreases as the input value
+    increases.
 
-    Example
-    -------
-    body_ratio
-
-    smaller body -> larger score
+    The score is highest when the input approaches zero and reaches
+    zero when the input equals or exceeds the specified threshold.
 
     Formulation
     -------
+    Score = clip(1 - Value / (Threshold + EPS), 0, 1)
 
-    1 - value / threshold
+    Example
+    -------
+    Input:
+        value = [0, 0.25, 0.5, 0.75, 1.0]
+        threshold = 1.0
+
+    Output:
+        [1.0, 0.75, 0.5, 0.25, 0.0]
+
+    Parameters
+    ----------
+    value : pd.Series
+        Input numerical series.
+
+    threshold : float
+        Reference threshold defining where the score reaches zero.
+
+    Returns
+    -------
+    pd.Series
+        Inverse score clipped to [0, 1], preserving the original index.
     """
 
     score = 1.0 - value / (threshold + EPS)
 
     return score.clip(0.0, 1.0)
 
+
 def direct_score(
     value: pd.Series,
     threshold: float,
 ) -> pd.Series:
     """
-    High score when value exceeds threshold.
+    Calculate a direct score that increases as the input value
+    increases.
 
-        Example
-    -------
-    body_ratio
-
-    larger body -> larger score
+    The score increases linearly from zero and reaches one when
+    the input equals or exceeds the specified threshold.
 
     Formulation
     -------
+    Score = clip(Value / (Threshold + EPS), 0, 1)
 
-    value / threshold
+    Example
+    -------
+    Input:
+        value = [0, 0.25, 0.5, 0.75, 1.0]
+        threshold = 1.0
+
+    Output:
+        [0.0, 0.25, 0.5, 0.75, 1.0]
+
+    Parameters
+    ----------
+    value : pd.Series
+        Input numerical series.
+
+    threshold : float
+        Reference threshold defining where the score reaches one.
+
+    Returns
+    -------
+    pd.Series
+        Direct score clipped to [0, 1], preserving the original index.
     """
 
     score = value / (threshold + EPS)
 
     return score.clip(0.0, 1.0)
+
 
 def center_oscillator(
     series: pd.Series,
@@ -431,14 +881,47 @@ def center_oscillator(
     half_range: float = 50.0,
 ) -> pd.Series:
     """
-    Convert bounded oscillator to approximately [-1, 1].
+    Convert a bounded oscillator into an approximately centered
+    signed indicator within [-1, 1].
+
+    The specified midpoint maps to zero, while values at the lower
+    and upper boundaries map to -1 and +1, respectively.
+
+    Formulation
+    -------
+    Output = clip((Value - Midpoint) / Half_Range, -1, 1)
 
     Example
     -------
     RSI:
         0   -> -1
+        25  -> -0.5
         50  ->  0
-        100 -> +1
+        75  ->  0.5
+        100 ->  1
+
+    Parameters
+    ----------
+    series : pd.Series
+        Input bounded oscillator series.
+
+    midpoint : float, optional
+        Value mapped to zero. Defaults to 50.
+
+    half_range : float, optional
+        Distance from midpoint to either normalized boundary.
+        Must be greater than zero. Defaults to 50.
+
+    Returns
+    -------
+    pd.Series
+        Centered oscillator clipped to [-1, 1], preserving the
+        original index.
+
+    Raises
+    ------
+    ValueError
+        If half_range is not positive.
     """
 
     if half_range <= 0:
@@ -451,17 +934,47 @@ def center_oscillator(
         1.0,
     )
 
+
 def relative_difference(
     left: pd.Series,
     right: pd.Series,
     reference: pd.Series,
 ) -> pd.Series:
     """
-    Scale-independent signed difference.
+    Calculate a signed difference between two series normalized
+    by the absolute magnitude of a reference series.
+
+    This formulation produces a scale-independent relative difference.
+
+    Formulation
+    -------
+    Difference = (Left - Right) / (abs(Reference) + EPS)
+
+    Example
+    -------
+    Input:
+        left = [110, 90]
+        right = [100, 100]
+        reference = [100, 100]
+
+    Output:
+        [0.1, -0.1]
+
+    Parameters
+    ----------
+    left : pd.Series
+        First numerical series.
+
+    right : pd.Series
+        Second numerical series.
+
+    reference : pd.Series
+        Reference series used for normalization.
 
     Returns
     -------
-    (left - right) / |reference|
+    pd.Series
+        Signed relative difference, preserving pandas index alignment.
     """
 
     return (
@@ -470,25 +983,39 @@ def relative_difference(
         (reference.abs() + EPS)
     )
 
+
 def bars_since_event(
     event: pd.Series,
 ) -> pd.Series:
     """
-    Number of bars since the most recent True event.
+    Calculate the number of observations elapsed since the most recent
+    True event.
 
-    Current event -> 0.
+    The event observation itself receives a value of zero. Observations
+    preceding the first event remain NaN.
 
-    Before the first event -> NaN.
-    
+    Formulation
+    -------
+    Bars_t = Current_Position - Last_Event_Position
+
     Example
     -------
-    event:
-        False False True False False True False
+    Event:
+        [False, False, True, False, False, True, False]
 
-    result:
-        NaN NaN 0 1 2 0 1
+    Output:
+        [NaN, NaN, 0, 1, 2, 0, 1]
 
-    This implementation is fully causal.
+    Parameters
+    ----------
+    event : pd.Series
+        Boolean event series. Missing values are treated as False.
+
+    Returns
+    -------
+    pd.Series
+        Number of observations since the most recent event, represented
+        as float64. Values before the first event are NaN.
     """
 
     event = event.fillna(False).astype(bool)
@@ -519,12 +1046,48 @@ def bars_since_event(
 
     return result
 
+
 def cross_above(
     left: pd.Series,
     right: pd.Series,
 ) -> pd.Series:
     """
-    True only on the bar where left crosses above right.
+    Identify the observations where the left series crosses above
+    the right series.
+
+    A crossover occurs when the current left value is strictly greater
+    than the current right value, while the previous left value was
+    less than or equal to the previous right value.
+
+    Formulation
+    -------
+    CrossAbove_t =
+        (Left_t > Right_t) AND (Left_(t-1) <= Right_(t-1))
+
+    Example
+    -------
+    Left:
+        [9, 10, 12, 13, 11]
+
+    Right:
+        [10, 10, 10, 14, 10]
+
+    Output:
+        [False, False, True, False, False]
+
+    Parameters
+    ----------
+    left : pd.Series
+        First numerical series, typically a faster-moving indicator.
+
+    right : pd.Series
+        Second numerical series, typically a slower-moving indicator.
+
+    Returns
+    -------
+    pd.Series
+        Boolean series identifying upward crossovers, preserving
+        the original index.
     """
 
     return (
@@ -533,44 +1096,105 @@ def cross_above(
         (left.shift(1) <= right.shift(1))
     )
 
+
 def cross_below(
     left: pd.Series,
     right: pd.Series,
 ) -> pd.Series:
     """
-    True only on the bar where left crosses below right.
+    Identify the observations where the left series crosses below
+    the right series.
+
+    A crossunder occurs when the current left value is strictly less
+    than the current right value, while the previous left value was
+    greater than or equal to the previous right value.
+
+    Formulation
+    -------
+    CrossBelow_t =
+        (Left_t < Right_t) AND (Left_(t-1) >= Right_(t-1))
+
+    Example
+    -------
+    Left:
+        [11, 10, 8, 9, 11]
+
+    Right:
+        [10, 10, 10, 10, 10]
+
+    Output:
+        [False, False, True, False, False]
+
+    Parameters
+    ----------
+    left : pd.Series
+        First numerical series, typically a faster-moving indicator.
+
+    right : pd.Series
+        Second numerical series, typically a slower-moving indicator.
+
+    Returns
+    -------
+    pd.Series
+        Boolean series identifying downward crossovers, preserving
+        the original index.
     """
+
 
     return (
         (left < right)
         &
         (left.shift(1) >= right.shift(1))
     )
-######################################################################
+
+
+###########################################################################
+# Trend Normalization Utilities
+###########################################################################
+
 
 def normalize_trend_series(
     series: pd.Series,
     window: int,
 ) -> pd.Series:
     """
-    Robustly normalize a rolling trend series.
+    Normalize a rolling trend series using its trailing mean absolute
+    magnitude.
 
-    Normalization is based on the trailing mean absolute magnitude rather than
-    global statistics, so only information available at the current candle is
-    used.
+    This approach reduces the dependency of trend magnitude on the
+    nominal scale of the underlying series and avoids using global
+    statistics, preserving causal feature generation.
+
+    Formulation
+    -------
+    Scale_t = Mean(abs(Series)) over the trailing window
+
+    Normalized_Trend_t = Series_t / (Scale_t + EPS)
+
+    Example
+    -------
+    Input:
+        series = [1, 2, 3, 4, 5]
+        window = 3
+
+    Output:
+        [NaN, NaN, 1.5, 1.333, 1.25]
 
     Parameters
     ----------
-    series:
-        Trend or slope series.
+    series : pd.Series
+        Input trend or regression slope series.
 
-    window:
-        Trailing normalization window.
+    window : int
+        Number of trailing observations used to calculate the
+        normalization scale. A complete window is required.
 
     Returns
     -------
-    pandas.Series
-        Approximately scale-independent trend series.
+    pd.Series
+        Approximately scale-independent normalized trend series,
+        preserving the original index. The first window - 1
+        observations are NaN.
     """
 
     scale = (
@@ -592,36 +1216,78 @@ def normalize_trend_series(
         )
     )
 
-#######################################################################
 
-###############################################################################
+###########################################################################
 # Rolling Regression Result
-###############################################################################
+###########################################################################
+
 
 @dataclass(slots=True)
 class RollingRegressionResult:
     """
-    Results from one rolling least-squares regression calculation.
+    Store the output series generated by rolling linear regression.
 
-    These values are primarily internal diagnostics.
+    This dataclass provides a structured container for regression
+    coefficients, fitted values, and residual diagnostics.
 
-    Attributes
+    Formulation
+    -------
+    The regression model is:
+
+        Y_t = Intercept_t + Slope_t * X_t + Residual_t
+
+    The normalized slope is calculated as:
+
+        Normalized_Slope = Slope / abs(Mean(Y))
+
+    Additional regression diagnostics include R-squared, RMSE,
+    prediction, maximum residual, and residual standard deviation.
+
+    Example
+    -------
+    result = linear_regression(
+        series=ema,
+        window=20,
+    )
+
+    result.slope
+    result.normalized_slope
+    result.r2
+    result.rmse
+
+    Parameters
     ----------
-    slope
-        Raw regression slope.
+    slope : pd.Series
+        Raw rolling regression slope.
 
-    normalized_slope
-        Slope divided by the rolling mean level of the regressed series.
+    normalized_slope : pd.Series
+        Rolling slope normalized by the absolute rolling mean
+        of the input series.
 
-    intercept
+    intercept : pd.Series
         Rolling regression intercept.
 
-    r2
-        Coefficient of determination in [0, 1].
+    r2 : pd.Series
+        Rolling coefficient of determination.
 
-    The normalized slope will eventually be exposed as an ML feature,
-    while R² will be retained internally and used by Trend Intelligence
-    to distinguish smooth trends from noisy ones.
+    rmse : pd.Series
+        Root mean squared regression residual.
+
+    prediction : pd.Series
+        Last fitted value of each rolling regression window.
+
+    max_residual : pd.Series
+        Maximum signed residual within each rolling window.
+
+    residual_std : pd.Series
+        Population standard deviation of residuals within
+        each rolling window.
+
+    Returns
+    -------
+    None
+        This dataclass is a data container and does not return
+        a value independently.
     """
 
     slope: pd.Series
@@ -633,52 +1299,130 @@ class RollingRegressionResult:
     max_residual: pd.Series
     residual_std: pd.Series
 
+
 def linear_regression(
     series: pd.Series,
     window: int,
 ) -> RollingRegressionResult:
     """
-    Compute rolling ordinary least-squares regression statistics.
+    Calculate rolling ordinary least-squares regression statistics
+    and residual diagnostics for a numerical time series.
 
-    For every complete rolling window, calculate:
+    For each complete rolling window, the function fits a linear
+    regression model and calculates its coefficients, fitted values,
+    goodness of fit, and residual characteristics.
 
-        slope
-        normalized slope
-        intercept
-        R²
-        RMSE
-        Prediction
-        Max_Residual
-        Residual_std
+    Formulation
+    -------
+    The regression model is:
+
+        Y_i = Intercept + Slope * X_i + Residual_i
+
+    where X_i represents equally spaced observation positions:
+
+        X = [0, 1, 2, ..., window - 1]
+
+    Regression slope:
+
+        Slope = Sum((X_i - Mean_X) * (Y_i - Mean_Y))
+                / Sum((X_i - Mean_X)^2)
+
+    Intercept:
+
+        Intercept = Mean_Y - Slope * Mean_X
+
+    Normalized slope:
+
+        Normalized_Slope = Slope / (abs(Mean_Y) + EPS)
+
+    Coefficient of determination:
+
+        R2 = 1 - SS_res / SS_tot
+
+    Root mean squared error:
+
+        RMSE = sqrt(SS_res / window)
+
+    Residual:
+
+        Residual_i = Y_i - Y_pred_i
+
+    Maximum residual:
+
+        Max_Residual = max(Residual_i)
+
+    Residual standard deviation:
+
+        Residual_Std = std(Residual_i, ddof=0)
+
+    Example
+    -------
+    result = linear_regression(
+        series=ema,
+        window=20,
+    )
+
+    Access the calculated statistics:
+
+        result.slope
+        result.normalized_slope
+        result.intercept
+        result.r2
+        result.rmse
+        result.prediction
+        result.max_residual
+        result.residual_std
 
     Parameters
     ----------
-    series
-        Input series, typically one generated EMA.
+    series : pd.Series
+        Input numerical time series, typically a generated EMA.
+        Must be a pandas Series.
 
-    window
-        Rolling regression window.
+    window : int
+        Number of consecutive observations used for each regression.
+        Must be an integer greater than or equal to 2.
 
     Returns
     -------
     RollingRegressionResult
+        Dataclass containing the following pandas Series:
 
-    Notes
-    -----
-    normalized_slope is defined as:
+        slope:
+            Raw regression slope.
 
-        slope / abs(mean(series_window))
+        normalized_slope:
+            Slope normalized by the absolute rolling mean level.
 
-    This makes the slope approximately scale-independent across stocks
-    with very different nominal prices.
+        intercept:
+            Regression intercept.
 
-    R² measures how consistently the EMA follows a linear trend:
+        r2:
+            Coefficient of determination, clipped to [0, 1].
 
-        R² near 1
-            smooth, persistent trend
+        rmse:
+            Root mean squared regression residual.
 
-        R² near 0
-            noisy / poorly defined trend
+        prediction:
+            Fitted value at the last observation of each window.
+
+        max_residual:
+            Maximum signed residual within each window.
+
+        residual_std:
+            Population standard deviation of residuals.
+
+        All returned series preserve the input index. The first
+        window - 1 observations and windows containing NaN or
+        non-finite values are represented by NaN.
+
+    Raises
+    ------
+    TypeError
+        If series is not a pandas Series.
+
+    ValueError
+        If window is not an integer greater than or equal to 2.
     """
 
     ###########################################################################
@@ -737,32 +1481,32 @@ def linear_regression(
         )
 
     # Create sliding windows (view, no copy)
-    windows = sliding_window_view(values, window_shape=window)  # shape (n - window + 1, window)
+    windows = sliding_window_view(values, window_shape=window)
 
     # Identify windows with any NaN
-    valid = ~np.isnan(windows).any(axis=1)  # shape (N,)
+    valid = ~np.isnan(windows).any(axis=1)
 
     # Compute only for valid windows
     if np.any(valid):
-        valid_windows = windows[valid]  # shape (M, window)
-        y_mean_valid = np.mean(valid_windows, axis=1)  # (M,)
-        y_centered_valid = valid_windows - y_mean_valid[:, None]  # (M, window)
+        valid_windows = windows[valid]
+        y_mean_valid = np.mean(valid_windows, axis=1)
+        y_centered_valid = valid_windows - y_mean_valid[:, None]
 
         # Slopes
-        slope_valid = np.sum(x_centered * y_centered_valid, axis=1) / ss_x  # (M,)
+        slope_valid = np.sum(x_centered * y_centered_valid, axis=1) / ss_x
 
         # Intercepts
-        intercept_valid = y_mean_valid - slope_valid * x_mean  # (M,)
+        intercept_valid = y_mean_valid - slope_valid * x_mean
 
         # Fitted values
-        fitted_valid = slope_valid[:, None] * x + intercept_valid[:, None]  # (M, window)
+        fitted_valid = slope_valid[:, None] * x + intercept_valid[:, None]
 
         # Residuals
-        residual_valid = valid_windows - fitted_valid  # (M, window)
+        residual_valid = valid_windows - fitted_valid
 
         # R²
-        ss_res_valid = np.sum(residual_valid ** 2, axis=1)  # (M,)
-        ss_tot_valid = np.sum(y_centered_valid ** 2, axis=1)  # (M,)
+        ss_res_valid = np.sum(residual_valid ** 2, axis=1)
+        ss_tot_valid = np.sum(y_centered_valid ** 2, axis=1)
         varying = ss_tot_valid > 0
         r2_valid = np.zeros_like(ss_tot_valid)
         r2_valid[varying] = 1.0 - ss_res_valid[varying] / ss_tot_valid[varying]
@@ -772,13 +1516,13 @@ def linear_regression(
         rmse_valid = np.sqrt(ss_res_valid / window)
 
         # Prediction (last fitted value)
-        prediction_valid = fitted_valid[:, -1]  # (M,)
+        prediction_valid = fitted_valid[:, -1]
 
         # Max residual (using max, not absolute – matches original)
-        max_residual_valid = np.max(residual_valid, axis=1)  # (M,)
+        max_residual_valid = np.max(residual_valid, axis=1)
 
         # Residual standard deviation (population std)
-        residual_std_valid = np.std(residual_valid, axis=1, ddof=0)  # (M,)
+        residual_std_valid = np.std(residual_valid, axis=1, ddof=0)
 
         # Normalized slope
         normalized_slope_valid = slope_valid / (np.abs(y_mean_valid) + EPS)
@@ -793,6 +1537,7 @@ def linear_regression(
         predictions[indices[valid]] = prediction_valid
         max_residuals[indices[valid]] = max_residual_valid
         residual_stds[indices[valid]] = residual_std_valid
+
     ###########################################################################
     # Return indexed Series
     ###########################################################################
