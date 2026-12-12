@@ -279,17 +279,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
     ###############################################################################
 
     @staticmethod
-    def _binary_state(
-        condition: pd.Series,
-        *required: pd.Series,
-    ) -> pd.Series:
-        """Return a numeric 0/1 state while preserving unavailable inputs."""
-        valid = pd.Series(True, index=condition.index)
-        for series in required:
-            valid &= series.notna()
-        return condition.astype(np.float64).where(valid)
-
-    @staticmethod
     def _all_states(*states: pd.Series) -> pd.Series:
         """Combine binary states without interpreting missing as ``False``."""
         matrix = pd.concat(states, axis=1)
@@ -391,15 +380,12 @@ class IchimokuFeatures(BaseFeatureGenerator):
     def _build_cache(
         self,
         df: pd.DataFrame,
-        external_cache: SharedFeatureCache | None = None,
+        external_cache: SharedFeatureCache,
     ) -> IchimokuCache:
-        if external_cache is None:
-            external_cache = get_shared_feature_cache(df)
-        
-        cache_dtype = self._config.float_dtype
-        high = external_cache.high.astype(cache_dtype, copy=False)
-        low = external_cache.low.astype(cache_dtype, copy=False)
-        price = external_cache.close.astype(cache_dtype, copy=False)
+
+        high = external_cache.high
+        low = external_cache.low
+        price = external_cache.close
 
         ###########################################################################
         # 1. Tenkan-sen
@@ -417,7 +403,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
                 + low.rolling(self._config.tenkan_length, min_periods=self._config.tenkan_length).min()
             )
             .div(2.0)
-            .astype(cache_dtype)
         )
 
         ###########################################################################
@@ -436,7 +421,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
                 + low.rolling(self._config.kijun_length, min_periods=self._config.kijun_length).min()
             )
             .div(2.0)
-            .astype(cache_dtype)
         )
 
         ###########################################################################
@@ -447,7 +431,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Conventionally plotted kijun_length bars forward.
         ###########################################################################
 
-        leading_senkou_a = ((tenkan + kijun) / 2.0).astype(cache_dtype)
+        leading_senkou_a = ((tenkan + kijun) / 2.0)
 
         ###########################################################################
         # 4. Leading Senkou Span B
@@ -466,7 +450,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
                 + low.rolling(self._config.senkou_b_length, min_periods=self._config.senkou_b_length).min()
             )
             .div(2.0)
-            .astype(cache_dtype)
         )
 
         ###########################################################################
@@ -595,7 +578,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Useful later as a local scale/reference quantity.
         ###########################################################################
 
-        price_range = high - low
+        price_range = external_cache.candle_range
 
         return IchimokuCache(
             tenkan=tenkan,
@@ -861,20 +844,12 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     [0, 1)
         ###########################################################################
 
-        tk_relative_width_raw = (tenkan - kijun).abs() / (close.abs() + EPS)
-
-        tk_relative_width = pd.Series(
-            np.tanh(
-                tk_relative_width_raw.to_numpy(dtype=np.float64)
-                / self._config.distance_scale
-            ),
-            index=df.index,
-        )
+        tk_abs_spread = tk_spread.abs()
 
         self._add_feature(
             df=df,
-            name="TKRelativeWidth",
-            values=tk_relative_width,
+            name="TKAbsSpread",
+            values=tk_abs_spread,
             dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0.0, 1.0),
@@ -908,7 +883,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             skipna=False,
         )
 
-        price_inside_tk_zone = self._binary_state(
+        price_inside_tk_zone = utils.binary_state(
             (close >= tk_bottom) & (close <= tk_top), close, tk_bottom, tk_top
         )
 
@@ -925,7 +900,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 7. Price above Tenkan
         ###########################################################################
 
-        price_above_tenkan = self._binary_state(close > tenkan, close, tenkan)
+        price_above_tenkan = utils.binary_state(close > tenkan, close, tenkan)
 
         self._add_feature(
             df=df,
@@ -940,7 +915,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 8. Price above Kijun
         ###########################################################################
 
-        price_above_kijun = self._binary_state(close > kijun, close, kijun)
+        price_above_kijun = utils.binary_state(close > kijun, close, kijun)
 
         self._add_feature(
             df=df,
@@ -955,7 +930,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 9. Tenkan above Kijun
         ###########################################################################
 
-        tenkan_above_kijun = self._binary_state(tenkan > kijun, tenkan, kijun)
+        tenkan_above_kijun = utils.binary_state(tenkan > kijun, tenkan, kijun)
 
         self._add_feature(
             df=df,
@@ -978,7 +953,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        tenkan_slope_normalized = tenkan_slope_raw / (close.abs() + EPS)
+        tenkan_slope_normalized = tenkan_slope_raw / close
 
         tenkan_slope = utils.signed_tanh(
             tenkan_slope_normalized,
@@ -1003,7 +978,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        kijun_slope_normalized = kijun_slope_raw / (close.abs() + EPS)
+        kijun_slope_normalized = kijun_slope_raw / close
 
         kijun_slope = utils.signed_tanh(
             kijun_slope_normalized,
@@ -1038,7 +1013,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        tk_spread_slope_normalized = tk_spread_slope_raw / (close.abs() + EPS)
+        tk_spread_slope_normalized = tk_spread_slope_raw / close
 
         tk_spread_slope = utils.signed_tanh(
             tk_spread_slope_normalized,
@@ -1061,12 +1036,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # rather than directly referencing the prefixed DataFrame column.
         ###########################################################################
 
-        tenkan_slope_feature = self._get_feature(
-            df,
-            "TenkanSlope",
-        )
-
-        tenkan_acceleration = tenkan_slope_feature.diff()
+        tenkan_acceleration = tenkan_slope.diff()
 
         tenkan_acceleration = utils.signed_tanh(
             tenkan_acceleration,
@@ -1086,12 +1056,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 14. Kijun acceleration
         ###########################################################################
 
-        kijun_slope_feature = self._get_feature(
-            df,
-            "KijunSlope",
-        )
-
-        kijun_acceleration = kijun_slope_feature.diff()
+        kijun_acceleration = kijun_slope.diff()
 
         kijun_acceleration = utils.signed_tanh(
             kijun_acceleration,
@@ -1291,7 +1256,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 6. Price Above Visible Cloud
         ###########################################################################
 
-        price_above_visible = self._binary_state(
+        price_above_visible = utils.binary_state(
             close > internal_cache.visible_cloud_top,
             close,
             internal_cache.visible_cloud_top,
@@ -1310,7 +1275,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 7. Price Below Visible Cloud
         ###########################################################################
 
-        price_below_visible = self._binary_state(
+        price_below_visible = utils.binary_state(
             close < internal_cache.visible_cloud_bottom,
             close,
             internal_cache.visible_cloud_bottom,
@@ -1329,7 +1294,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 8. Price Inside Visible Cloud
         ###########################################################################
 
-        price_inside_visible = self._binary_state(
+        price_inside_visible = utils.binary_state(
             (close >= internal_cache.visible_cloud_bottom)
             & (close <= internal_cache.visible_cloud_top),
             close,
@@ -1355,7 +1320,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        visible_mid_slope_normalized = visible_mid_slope_raw / (close.abs() + EPS)
+        visible_mid_slope_normalized = visible_mid_slope_raw / close
 
         visible_mid_slope = utils.signed_tanh(
             visible_mid_slope_normalized,
@@ -1380,7 +1345,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        visible_a_slope_normalized = visible_a_slope_raw / (close.abs() + EPS)
+        visible_a_slope_normalized = visible_a_slope_raw / close
 
         visible_a_slope = utils.signed_tanh(
             visible_a_slope_normalized,
@@ -1405,7 +1370,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        visible_b_slope_normalized = visible_b_slope_raw / (close.abs() + EPS)
+        visible_b_slope_normalized = visible_b_slope_raw / close
 
         visible_b_slope = utils.signed_tanh(
             visible_b_slope_normalized,
@@ -1430,7 +1395,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 12. Leading Cloud Thickness
         ###########################################################################
 
-        leading_thickness_raw = internal_cache.leading_cloud_thickness / (close.abs() + EPS)
+        leading_thickness_raw = internal_cache.leading_cloud_thickness / close
 
         leading_thickness = utils.signed_tanh(
             leading_thickness_raw,
@@ -1507,7 +1472,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        leading_mid_slope_normalized = leading_mid_slope_raw / (close.abs() + EPS)
+        leading_mid_slope_normalized = leading_mid_slope_raw / close
 
         leading_mid_slope = utils.signed_tanh(
             leading_mid_slope_normalized,
@@ -1532,7 +1497,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        leading_a_slope_normalized = leading_a_slope_raw / (close.abs() + EPS)
+        leading_a_slope_normalized = leading_a_slope_raw / close
 
         leading_a_slope = utils.signed_tanh(
             leading_a_slope_normalized,
@@ -1557,7 +1522,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             window=self._config.slope_window,
         )
 
-        leading_b_slope_normalized = leading_b_slope_raw / (close.abs() + EPS)
+        leading_b_slope_normalized = leading_b_slope_raw / close
 
         leading_b_slope = utils.signed_tanh(
             leading_b_slope_normalized,
@@ -1577,7 +1542,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 18. Leading Cloud Bullish State
         ###########################################################################
 
-        leading_bullish = self._binary_state(
+        leading_bullish = utils.binary_state(
             internal_cache.leading_senkou_a > internal_cache.leading_senkou_b,
             internal_cache.leading_senkou_a,
             internal_cache.leading_senkou_b,
@@ -2298,7 +2263,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # This detects a fresh transition rather than persistent above-cloud state.
         ###########################################################################
 
-        bullish_breakout = self._binary_state(
+        bullish_breakout = utils.binary_state(
             (price_above_cloud == 1.0) & (price_above_cloud.shift(1) == 0.0),
             price_above_cloud,
             price_above_cloud.shift(1),
@@ -2317,7 +2282,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 2. Bearish Kumo Breakout
         ###########################################################################
 
-        bearish_breakout = self._binary_state(
+        bearish_breakout = utils.binary_state(
             (price_below_cloud == 1.0) & (price_below_cloud.shift(1) == 0.0),
             price_below_cloud,
             price_below_cloud.shift(1),
@@ -2424,7 +2389,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 6. Bullish Breakout confirmed by TK structure
         ###########################################################################
 
-        bullish_tk_confirmed = self._binary_state(
+        bullish_tk_confirmed = utils.binary_state(
             (bullish_breakout == 1.0) & (tk_spread > 0.0) & (tk_spread_slope >= 0.0),
             bullish_breakout,
             tk_spread,
@@ -2444,7 +2409,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 7. Bearish Breakout confirmed by TK structure
         ###########################################################################
 
-        bearish_tk_confirmed = self._binary_state(
+        bearish_tk_confirmed = utils.binary_state(
             (bearish_breakout == 1.0) & (tk_spread < 0.0) & (tk_spread_slope <= 0.0),
             bearish_breakout,
             tk_spread,
@@ -2469,7 +2434,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 8. Bullish breakout confirmed by visible + leading cloud
         ###########################################################################
 
-        bullish_cloud_confirmed = self._binary_state(
+        bullish_cloud_confirmed = utils.binary_state(
             (bullish_breakout == 1.0)
             & (visible_cloud_bias > 0.0)
             & (leading_cloud_bias > 0.0),
@@ -2491,7 +2456,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 9. Bearish breakout confirmed by visible + leading cloud
         ###########################################################################
 
-        bearish_cloud_confirmed = self._binary_state(
+        bearish_cloud_confirmed = utils.binary_state(
             (bearish_breakout == 1.0)
             & (visible_cloud_bias < 0.0)
             & (leading_cloud_bias < 0.0),
@@ -2522,7 +2487,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Uses High for interaction and Close for rejection.
         ###########################################################################
 
-        upper_cloud_rejection = self._binary_state(
+        upper_cloud_rejection = utils.binary_state(
             (cache.high >= internal_cache.visible_cloud_top)
             & (close < internal_cache.visible_cloud_top),
             cache.high,
@@ -2545,7 +2510,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Candle penetrates/reaches lower boundary but closes above it.
         ###########################################################################
 
-        lower_cloud_rejection = self._binary_state(
+        lower_cloud_rejection = utils.binary_state(
             (cache.low <= internal_cache.visible_cloud_bottom)
             & (close > internal_cache.visible_cloud_bottom),
             cache.low,
@@ -2576,7 +2541,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             close.abs() + EPS
         )
 
-        upper_penetration = (cache.high - internal_cache.visible_cloud_top) / (close.abs() + EPS)
+        upper_penetration = (cache.high - internal_cache.visible_cloud_top) / close
 
         bullish_rejection_strength = lower_penetration.clip(
             lower=0.0
@@ -2896,7 +2861,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 2. Above Historical Price
         ###########################################################################
 
-        chikou_above_price = self._binary_state(
+        chikou_above_price = utils.binary_state(
             close > historical_close, close, historical_close
         )
 
@@ -2913,7 +2878,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 3. Below Historical Price
         ###########################################################################
 
-        chikou_below_price = self._binary_state(
+        chikou_below_price = utils.binary_state(
             close < historical_close, close, historical_close
         )
 
@@ -2937,7 +2902,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Stronger than merely being above historical Close.
         ###########################################################################
 
-        chikou_above_high = self._binary_state(
+        chikou_above_high = utils.binary_state(
             close > historical_high, close, historical_high
         )
 
@@ -2954,7 +2919,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 5. Below Historical Low
         ###########################################################################
 
-        chikou_below_low = self._binary_state(
+        chikou_below_low = utils.binary_state(
             close < historical_low, close, historical_low
         )
 
@@ -3033,7 +2998,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 8. Above Historical Cloud
         ###########################################################################
 
-        chikou_above_historical_cloud = self._binary_state(
+        chikou_above_historical_cloud = utils.binary_state(
             close > historical_cloud_top, close, historical_cloud_top
         )
 
@@ -3050,7 +3015,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 9. Below Historical Cloud
         ###########################################################################
 
-        chikou_below_historical_cloud = self._binary_state(
+        chikou_below_historical_cloud = utils.binary_state(
             close < historical_cloud_bottom, close, historical_cloud_bottom
         )
 
@@ -3067,7 +3032,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 10. Inside Historical Cloud
         ###########################################################################
 
-        chikou_inside_historical_cloud = self._binary_state(
+        chikou_inside_historical_cloud = utils.binary_state(
             (close >= historical_cloud_bottom) & (close <= historical_cloud_top),
             close,
             historical_cloud_bottom,
