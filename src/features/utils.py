@@ -113,7 +113,7 @@ def rolling_position(
         number of observations is unavailable.
     """
 
-    minimum_periods = window if min_periods is None else min_periods
+    minimum_periods = 3 if min_periods is None else min_periods
 
     rolling = series.rolling(
         window=window,
@@ -123,7 +123,7 @@ def rolling_position(
     low = rolling.min()
     high = rolling.max()
 
-    return (series - low) / (high - low + EPS)
+    return (series - low) / (high - low ).replace(0.0, np.nan)
 
 
 def rolling_percentile(
@@ -220,8 +220,12 @@ def rolling_slope(
         missing observations.
     """
 
-    if window < 2:
-        raise ValueError("Rolling slope window must be >= 2.")
+    if (
+        not isinstance(window, (int, np.integer))
+        or isinstance(window, (bool, np.bool_))
+        or window < 2
+    ):
+        raise ValueError("window must be an integer >= 2.")
 
     x = np.arange(
         window,
@@ -303,6 +307,13 @@ def rolling_r2(
         Returns NaN for incomplete windows, windows containing NaN,
         or windows with zero variance.
     """
+
+    if (
+        not isinstance(window, (int, np.integer))
+        or isinstance(window, (bool, np.bool_))
+        or window < 2
+    ):
+        raise ValueError("window must be an integer >= 2.")
 
     x = np.arange(window, dtype=np.float64)
 
@@ -568,12 +579,11 @@ def safe_ratio(
     """
     Calculate a numerically stabilized ratio between two series.
 
-    A small positive constant is added to the denominator to reduce
-    division-by-zero and numerical instability.
+    The division-by-zero is replaced with NaN to guarantee numerical instability.
 
     Formulation
     -------
-    Ratio = Numerator / (Denominator + EPS)
+    Ratio = Numerator / Denominator
 
     Example
     -------
@@ -582,7 +592,7 @@ def safe_ratio(
         denominator = [2, 4, 0]
 
     Output:
-        [5.0, 5.0, 3e13]
+        [5.0, 5.0, NaN]
 
     Parameters
     ----------
@@ -598,10 +608,7 @@ def safe_ratio(
         Element-wise stabilized ratio, preserving pandas index alignment.
     """
 
-    return numerator / (
-        denominator
-        + EPS
-    )
+    return numerator / denominator.replace(0.0, np.nan)
 
 
 def min_max_normalize(
@@ -649,7 +656,10 @@ def min_max_normalize(
         the original index.
     """
 
-    x = (value - minimum) / (maximum - minimum + EPS)
+    if maximum <= minimum:
+        raise ValueError("maximum must be greater than minimum.")
+
+    x = (value - minimum) / (maximum - minimum)
 
     return x.clip(0.0, 1.0)
 
@@ -748,6 +758,11 @@ def squash_signed(
         the input type through NumPy's ufunc behavior.
     """
 
+    if scale <= 0:
+        raise ValueError(
+            "scale must be > 0."
+        )
+
     return np.tanh(
         series * scale
     )
@@ -802,7 +817,7 @@ def inverse_score(
 
     Formulation
     -------
-    Score = clip(1 - Value / (Threshold + EPS), 0, 1)
+    Score = clip(1 - Value / Threshold, 0, 1)
 
     Example
     -------
@@ -827,7 +842,10 @@ def inverse_score(
         Inverse score clipped to [0, 1], preserving the original index.
     """
 
-    score = 1.0 - value / (threshold + EPS)
+    if threshold <= 0:
+        raise ValueError("threshold must be > 0.")
+
+    score = 1.0 - value / threshold
 
     return score.clip(0.0, 1.0)
 
@@ -845,7 +863,7 @@ def direct_score(
 
     Formulation
     -------
-    Score = clip(Value / (Threshold + EPS), 0, 1)
+    Score = clip(Value / Threshold, 0, 1)
 
     Example
     -------
@@ -870,7 +888,10 @@ def direct_score(
         Direct score clipped to [0, 1], preserving the original index.
     """
 
-    score = value / (threshold + EPS)
+    if threshold <= 0:
+        raise ValueError("threshold must be > 0.")
+
+    score = value / threshold
 
     return score.clip(0.0, 1.0)
 
@@ -1197,6 +1218,13 @@ def normalize_trend_series(
         observations are NaN.
     """
 
+    if (
+        not isinstance(window, (int, np.integer))
+        or isinstance(window, (bool, np.bool_))
+        or window < 2
+    ):
+        raise ValueError("window must be an integer >= 2.")
+
     scale = (
         series
         .abs()
@@ -1279,6 +1307,9 @@ class RollingRegressionResult:
     max_residual : pd.Series
         Maximum signed residual within each rolling window.
 
+    max_abs_residual : pd.Series
+        Maximum absolute residual within each rolling window.
+
     residual_std : pd.Series
         Population standard deviation of residuals within
         each rolling window.
@@ -1297,6 +1328,7 @@ class RollingRegressionResult:
     rmse: pd.Series
     prediction: pd.Series
     max_residual: pd.Series
+    max_abs_residual: pd.Series
     residual_std: pd.Series
 
 
@@ -1462,6 +1494,7 @@ def linear_regression(
     rmses = np.full(n, np.nan, dtype=np.float64)
     predictions = np.full(n, np.nan, dtype=np.float64)
     max_residuals = np.full(n, np.nan, dtype=np.float64)
+    max_abs_residuals = np.full(n, np.nan, dtype=np.float64)
     residual_stds = np.full(n, np.nan, dtype=np.float64)
 
     ###########################################################################
@@ -1477,14 +1510,15 @@ def linear_regression(
             rmse=pd.Series(rmses, index=series.index),
             prediction=pd.Series(predictions, index=series.index),
             max_residual=pd.Series(max_residuals, index=series.index),
+            max_abs_residual=pd.Series(max_abs_residuals, index=series.index),
             residual_std=pd.Series(residual_stds, index=series.index),
         )
 
     # Create sliding windows (view, no copy)
     windows = sliding_window_view(values, window_shape=window)
 
-    # Identify windows with any NaN
-    valid = ~np.isnan(windows).any(axis=1)
+    # Identify windows with any infinite and NaN
+    valid = np.isfinite(windows).all(axis=1)
 
     # Compute only for valid windows
     if np.any(valid):
@@ -1507,10 +1541,21 @@ def linear_regression(
         # R²
         ss_res_valid = np.sum(residual_valid ** 2, axis=1)
         ss_tot_valid = np.sum(y_centered_valid ** 2, axis=1)
-        varying = ss_tot_valid > 0
-        r2_valid = np.zeros_like(ss_tot_valid)
+
+        varying = ss_tot_valid > EPS
+
+        r2_valid = np.full_like(
+            ss_tot_valid,
+            np.nan,
+        )
+
         r2_valid[varying] = 1.0 - ss_res_valid[varying] / ss_tot_valid[varying]
-        r2_valid = np.clip(r2_valid, 0.0, 1.0)
+
+        r2_valid[varying] = np.clip(
+            r2_valid[varying],
+            0.0,
+            1.0,
+        )
 
         # RMSE
         rmse_valid = np.sqrt(ss_res_valid / window)
@@ -1520,6 +1565,12 @@ def linear_regression(
 
         # Max residual (using max, not absolute – matches original)
         max_residual_valid = np.max(residual_valid, axis=1)
+
+        # Max absolute residual
+        max_abs_residual_valid = np.max(
+            np.abs(residual_valid),
+            axis=1,
+        )
 
         # Residual standard deviation (population std)
         residual_std_valid = np.std(residual_valid, axis=1, ddof=0)
@@ -1536,6 +1587,7 @@ def linear_regression(
         rmses[indices[valid]] = rmse_valid
         predictions[indices[valid]] = prediction_valid
         max_residuals[indices[valid]] = max_residual_valid
+        max_abs_residuals[indices[valid]] = max_abs_residual_valid
         residual_stds[indices[valid]] = residual_std_valid
 
     ###########################################################################
@@ -1550,5 +1602,6 @@ def linear_regression(
         rmse=pd.Series(rmses, index=series.index),
         prediction=pd.Series(predictions, index=series.index),
         max_residual=pd.Series(max_residuals, index=series.index),
+        max_abs_residual = pd.Series(max_abs_residuals, index=series.index),
         residual_std=pd.Series(residual_stds, index=series.index),
     )
