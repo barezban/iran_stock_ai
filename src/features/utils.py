@@ -392,6 +392,85 @@ def binary_state(
     return condition.astype(np.float64).where(valid)
 
 
+def all_states(*states: pd.Series) -> pd.Series:
+    """
+    Combine multiple binary states into a single state, preserving missing values.
+
+    Formulation
+    -------
+    The output is 1.0 only when all input states are equal to 1.0, and 0.0
+    otherwise. If any input state is missing, the output is NaN.
+
+    Example
+    ----------
+    >>> a = pd.Series([1.0, 1.0, 0.0, np.nan])
+    >>> b = pd.Series([1.0, 0.0, 1.0, 1.0])
+    >>> all_states(a, b)
+    0    1.0
+    1    0.0
+    2    0.0
+    3    NaN
+    dtype: float64
+
+    Parameters
+    ----------
+    *states : pd.Series
+        Two or more binary state series to combine. Values equal to 1.0
+        represent True, while other non-missing values represent False.
+
+    Returns
+    -------
+    pd.Series
+        A float64 series containing 1.0 when all input states are True,
+        0.0 when at least one input state is False, and NaN when any
+        input state is missing.
+    """
+
+    matrix = pd.concat(states, axis=1)
+
+    return matrix.eq(1.0).all(axis=1).astype(np.float64).where(
+        matrix.notna().all(axis=1)
+    )
+
+def any_states(*states: pd.Series) -> pd.Series:
+    """
+    Combine multiple binary states into a single state, preserving missing values.
+
+    Formulation
+    -------
+    The output is 1.0 only when at least one input state is equal to 1.0, and 0.0
+    otherwise. If any input state is missing, the output is NaN.
+
+    Example
+    ----------
+    >>> a = pd.Series([1.0, 0.0, 0.0, np.nan])
+    >>> b = pd.Series([1.0, 0.0, 1.0, 1.0])
+    >>> all_states(a, b)
+    0    1.0
+    1    0.0
+    2    1.0
+    3    NaN
+    dtype: float64
+
+    Parameters
+    ----------
+    *states : pd.Series
+        Two or more binary state series to combine. Values equal to 1.0
+        represent True, while other non-missing values represent False.
+
+    Returns
+    -------
+    pd.Series
+        A float64 series containing 1.0 when at least one input state is True,
+        0.0 when all input states are False, and NaN when any
+        input state is missing.
+    """
+
+    matrix = pd.concat(states, axis=1)
+    return matrix.eq(1.0).any(axis=1).astype(np.float64).where(
+        matrix.notna().all(axis=1)
+    )
+
 def consecutive_true_count(
     condition: pd.Series,
 ) -> pd.Series:
@@ -613,8 +692,8 @@ def safe_ratio(
 
 def min_max_normalize(
     value: pd.Series,
-    minimum: float,
-    maximum: float,
+    minimum: float= 0.0,
+    maximum: float= 1.0,
 ) -> pd.Series:
     """
     Apply fixed-bound min-max normalization to a numerical series.

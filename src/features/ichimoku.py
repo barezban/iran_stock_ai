@@ -101,17 +101,11 @@ class IchimokuConfig:
     persistence_cap: int = 52
 
     # Smooth compression of normalized price/line distances.
-    distance_scale: float = 0.03
+    distance_scale: float = 0.3
 
-    ###############################################################################
-    # Cloud Feature Parameters
-    ###############################################################################
+    slope_scale: float = 0.02
 
-    cloud_distance_scale: float = 0.05
-
-    cloud_thickness_scale: float = 0.05
-
-    cloud_slope_scale: float = 0.005
+    acceleration_scale: float = 0.25
 
 
     def __post_init__(self) -> None:
@@ -168,9 +162,7 @@ class IchimokuConfig:
 
         for name in (
             "distance_scale",
-            "cloud_distance_scale",
-            "cloud_thickness_scale",
-            "cloud_slope_scale",
+            "slope_scale",
         ):
             object.__setattr__(
                 self,
@@ -278,50 +270,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
     # Public API
     ###############################################################################
 
-    @staticmethod
-    def _all_states(*states: pd.Series) -> pd.Series:
-        """Combine binary states without interpreting missing as ``False``."""
-        matrix = pd.concat(states, axis=1)
-        return matrix.eq(1.0).all(axis=1).astype(np.float64).where(
-            matrix.notna().all(axis=1)
-        )
-
-    @staticmethod
-    def _any_states(*states: pd.Series) -> pd.Series:
-        """Combine alternative events while retaining unknown observations."""
-        matrix = pd.concat(states, axis=1)
-        return matrix.eq(1.0).any(axis=1).astype(np.float64).where(
-            matrix.notna().all(axis=1)
-        )
-
-    @staticmethod
-    def _state_run_length(state: pd.Series) -> pd.Series:
-        """Count a binary state without manufacturing warm-up zeros."""
-        return utils.consecutive_true_count(state.eq(1.0)).astype(np.float64).where(
-            state.notna()
-        )
-
-    @staticmethod
-    def _cross_state(
-        left: pd.Series,
-        right: pd.Series,
-        *,
-        above: bool,
-    ) -> pd.Series:
-        """Return a causal crossing event with explicit warm-up missingness."""
-        event = (
-            utils.cross_above(left, right)
-            if above
-            else utils.cross_below(left, right)
-        )
-        valid = (
-            left.notna()
-            & right.notna()
-            & left.shift(1).notna()
-            & right.shift(1).notna()
-        )
-        return event.astype(np.float64).where(valid)
-
     def transform(
         self,
         df: pd.DataFrame,
@@ -347,27 +295,26 @@ class IchimokuFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         data = self._line_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._cloud_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._tk_signal_features(data, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._price_cloud_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._chikou_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._time_features(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
 
         data = self._intelligence_features(data)
 
-        data = self.finalize_frame(data, source_columns)
-        # ``dtype`` is the legacy direct-call contract, whose public column
-        # names predate family prefixes. Keep that narrow compatibility alias
-        # without changing the established default ICH_* feature set.
-        prefixed_tenkan = self._feature_column_name("TenkanDistance")
-        if self._config._legacy_unprefixed_output and prefixed_tenkan in data:
-            data["TenkanDistance"] = data[prefixed_tenkan]
-        return data
+        return self.finalize_frame(data, source_columns)
 
     ###############################################################################
     # Validation
@@ -681,19 +628,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         Feature groups
         --------------
-        Price relative to lines
-            TenkanDistance
-            KijunDistance
-
         Tenkan/Kijun geometry
             TKSpread
-            TKCenterDistance
-            TKRelativeWidth
-            PriceInsideTKZone
+            PriceRelativeToTKZone
 
         Directional state
-            PriceAboveTenkan
-            PriceAboveKijun
             TenkanAboveKijun
 
         Dynamics
@@ -720,57 +659,53 @@ class IchimokuFeatures(BaseFeatureGenerator):
         close = external_cache.close
         tenkan = internal_cache.tenkan
         kijun = internal_cache.kijun
-
+        
         ###########################################################################
-        # 1. Price -> Tenkan normalized distance
+        # 1. Price-Tenkan distance
         #
         # Positive:
-        #     Close above Tenkan
+        #     Price > Tenkan
         #
         # Negative:
-        #     Close below Tenkan
+        #     Price < Tenkan
         ###########################################################################
-
-        tenkan_distance_raw = utils.relative_difference(
-            close,
-            tenkan,
-            close,
-        )
-
-        tenkan_distance = utils.signed_tanh(
-            tenkan_distance_raw,
+        
+        price_tenkan_distance_raw = utils.relative_difference(close, tenkan, close)
+        
+        price_tenkan_distance = utils.signed_tanh(
+            price_tenkan_distance_raw,
             scale=self._config.distance_scale,
         )
-
+        
         self._add_feature(
             df=df,
             name="TenkanDistance",
-            values=tenkan_distance,
-            dtype=self._config.float_dtype,
+            values=price_tenkan_distance,
             normalized=True,
             valid_range=(-1.0, 1.0),
         )
 
         ###########################################################################
-        # 2. Price -> Kijun normalized distance
+        # 2. Price-Kijun distance
+        #
+        # Positive:
+        #     Price > Kijun
+        #
+        # Negative:
+        #     Price < Kijun
         ###########################################################################
 
-        kijun_distance_raw = utils.relative_difference(
-            close,
-            kijun,
-            close,
-        )
+        price_kijun_distance_raw = utils.relative_difference(close, kijun, close)
 
-        kijun_distance = utils.signed_tanh(
-            kijun_distance_raw,
+        price_kijun_distance = utils.signed_tanh(
+            price_kijun_distance_raw,
             scale=self._config.distance_scale,
         )
 
         self._add_feature(
             df=df,
             name="KijunDistance",
-            values=kijun_distance,
-            dtype=self._config.float_dtype,
+            values=price_kijun_distance,
             normalized=True,
             valid_range=(-1.0, 1.0),
         )
@@ -806,56 +741,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         ###########################################################################
-        # 4. Price relative to TK center
-        #
-        # TK center gives a useful equilibrium reference between the fast
-        # and slow Ichimoku lines.
-        ###########################################################################
-
-        tk_center = (tenkan + kijun) / 2.0
-
-        tk_center_distance_raw = utils.relative_difference(
-            close,
-            tk_center,
-            close,
-        )
-
-        tk_center_distance = utils.signed_tanh(
-            tk_center_distance_raw,
-            scale=self._config.distance_scale,
-        )
-
-        self._add_feature(
-            df=df,
-            name="TKCenterDistance",
-            values=tk_center_distance,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
-        )
-
-        ###########################################################################
-        # 5. Relative width of TK zone
-        #
-        # Unlike TKSpread this feature ignores direction and measures structural
-        # separation between the two lines.
-        #
-        # Range after tanh:
-        #     [0, 1)
-        ###########################################################################
-
-        tk_abs_spread = tk_spread.abs()
-
-        self._add_feature(
-            df=df,
-            name="TKAbsSpread",
-            values=tk_abs_spread,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
-        ###########################################################################
         # 6. Price inside Tenkan-Kijun zone
         #
         # This identifies cases where price is trapped between the two lines.
@@ -883,47 +768,25 @@ class IchimokuFeatures(BaseFeatureGenerator):
             skipna=False,
         )
 
-        price_inside_tk_zone = utils.binary_state(
-            (close >= tk_bottom) & (close <= tk_top), close, tk_bottom, tk_top
+        price_rel_to_tk_zone_raw = self._distance_to_interval( 
+            close,
+            tk_bottom,
+            tk_top,
+            close,
         )
 
-        self._add_feature(
-            df=df,
-            name="PriceInsideTKZone",
-            values=price_inside_tk_zone,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+        price_rel_to_tk_zone = utils.signed_tanh(
+            price_rel_to_tk_zone_raw,
+            scale=0.1,
         )
-
-        ###########################################################################
-        # 7. Price above Tenkan
-        ###########################################################################
-
-        price_above_tenkan = utils.binary_state(close > tenkan, close, tenkan)
-
+        
         self._add_feature(
             df=df,
-            name="PriceAboveTenkan",
-            values=price_above_tenkan,
+            name="PriceRelativeToTKZone",
+            values=price_rel_to_tk_zone,
             dtype=self._config.float_dtype,
             normalized=True,
-            valid_range=(0, 1),
-        )
-
-        ###########################################################################
-        # 8. Price above Kijun
-        ###########################################################################
-
-        price_above_kijun = utils.binary_state(close > kijun, close, kijun)
-
-        self._add_feature(
-            df=df,
-            name="PriceAboveKijun",
-            values=price_above_kijun,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
+            valid_range=(-1, 1),
         )
 
         ###########################################################################
@@ -957,7 +820,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         tenkan_slope = utils.signed_tanh(
             tenkan_slope_normalized,
-            scale=0.005,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -982,7 +845,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         kijun_slope = utils.signed_tanh(
             kijun_slope_normalized,
-            scale=0.005,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1017,7 +880,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         tk_spread_slope = utils.signed_tanh(
             tk_spread_slope_normalized,
-            scale=0.005,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1040,7 +903,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         tenkan_acceleration = utils.signed_tanh(
             tenkan_acceleration,
-            scale=0.25,
+            scale=self._config.acceleration_scale,
         )
 
         self._add_feature(
@@ -1060,7 +923,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         kijun_acceleration = utils.signed_tanh(
             kijun_acceleration,
-            scale=0.25,
+            scale=self._config.acceleration_scale,
         )
 
         self._add_feature(
@@ -1121,7 +984,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_thickness = utils.signed_tanh(
             visible_thickness_raw,
-            scale=self._config.cloud_thickness_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1150,7 +1013,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_bias = utils.signed_tanh(
             visible_bias_raw,
-            scale=self._config.cloud_thickness_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1174,7 +1037,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_mid_distance = utils.signed_tanh(
             visible_mid_distance_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1203,7 +1066,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_edge_distance = utils.signed_tanh(
             visible_edge_distance_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1232,15 +1095,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Values outside cloud continue beyond +/-0.5 before tanh compression.
         ###########################################################################
 
-        visible_half_width = internal_cache.visible_cloud_thickness / 2.0
-
-        visible_position_raw = (close - internal_cache.visible_cloud_mid) / (
-            visible_half_width.abs() + close.abs() * 1e-6 + EPS
-        )
+        visible_position_raw = (close - internal_cache.visible_cloud_mid) / internal_cache.visible_cloud_thickness.replace(0.0, np.nan)
 
         visible_position = utils.signed_tanh(
             visible_position_raw,
-            scale=2.0,
+            scale=5.0,
         )
 
         self._add_feature(
@@ -1250,65 +1109,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
             dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(-1.0, 1.0),
-        )
-
-        ###########################################################################
-        # 6. Price Above Visible Cloud
-        ###########################################################################
-
-        price_above_visible = utils.binary_state(
-            close > internal_cache.visible_cloud_top,
-            close,
-            internal_cache.visible_cloud_top,
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceAboveVisibleCloud",
-            values=price_above_visible,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        ###########################################################################
-        # 7. Price Below Visible Cloud
-        ###########################################################################
-
-        price_below_visible = utils.binary_state(
-            close < internal_cache.visible_cloud_bottom,
-            close,
-            internal_cache.visible_cloud_bottom,
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceBelowVisibleCloud",
-            values=price_below_visible,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
-        )
-
-        ###########################################################################
-        # 8. Price Inside Visible Cloud
-        ###########################################################################
-
-        price_inside_visible = utils.binary_state(
-            (close >= internal_cache.visible_cloud_bottom)
-            & (close <= internal_cache.visible_cloud_top),
-            close,
-            internal_cache.visible_cloud_bottom,
-            internal_cache.visible_cloud_top,
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceInsideVisibleCloud",
-            values=price_inside_visible,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
         )
 
         ###########################################################################
@@ -1324,7 +1124,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_mid_slope = utils.signed_tanh(
             visible_mid_slope_normalized,
-            scale=self._config.cloud_slope_scale,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1349,7 +1149,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_a_slope = utils.signed_tanh(
             visible_a_slope_normalized,
-            scale=self._config.cloud_slope_scale,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1374,7 +1174,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_b_slope = utils.signed_tanh(
             visible_b_slope_normalized,
-            scale=self._config.cloud_slope_scale,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1399,7 +1199,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         leading_thickness = utils.signed_tanh(
             leading_thickness_raw,
-            scale=self._config.cloud_thickness_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1427,7 +1227,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         leading_bias = utils.signed_tanh(
             leading_bias_raw,
-            scale=self._config.cloud_thickness_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1451,7 +1251,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         leading_mid_distance = utils.signed_tanh(
             leading_mid_distance_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1476,7 +1276,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         leading_mid_slope = utils.signed_tanh(
             leading_mid_slope_normalized,
-            scale=self._config.cloud_slope_scale,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1501,7 +1301,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         leading_a_slope = utils.signed_tanh(
             leading_a_slope_normalized,
-            scale=self._config.cloud_slope_scale,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1526,7 +1326,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         leading_b_slope = utils.signed_tanh(
             leading_b_slope_normalized,
-            scale=self._config.cloud_slope_scale,
+            scale=self._config.slope_scale,
         )
 
         self._add_feature(
@@ -1562,33 +1362,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Cloud Evolution
         ###########################################################################
 
-        ###########################################################################
-        # Retrieve generated cloud features through BaseFeatureGenerator.
-        ###########################################################################
-
-        cloud_features = self._get_features(
-            df,
-            [
-                "VisibleCloudThickness",
-                "VisibleCloudBias",
-                "VisibleCloudSlope",
-                "LeadingCloudThickness",
-                "LeadingCloudBias",
-                "LeadingCloudSlope",
-            ],
-        )
-
-        visible_thickness_feature = cloud_features[self._feature_column_name("VisibleCloudThickness")]
-
-        visible_bias_feature = cloud_features[self._feature_column_name("VisibleCloudBias")]
-
-        visible_slope_feature = cloud_features[self._feature_column_name("VisibleCloudSlope")]
-
-        leading_thickness_feature = cloud_features[self._feature_column_name("LeadingCloudThickness")]
-
-        leading_bias_feature = cloud_features[self._feature_column_name("LeadingCloudBias")]
-
-        leading_slope_feature = cloud_features[self._feature_column_name("LeadingCloudSlope")]
 
         ###########################################################################
         # 19. Cloud Bias Transition
@@ -1600,7 +1373,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     projected cloud is more bearish
         ###########################################################################
 
-        cloud_bias_transition = leading_bias_feature - visible_bias_feature
+        cloud_bias_transition = leading_bias - visible_bias
 
         cloud_bias_transition = utils.signed_tanh(
             cloud_bias_transition,
@@ -1626,7 +1399,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     future cloud becoming thinner
         ###########################################################################
 
-        thickness_transition = leading_thickness_feature - visible_thickness_feature
+        thickness_transition = leading_thickness - visible_thickness
 
         self._add_feature(
             df=df,
@@ -1646,7 +1419,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Captures projected trend direction relative to visible cloud direction.
         ###########################################################################
 
-        slope_transition = leading_slope_feature - visible_slope_feature
+        slope_transition = leading_mid_slope - visible_mid_slope
 
         slope_transition = utils.signed_tanh(
             slope_transition,
@@ -1677,7 +1450,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         cloud_projection_shift = utils.signed_tanh(
             cloud_projection_shift_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -1702,9 +1475,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     one of the clouds is exactly neutral
         ###########################################################################
 
-        cloud_regime_agreement = np.sign(visible_bias_feature) * np.sign(
-            leading_bias_feature
-        )
+        cloud_regime_agreement = np.sign(visible_bias) * np.sign(leading_bias)
 
         self._add_feature(
             df=df,
@@ -1724,38 +1495,30 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # current and historical data.
         ###########################################################################
 
-        leading_twist_bullish = self._cross_state(
+        leading_twist_bullish = utils.cross_above(
             internal_cache.leading_senkou_a,
             internal_cache.leading_senkou_b,
-            above=True,
         )
-
+        
         self._add_feature(
             df=df,
             name="LeadingCloudBullishTwist",
             values=leading_twist_bullish,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
         )
 
         ###########################################################################
         # 25. Bearish projected twist
         ###########################################################################
 
-        leading_twist_bearish = self._cross_state(
+        leading_twist_bearish = utils.cross_below(
             internal_cache.leading_senkou_a,
             internal_cache.leading_senkou_b,
-            above=False,
         )
-
+        
         self._add_feature(
             df=df,
             name="LeadingCloudBearishTwist",
             values=leading_twist_bearish,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0, 1),
         )
 
         return df
@@ -1807,45 +1570,27 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Retrieve previously generated features
         ###########################################################################
 
-        previous = self._get_features(
-            df,
-            [
-                "TKSpread",
-                "TKSpreadSlope",
-                "TenkanAboveKijun",
-                "VisibleCloudBias",
-                "PriceAboveVisibleCloud",
-                "PriceBelowVisibleCloud",
-                "PriceInsideVisibleCloud",
-                "VisibleCloudThickness",
-            ],
-        )
+        tk_spread = self._get_feature(df, "TKSpread")
 
-        tk_spread = previous[self._feature_column_name("TKSpread")]
+        tk_spread_slope = self._get_feature(df, "TKSpreadSlope")
 
-        tk_spread_slope = previous[self._feature_column_name("TKSpreadSlope")]
+        tenkan_above_kijun = self._get_feature(df, "TenkanAboveKijun")
 
-        tenkan_above_kijun = previous[self._feature_column_name("TenkanAboveKijun")]
+        visible_cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        visible_cloud_bias = previous[self._feature_column_name("VisibleCloudBias")]
+        price_above_cloud = (visible_cloud_edge_distance > 0)
 
-        price_above_cloud = previous[self._feature_column_name("PriceAboveVisibleCloud")]
+        price_below_cloud = (visible_cloud_edge_distance < 0)
 
-        price_below_cloud = previous[self._feature_column_name("PriceBelowVisibleCloud")]
+        price_inside_cloud = (visible_cloud_edge_distance == 0)
 
-        price_inside_cloud = previous[self._feature_column_name("PriceInsideVisibleCloud")]
-
-        visible_cloud_thickness = previous[self._feature_column_name("VisibleCloudThickness")]
+        visible_cloud_bias = self._get_feature(df, "VisibleCloudBias")
 
         ###########################################################################
         # 1. Bullish TK Cross Event
         ###########################################################################
 
-        bullish_cross = self._cross_state(
-            tenkan,
-            kijun,
-            above=True,
-        )
+        bullish_cross = utils.cross_above(tenkan, kijun)
 
         self._add_feature(
             df=df,
@@ -1860,11 +1605,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 2. Bearish TK Cross Event
         ###########################################################################
 
-        bearish_cross = self._cross_state(
-            tenkan,
-            kijun,
-            above=False,
-        )
+        bearish_cross = utils.cross_below(tenkan, kijun)
 
         self._add_feature(
             df=df,
@@ -1887,7 +1628,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     bearish separation
         ###########################################################################
 
-        tk_cross_strength = tk_spread.astype(np.float64)
+        tk_cross_strength = tk_spread * (bullish_cross + bearish_cross)
 
         self._add_feature(
             df=df,
@@ -1904,7 +1645,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Measures whether the TK relationship is strengthening or weakening.
         ###########################################################################
 
-        tk_cross_momentum = tk_spread_slope.astype(np.float64)
+        tk_cross_momentum = tk_spread_slope * (bullish_cross + bearish_cross)
 
         self._add_feature(
             df=df,
@@ -1919,7 +1660,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 5. Bullish Cross Above Cloud
         ###########################################################################
 
-        bullish_cross_above = self._all_states(bullish_cross, price_above_cloud)
+        bullish_cross_above = utils.all_states(bullish_cross, price_above_cloud)
 
         self._add_feature(
             df=df,
@@ -1934,7 +1675,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 6. Bullish Cross Inside Cloud
         ###########################################################################
 
-        bullish_cross_inside = self._all_states(bullish_cross, price_inside_cloud)
+        bullish_cross_inside = utils.all_states(bullish_cross, price_inside_cloud)
 
         self._add_feature(
             df=df,
@@ -1949,7 +1690,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 7. Bullish Cross Below Cloud
         ###########################################################################
 
-        bullish_cross_below = self._all_states(bullish_cross, price_below_cloud)
+        bullish_cross_below = utils.all_states(bullish_cross, price_below_cloud)
 
         self._add_feature(
             df=df,
@@ -1964,7 +1705,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 8. Bearish Cross Above Cloud
         ###########################################################################
 
-        bearish_cross_above = self._all_states(bearish_cross, price_above_cloud)
+        bearish_cross_above = utils.all_states(bearish_cross, price_above_cloud)
 
         self._add_feature(
             df=df,
@@ -1979,7 +1720,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 9. Bearish Cross Inside Cloud
         ###########################################################################
 
-        bearish_cross_inside = self._all_states(bearish_cross, price_inside_cloud)
+        bearish_cross_inside = utils.all_states(bearish_cross, price_inside_cloud)
 
         self._add_feature(
             df=df,
@@ -1994,7 +1735,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 10. Bearish Cross Below Cloud
         ###########################################################################
 
-        bearish_cross_below = self._all_states(bearish_cross, price_below_cloud)
+        bearish_cross_below = utils.all_states(bearish_cross, price_below_cloud)
 
         self._add_feature(
             df=df,
@@ -2052,15 +1793,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #  0 -> mixed / neutral
         ###########################################################################
 
-        price_cloud_direction = pd.Series(np.where(
-            price_above_cloud > 0,
-            1.0,
-            np.where(
-                price_below_cloud > 0,
-                -1.0,
-                0.0,
-            ),
-        ), index=df.index).where(price_above_cloud.notna() & price_below_cloud.notna())
+        price_cloud_direction = np.sign(visible_cloud_edge_distance.to_numpy(dtype=np.float64))
 
         tk_directional_agreement = tk_direction * price_cloud_direction
 
@@ -2098,9 +1831,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             ),
         )
 
-        bullish_cloud_score = (
-            visible_cloud_bias.clip(lower=0.0)
-        ) * visible_cloud_thickness
+        bullish_cloud_score = visible_cloud_bias.clip(lower=0.0)
 
         bullish_momentum_score = tk_spread_slope.clip(lower=0.0)
 
@@ -2140,9 +1871,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             ),
         )
 
-        bearish_cloud_score = (
-            -visible_cloud_bias.clip(upper=0.0)
-        ) * visible_cloud_thickness
+        bearish_cloud_score = -visible_cloud_bias.clip(upper=0.0)
 
         bearish_momentum_score = -tk_spread_slope.clip(upper=0.0)
 
@@ -2214,41 +1943,25 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Retrieve previously generated features
         ###########################################################################
 
-        features = self._get_features(
-            df,
-            [
-                "VisibleCloudEdgeDistance",
-                "VisibleCloudThickness",
-                "VisibleCloudBias",
-                "VisibleCloudSlope",
-                "PriceAboveVisibleCloud",
-                "PriceBelowVisibleCloud",
-                "TKSpread",
-                "TKSpreadSlope",
-                "LeadingCloudBias",
-                "CloudBiasTransition",
-            ],
-        )
+        cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        cloud_edge_distance = features[self._feature_column_name("VisibleCloudEdgeDistance")]
+        cloud_thickness = self._get_feature(df, "VisibleCloudThickness")
 
-        cloud_thickness = features[self._feature_column_name("VisibleCloudThickness")]
+        visible_cloud_bias = self._get_feature(df, "VisibleCloudBias")
 
-        visible_cloud_bias = features[self._feature_column_name("VisibleCloudBias")]
+        visible_cloud_slope = self._get_feature(df, "VisibleCloudSlope")
 
-        visible_cloud_slope = features[self._feature_column_name("VisibleCloudSlope")]
+        price_above_cloud = (cloud_edge_distance > 0)
 
-        price_above_cloud = features[self._feature_column_name("PriceAboveVisibleCloud")]
+        price_below_cloud = (cloud_edge_distance < 0)
 
-        price_below_cloud = features[self._feature_column_name("PriceBelowVisibleCloud")]
+        tk_spread = self._get_feature(df, "TKSpread")
 
-        tk_spread = features[self._feature_column_name("TKSpread")]
+        tk_spread_slope = self._get_feature(df, "TKSpreadSlope")
 
-        tk_spread_slope = features[self._feature_column_name("TKSpreadSlope")]
+        leading_cloud_bias = self._get_feature(df, "LeadingCloudBias")
 
-        leading_cloud_bias = features[self._feature_column_name("LeadingCloudBias")]
-
-        cloud_bias_transition = features[self._feature_column_name("CloudBiasTransition")]
+        cloud_bias_transition = self._get_feature(df, "CloudBiasTransition")
 
         ###########################################################################
         # PART A
@@ -2317,7 +2030,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     price inside cloud
         ###########################################################################
 
-        kumo_breakout_strength = cloud_edge_distance.astype(np.float64)
+        kumo_breakout_strength = cloud_edge_distance * (bullish_breakout + bearish_breakout)
 
         self._add_feature(
             df=df,
@@ -2340,7 +2053,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     becoming more bearish
         ###########################################################################
 
-        kumo_breakout_velocity_raw = cloud_edge_distance - cloud_edge_distance.shift(1)
+        kumo_breakout_velocity_raw = cloud_edge_distance.diff() * (bullish_breakout + bearish_breakout)
 
         kumo_breakout_velocity = utils.signed_tanh(
             kumo_breakout_velocity_raw,
@@ -2364,7 +2077,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         distance_expansion_raw = (
             cloud_edge_distance.abs() - cloud_edge_distance.shift(1).abs()
-        )
+        ) * (bullish_breakout + bearish_breakout)
 
         distance_expansion = utils.signed_tanh(
             distance_expansion_raw,
@@ -2537,25 +2250,23 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     bearish upper-edge rejection
         ###########################################################################
 
-        lower_penetration = (internal_cache.visible_cloud_bottom - cache.low) / (
-            close.abs() + EPS
-        )
+        lower_penetration = (internal_cache.visible_cloud_bottom - cache.low) / close
 
         upper_penetration = (cache.high - internal_cache.visible_cloud_top) / close
 
         bullish_rejection_strength = lower_penetration.clip(
             lower=0.0
-        ) * lower_cloud_rejection.astype(np.float64)
+        ) * lower_cloud_rejection
 
         bearish_rejection_strength = upper_penetration.clip(
             lower=0.0
-        ) * upper_cloud_rejection.astype(np.float64)
+        ) * upper_cloud_rejection
 
         rejection_strength_raw = bullish_rejection_strength - bearish_rejection_strength
 
         cloud_rejection_strength = utils.signed_tanh(
             rejection_strength_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -2796,26 +2507,17 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Retrieve previously generated features
         ###########################################################################
 
-        previous = self._get_features(
-            df,
-            [
-                "TKSpread",
-                "VisibleCloudBias",
-                "LeadingCloudBias",
-                "PriceAboveVisibleCloud",
-                "PriceBelowVisibleCloud",
-            ],
-        )
+        tk_spread = self._get_feature(df, "TKSpread")
 
-        tk_spread = previous[self._feature_column_name("TKSpread")]
+        visible_cloud_bias = self._get_feature(df, "VisibleCloudBias")
 
-        visible_cloud_bias = previous[self._feature_column_name("VisibleCloudBias")]
+        leading_cloud_bias = self._get_feature(df, "LeadingCloudBias")
+        
+        cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        leading_cloud_bias = previous[self._feature_column_name("LeadingCloudBias")]
+        price_above_cloud = (cloud_edge_distance > 0)
 
-        price_above_cloud = previous[self._feature_column_name("PriceAboveVisibleCloud")]
-
-        price_below_cloud = previous[self._feature_column_name("PriceBelowVisibleCloud")]
+        price_below_cloud = (cloud_edge_distance < 0)
 
         ###########################################################################
         # PART A
@@ -2845,7 +2547,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         chikou_price_distance = utils.signed_tanh(
             chikou_price_distance_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale * 2.0,
         )
 
         self._add_feature(
@@ -2952,7 +2654,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         range_position = utils.signed_tanh(
             range_position_raw,
-            scale=2.0,
+            scale=6.0,
         )
 
         self._add_feature(
@@ -2982,7 +2684,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         historical_cloud_distance = utils.signed_tanh(
             historical_cloud_distance_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale,
         )
 
         self._add_feature(
@@ -3060,7 +2762,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         historical_cloud_mid_distance = utils.signed_tanh(
             historical_cloud_mid_distance_raw,
-            scale=self._config.cloud_distance_scale,
+            scale=self._config.distance_scale * 2.0,
         )
 
         self._add_feature(
@@ -3087,7 +2789,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # - above historical cloud
         ###########################################################################
 
-        bullish_confirmation = self._all_states(
+        bullish_confirmation = utils.all_states(
             chikou_above_price, chikou_above_high, chikou_above_historical_cloud
         )
 
@@ -3104,7 +2806,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 13. Bearish Chikou Confirmation
         ###########################################################################
 
-        bearish_confirmation = self._all_states(
+        bearish_confirmation = utils.all_states(
             chikou_below_price, chikou_below_low, chikou_below_historical_cloud
         )
 
@@ -3130,12 +2832,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     Chikou approximately neutral
         ###########################################################################
 
-        chikou_direction = np.sign(
-            self._get_feature(
-                df,
-                "ChikouPriceDistance",
-            ).to_numpy(dtype=np.float64)
-        )
+        chikou_direction = np.sign(chikou_price_distance.to_numpy(dtype=np.float64))
 
         tk_direction = np.sign(tk_spread.to_numpy(dtype=np.float64))
 
@@ -3193,17 +2890,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     negative bearish
         ###########################################################################
 
-        chikou_price_feature = self._get_feature(
-            df,
-            "ChikouPriceDistance",
-        )
-
-        chikou_cloud_feature = self._get_feature(
-            df,
-            "ChikouHistoricalCloudDistance",
-        )
-
-        chikou_clearance = (chikou_price_feature + chikou_cloud_feature) / 2.0
+        chikou_clearance = (chikou_price_distance + historical_cloud_distance) / 2.0
 
         self._add_feature(
             df=df,
@@ -3237,22 +2924,12 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # - leading cloud
         ###########################################################################
 
-        chikou_price_component = self._get_feature(
-            df,
-            "ChikouPriceDistance",
-        )
-
-        chikou_cloud_component = self._get_feature(
-            df,
-            "ChikouHistoricalCloudDistance",
-        )
-
         confirmation_strength_raw = (
-            0.30 * chikou_price_component
-            + 0.25 * chikou_cloud_component
-            + 0.15 * tk_spread
-            + 0.15 * visible_cloud_bias
-            + 0.15 * leading_cloud_bias
+            0.15 * chikou_price_distance
+            + 0.15 * historical_cloud_distance
+            + 0.25 * tk_spread
+            + 0.25 * visible_cloud_bias
+            + 0.20 * leading_cloud_bias
         )
 
         confirmation_strength = confirmation_strength_raw.clip(
@@ -3377,67 +3054,39 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Retrieve previously generated event/state features
         ###########################################################################
 
-        features = self._get_features(
-            df,
-            [
-                # TK state/events
-                "TKBullishCross",
-                "TKBearishCross",
-                "TenkanAboveKijun",
-                # Cloud state/events
-                "PriceAboveVisibleCloud",
-                "PriceBelowVisibleCloud",
-                "PriceInsideVisibleCloud",
-                "KumoBullishBreakout",
-                "KumoBearishBreakout",
-                "LeadingCloudBullishTwist",
-                "LeadingCloudBearishTwist",
-                # Chikou confirmation
-                "ChikouBullishConfirmation",
-                "ChikouBearishConfirmation",
-                # Continuous structural information
-                "TKSpread",
-                "VisibleCloudBias",
-                "LeadingCloudBias",
-                "ChikouConfirmationStrength",
-            ],
-        )
+        tk_bullish_cross = self._get_feature(df, "TKBullishCross")
 
-        ###########################################################################
-        # Extract
-        ###########################################################################
+        tk_bearish_cross = self._get_feature(df, "TKBearishCross")
 
-        tk_bullish_cross = features[self._feature_column_name("TKBullishCross")]
+        tenkan_above_kijun = self._get_feature(df, "TenkanAboveKijun")
 
-        tk_bearish_cross = features[self._feature_column_name("TKBearishCross")]
+        cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        tenkan_above_kijun = features[self._feature_column_name("TenkanAboveKijun")]
+        price_above_cloud = (cloud_edge_distance > 0)
 
-        price_above_cloud = features[self._feature_column_name("PriceAboveVisibleCloud")]
+        price_below_cloud = (cloud_edge_distance < 0)
 
-        price_below_cloud = features[self._feature_column_name("PriceBelowVisibleCloud")]
+        price_inside_cloud = (cloud_edge_distance == 0)
 
-        price_inside_cloud = features[self._feature_column_name("PriceInsideVisibleCloud")]
+        bullish_kumo_breakout = self._get_feature(df, "KumoBullishBreakout")
 
-        bullish_kumo_breakout = features[self._feature_column_name("KumoBullishBreakout")]
+        bearish_kumo_breakout = self._get_feature(df, "KumoBearishBreakout")
 
-        bearish_kumo_breakout = features[self._feature_column_name("KumoBearishBreakout")]
+        bullish_cloud_twist = self._get_feature(df, "LeadingCloudBullishTwist")
 
-        bullish_cloud_twist = features[self._feature_column_name("LeadingCloudBullishTwist")]
+        bearish_cloud_twist = self._get_feature(df, "LeadingCloudBearishTwist")
 
-        bearish_cloud_twist = features[self._feature_column_name("LeadingCloudBearishTwist")]
+        bullish_chikou = self._get_feature(df, "ChikouBullishConfirmation")
 
-        bullish_chikou = features[self._feature_column_name("ChikouBullishConfirmation")]
+        bearish_chikou = self._get_feature(df, "ChikouBearishConfirmation")
 
-        bearish_chikou = features[self._feature_column_name("ChikouBearishConfirmation")]
+        tk_spread = self._get_feature(df, "TKSpread")
 
-        tk_spread = features[self._feature_column_name("TKSpread")]
+        visible_cloud_bias = self._get_feature(df, "VisibleCloudBias")
 
-        visible_cloud_bias = features[self._feature_column_name("VisibleCloudBias")]
+        leading_cloud_bias = self._get_feature(df, "LeadingCloudBias")
 
-        leading_cloud_bias = features[self._feature_column_name("LeadingCloudBias")]
-
-        chikou_strength = features[self._feature_column_name("ChikouConfirmationStrength")]
+        chikou_strength = self._get_feature(df, "ChikouConfirmationStrength")
 
         ###########################################################################
         # PART A
@@ -3474,7 +3123,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 3. Bars Since Either TK Cross
         ###########################################################################
 
-        any_tk_cross = self._any_states(tk_bullish_cross, tk_bearish_cross)
+        any_tk_cross = utils.any_states(tk_bullish_cross, tk_bearish_cross)
 
         bars_since_tk_cross = utils.bars_since_event(any_tk_cross)
 
@@ -3520,7 +3169,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 6. Bars Since Any Kumo Breakout
         ###########################################################################
 
-        any_kumo_breakout = self._any_states(
+        any_kumo_breakout = utils.any_states(
             bullish_kumo_breakout, bearish_kumo_breakout
         )
 
@@ -3568,7 +3217,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 9. Bars Since Any Cloud Twist
         ###########################################################################
 
-        any_cloud_twist = self._any_states(
+        any_cloud_twist = utils.any_states(
             bullish_cloud_twist, bearish_cloud_twist
         )
 
@@ -3590,7 +3239,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 10. Consecutive Bars Above Visible Cloud
         ###########################################################################
 
-        bars_above_cloud = self._state_run_length(price_above_cloud)
+        bars_above_cloud = utils.consecutive_true_count(price_above_cloud)
 
         self._add_feature(
             df=df,
@@ -3603,7 +3252,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 11. Consecutive Bars Below Visible Cloud
         ###########################################################################
 
-        bars_below_cloud = self._state_run_length(price_below_cloud)
+        bars_below_cloud = utils.consecutive_true_count(price_below_cloud)
 
         self._add_feature(
             df=df,
@@ -3616,7 +3265,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 12. Consecutive Bars Inside Visible Cloud
         ###########################################################################
 
-        bars_inside_cloud = self._state_run_length(price_inside_cloud)
+        bars_inside_cloud = utils.consecutive_true_count(price_inside_cloud)
 
         self._add_feature(
             df=df,
@@ -3634,7 +3283,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 13. Consecutive Bullish TK Bars
         ###########################################################################
 
-        bars_tk_bullish = self._state_run_length(tenkan_above_kijun)
+        bars_tk_bullish = utils.consecutive_true_count(tenkan_above_kijun)
 
         self._add_feature(
             df=df,
@@ -3648,7 +3297,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         tk_bearish = (1.0 - tenkan_above_kijun).where(tenkan_above_kijun.notna())
-        bars_tk_bearish = self._state_run_length(tk_bearish)
+        bars_tk_bearish = utils.consecutive_true_count(tk_bearish)
 
         self._add_feature(
             df=df,
@@ -3666,7 +3315,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 15. Consecutive Bullish Chikou Confirmation
         ###########################################################################
 
-        bars_bullish_chikou = self._state_run_length(bullish_chikou)
+        bars_bullish_chikou = utils.consecutive_true_count(bullish_chikou)
 
         self._add_feature(
             df=df,
@@ -3679,7 +3328,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 16. Consecutive Bearish Chikou Confirmation
         ###########################################################################
 
-        bars_bearish_chikou = self._state_run_length(bearish_chikou)
+        bars_bearish_chikou = utils.consecutive_true_count(bearish_chikou)
 
         self._add_feature(
             df=df,
@@ -3927,7 +3576,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             bullish_cloud_persistence + tk_bullish_maturity + chikou_bullish_maturity
         ) / 3.0
 
-        bullish_trend_maturity = bullish_structure_strength * bullish_persistence
+        bullish_trend_maturity = 3.0 * bullish_structure_strength * bullish_persistence
 
         self._add_feature(
             df=df,
@@ -3956,7 +3605,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             bearish_cloud_persistence + tk_bearish_maturity + chikou_bearish_maturity
         ) / 3.0
 
-        bearish_trend_maturity = bearish_structure_strength * bearish_persistence
+        bearish_trend_maturity = 3.0 * bearish_structure_strength * bearish_persistence
 
         self._add_feature(
             df=df,
@@ -4161,7 +3810,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # Unlike DirectionalConsensus, this also incorporates magnitude.
         ###########################################################################
 
-        trend_consensus_strength = (
+        trend_consensus_strength = 2.0 * (
             f("TKSpread")
             +
             f("VisibleCloudBias")
@@ -4334,7 +3983,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             .clip(lower=0.0)
         )
 
-        bullish_breakout_readiness = (
+        bullish_breakout_readiness = 2.0 * (
             0.20 * bullish_position
             +
             0.20 * bullish_tk
@@ -4394,7 +4043,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             .clip(upper=0.0)
         )
 
-        bearish_breakout_readiness = (
+        bearish_breakout_readiness = 2.0 * (
             0.20 * bearish_position
             +
             0.20 * bearish_tk
@@ -4455,7 +4104,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             .clip(upper=0.0)
         )
 
-        bullish_exhaustion = (
+        bullish_exhaustion = 10.0 * (
             bullish_maturity
             *
             (
@@ -4502,7 +4151,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             .clip(lower=0.0)
         )
 
-        bearish_exhaustion = (
+        bearish_exhaustion = 10. * (
             bearish_maturity
             *
             (
@@ -4555,7 +4204,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             f("CloudTwistRecency")
         ) / 3.0
 
-        bullish_opportunity = (
+        bullish_opportunity = 4. * (
             bullish_structure
             *
             trend_confidence
@@ -4595,7 +4244,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         bearish_recency = bullish_recency
 
-        bearish_opportunity = (
+        bearish_opportunity = 4. * (
             bearish_structure
             *
             trend_confidence
@@ -4695,7 +4344,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # - trend confidence is low
         ###########################################################################
 
-        neutral_regime = (
+        neutral_regime = 5. * (
             f("CloudConsolidationPersistence")
             *
             (
@@ -4736,7 +4385,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # +1 -> strong bullish
         ###########################################################################
 
-        ichimoku_trend_strength = (
+        ichimoku_trend_strength = 1.5 * (
             trend_consensus_strength
             *
             trend_confidence
