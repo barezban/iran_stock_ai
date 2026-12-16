@@ -105,7 +105,7 @@ class IchimokuConfig:
 
     slope_scale: float = 0.02
 
-    acceleration_scale: float = 0.25
+    acceleration_scale: float = 20.0
 
 
     def __post_init__(self) -> None:
@@ -303,16 +303,16 @@ class IchimokuFeatures(BaseFeatureGenerator):
         data = self._tk_signal_features(data, internal_cache)
         data = self.flush_feature_batch(data, continue_batch=True)
 
-        data = self._price_cloud_features(data, external_cache, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-
-        data = self._chikou_features(data, external_cache, internal_cache)
-        data = self.flush_feature_batch(data, continue_batch=True)
-
-        data = self._time_features(data)
-        data = self.flush_feature_batch(data, continue_batch=True)
-
-        data = self._intelligence_features(data)
+        # data = self._price_cloud_features(data, external_cache, internal_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._chikou_features(data, external_cache, internal_cache)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._time_features(data)
+        # data = self.flush_feature_batch(data, continue_batch=True)
+        #
+        # data = self._intelligence_features(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -899,7 +899,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # rather than directly referencing the prefixed DataFrame column.
         ###########################################################################
 
-        tenkan_acceleration = tenkan_slope.diff()
+        tenkan_acceleration = tenkan_slope_raw.diff()
 
         tenkan_acceleration = utils.signed_tanh(
             tenkan_acceleration,
@@ -919,7 +919,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         # 14. Kijun acceleration
         ###########################################################################
 
-        kijun_acceleration = kijun_slope.diff()
+        kijun_acceleration = kijun_slope_raw.diff()
 
         kijun_acceleration = utils.signed_tanh(
             kijun_acceleration,
@@ -1614,29 +1614,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
             dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0, 1),
-        )
-
-        ###########################################################################
-        # 3. TK Cross Strength
-        #
-        # Uses the already-normalized TKSpread.
-        #
-        # Positive:
-        #     bullish separation
-        #
-        # Negative:
-        #     bearish separation
-        ###########################################################################
-
-        tk_cross_strength = tk_spread * (bullish_cross + bearish_cross)
-
-        self._add_feature(
-            df=df,
-            name="TKCrossStrength",
-            values=tk_cross_strength,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
         )
 
         ###########################################################################
@@ -3704,7 +3681,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
                 # -----------------------------------------------------------------
                 "TKCloudAgreement",
                 "TKDirectionalAgreement",
-                "TKCrossStrength",
                 "TKCrossMomentum",
 
                 # -----------------------------------------------------------------
