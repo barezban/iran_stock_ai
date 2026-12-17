@@ -304,16 +304,16 @@ class IchimokuFeatures(BaseFeatureGenerator):
         data = self._tk_signal_features(data, internal_cache)
         data = self.flush_feature_batch(data, continue_batch=True)
 
-        # data = self._price_cloud_features(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._chikou_features(data, external_cache, internal_cache)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._time_features(data)
-        # data = self.flush_feature_batch(data, continue_batch=True)
-        #
-        # data = self._intelligence_features(data)
+        data = self._price_cloud_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._chikou_features(data, external_cache, internal_cache)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._time_features(data)
+        data = self.flush_feature_batch(data, continue_batch=True)
+
+        data = self._intelligence_features(data)
 
         return self.finalize_frame(data, source_columns)
 
@@ -907,40 +907,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         ###########################################################################
-        # 12. TK mid point slope
-        #
-        # Detects whether Tenkan-Kijun midline is ascending or descending.
-        #
-        # Positive:
-        #     TK midline is ascending.
-        #
-        # Negative:
-        #     TK midline is descending.
-        ###########################################################################
-
-        tenkan_kijun_mid_slope_raw = utils.rolling_slope(
-            tenkan_kijun_mid,
-            window=self._config.slope_window,
-        )
-
-        tenkan_kijun_mid_slope_normalized = tenkan_kijun_mid_slope_raw / close
-
-        tenkan_kijun_mid_slope = utils.signed_tanh(
-            tenkan_kijun_mid_slope_normalized,
-            scale=self._config.slope_scale,
-        )
-
-        self._add_feature(
-            df=df,
-            name="TenkanKijunMidSlope",
-            values=tenkan_kijun_mid_slope,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
-        )
-
-
-        ###########################################################################
         # 13. Tenkan acceleration
         #
         # We intentionally retrieve TenkanSlope through BaseFeatureGenerator,
@@ -1097,53 +1063,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
             valid_range=(-1.0, 1.0),
         )
 
-        price_above_cloud = utils.binary_state(
-            close > internal_cache.visible_cloud_top,
-            close,
-            internal_cache.visible_cloud_top
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceAboveVisible",
-            values=price_above_cloud,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
-        price_below_cloud = utils.binary_state(
-            close < internal_cache.visible_cloud_bottom,
-            close,
-            internal_cache.visible_cloud_bottom
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceBelowVisibleCloud",
-            values=price_below_cloud,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
-        price_inside_cloud = utils.all_states(
-            (close < internal_cache.visible_cloud_top),
-            (close > internal_cache.visible_cloud_bottom),
-            close,
-            internal_cache.visible_cloud_top,
-            internal_cache.visible_cloud_bottom,
-        )
-
-        self._add_feature(
-            df=df,
-            name="PriceInsideVisibleCloud",
-            values=price_inside_cloud,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(0.0, 1.0),
-        )
-
         ###########################################################################
         # 3. Tenkan Kijun midpoint relative to visible cloud midpoint
         ###########################################################################
@@ -1196,6 +1115,48 @@ class IchimokuFeatures(BaseFeatureGenerator):
             normalized=True,
             valid_range=(-1.0, 1.0),
         )
+
+        price_above_cloud = utils.binary_state(
+            close > internal_cache.visible_cloud_top,
+            close,
+            internal_cache.visible_cloud_top
+        )
+
+        self._add_feature(
+            df=df,
+            name="PriceAboveVisibleCloud",
+            values=price_above_cloud,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        price_below_cloud = utils.binary_state(
+            close < internal_cache.visible_cloud_bottom,
+            close,
+            internal_cache.visible_cloud_bottom
+        )
+
+        self._add_feature(
+            df=df,
+            name="PriceBelowVisibleCloud",
+            values=price_below_cloud,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        price_inside_cloud = (visible_edge_distance_raw == 0)
+
+        self._add_feature(
+            df=df,
+            name="PriceInsideVisibleCloud",
+            values=price_inside_cloud,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
 
         ###########################################################################
         # 5. Continuous Price Position within/around Cloud
@@ -2126,7 +2087,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     becoming more bearish
         ###########################################################################
 
-        kumo_breakout_velocity_raw = cloud_edge_distance.diff() * (bullish_breakout + bearish_breakout)
+        kumo_breakout_velocity_raw = cloud_edge_distance.diff()
 
         kumo_breakout_velocity = utils.signed_tanh(
             kumo_breakout_velocity_raw,
@@ -2150,7 +2111,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         distance_expansion_raw = (
             cloud_edge_distance.abs() - cloud_edge_distance.shift(1).abs()
-        ) * (bullish_breakout + bearish_breakout)
+        )
 
         distance_expansion = utils.signed_tanh(
             distance_expansion_raw,
