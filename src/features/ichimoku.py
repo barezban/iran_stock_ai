@@ -183,6 +183,7 @@ class IchimokuCache:
 
     tenkan: pd.Series
     kijun: pd.Series
+    tenkan_kijun_mid: pd.Series
 
     # ------------------------------------------------------------------
     # Cloud visible at t
@@ -371,6 +372,17 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         ###########################################################################
+        # 3. Tenkan-Kijun midpoint
+        #
+        # Base Line:
+        #
+        #   (Tenkan  +  Kijun) / 2
+        #
+        ###########################################################################
+
+        tenkan_kijun_mid = (tenkan + kijun).div(2.0)
+
+        ###########################################################################
         # 3. Leading Senkou Span A
         #
         # Calculated at candle t using only information known at candle t.
@@ -530,6 +542,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         return IchimokuCache(
             tenkan=tenkan,
             kijun=kijun,
+            tenkan_kijun_mid = tenkan_kijun_mid,
 
             visible_senkou_a=visible_senkou_a,
             visible_senkou_b=visible_senkou_b,
@@ -659,6 +672,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         close = external_cache.close
         tenkan = internal_cache.tenkan
         kijun = internal_cache.kijun
+        tenkan_kijun_mid = internal_cache.tenkan_kijun_mid
         
         ###########################################################################
         # 1. Price-Tenkan distance
@@ -893,6 +907,40 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         ###########################################################################
+        # 12. TK mid point slope
+        #
+        # Detects whether Tenkan-Kijun midline is ascending or descending.
+        #
+        # Positive:
+        #     TK midline is ascending.
+        #
+        # Negative:
+        #     TK midline is descending.
+        ###########################################################################
+
+        tenkan_kijun_mid_slope_raw = utils.rolling_slope(
+            tenkan_kijun_mid,
+            window=self._config.slope_window,
+        )
+
+        tenkan_kijun_mid_slope_normalized = tenkan_kijun_mid_slope_raw / close
+
+        tenkan_kijun_mid_slope = utils.signed_tanh(
+            tenkan_kijun_mid_slope_normalized,
+            scale=self._config.slope_scale,
+        )
+
+        self._add_feature(
+            df=df,
+            name="TenkanKijunMidSlope",
+            values=tenkan_kijun_mid_slope,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(-1.0, 1.0),
+        )
+
+
+        ###########################################################################
         # 13. Tenkan acceleration
         #
         # We intentionally retrieve TenkanSlope through BaseFeatureGenerator,
@@ -1044,6 +1092,77 @@ class IchimokuFeatures(BaseFeatureGenerator):
             df=df,
             name="VisibleCloudMidDistance",
             values=visible_mid_distance,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(-1.0, 1.0),
+        )
+
+        price_above_cloud = utils.binary_state(
+            close > internal_cache.visible_cloud_top,
+            close,
+            internal_cache.visible_cloud_top
+        )
+
+        self._add_feature(
+            df=df,
+            name="PriceAboveVisible",
+            values=price_above_cloud,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        price_below_cloud = utils.binary_state(
+            close < internal_cache.visible_cloud_bottom,
+            close,
+            internal_cache.visible_cloud_bottom
+        )
+
+        self._add_feature(
+            df=df,
+            name="PriceBelowVisibleCloud",
+            values=price_below_cloud,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        price_inside_cloud = utils.all_states(
+            (close < internal_cache.visible_cloud_top),
+            (close > internal_cache.visible_cloud_bottom),
+            close,
+            internal_cache.visible_cloud_top,
+            internal_cache.visible_cloud_bottom,
+        )
+
+        self._add_feature(
+            df=df,
+            name="PriceInsideVisibleCloud",
+            values=price_inside_cloud,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        ###########################################################################
+        # 3. Tenkan Kijun midpoint relative to visible cloud midpoint
+        ###########################################################################
+
+        tenkan_kijun_visible_mid_distance_raw = utils.relative_difference(
+            internal_cache.tenkan_kijun_mid,
+            internal_cache.visible_cloud_mid,
+            close,
+        )
+
+        tenkan_kijun_visible_mid_distance = utils.signed_tanh(
+            tenkan_kijun_visible_mid_distance_raw,
+            scale=self._config.distance_scale,
+        )
+
+        self._add_feature(
+            df=df,
+            name="TenkanKijunVisibleCloudMidDistance",
+            values=tenkan_kijun_visible_mid_distance,
             dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(-1.0, 1.0),
@@ -1542,10 +1661,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
             TKBullishCross
             TKBearishCross
 
-        Cross strength
-            TKCrossStrength
-            TKCrossMomentum
-
         Cross location
             TKBullishCrossAboveCloud
             TKBullishCrossInsideCloud
@@ -1578,11 +1693,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        price_above_cloud = (visible_cloud_edge_distance > 0)
+        price_above_cloud = self._get_feature(df, "PriceAboveVisibleCloud")
 
-        price_below_cloud = (visible_cloud_edge_distance < 0)
+        price_below_cloud = self._get_feature(df, "PriceBelowVisibleCloud")
 
-        price_inside_cloud = (visible_cloud_edge_distance == 0)
+        price_inside_cloud = self._get_feature(df, "PriceInsideVisibleCloud")
 
         visible_cloud_bias = self._get_feature(df, "VisibleCloudBias")
 
@@ -1623,15 +1738,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         tk_cross_momentum = tk_spread_slope * (bullish_cross + bearish_cross)
-
-        self._add_feature(
-            df=df,
-            name="TKCrossMomentum",
-            values=tk_cross_momentum,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
-        )
 
         ###########################################################################
         # 5. Bullish Cross Above Cloud
@@ -1895,7 +2001,6 @@ class IchimokuFeatures(BaseFeatureGenerator):
             KumoBearishBreakout
 
         Breakout geometry
-            KumoBreakoutStrength
             KumoBreakoutVelocity
 
         Confirmation
@@ -1928,9 +2033,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         visible_cloud_slope = self._get_feature(df, "VisibleCloudSlope")
 
-        price_above_cloud = (cloud_edge_distance > 0)
+        price_above_cloud = self._get_feature(df, "PriceAboveVisibleCloud")
 
-        price_below_cloud = (cloud_edge_distance < 0)
+        price_below_cloud = self._get_feature(df, "PriceBelowVisibleCloud")
 
         tk_spread = self._get_feature(df, "TKSpread")
 
@@ -2007,16 +2112,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         #     price inside cloud
         ###########################################################################
 
-        kumo_breakout_strength = cloud_edge_distance * (bullish_breakout + bearish_breakout)
 
-        self._add_feature(
-            df=df,
-            name="KumoBreakoutStrength",
-            values=kumo_breakout_strength,
-            dtype=self._config.float_dtype,
-            normalized=True,
-            valid_range=(-1.0, 1.0),
-        )
 
         ###########################################################################
         # 4. Kumo Breakout Velocity
@@ -2492,9 +2588,9 @@ class IchimokuFeatures(BaseFeatureGenerator):
         
         cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        price_above_cloud = (cloud_edge_distance > 0)
+        price_above_cloud = self._get_feature(df, "PriceAboveVisibleCloud")
 
-        price_below_cloud = (cloud_edge_distance < 0)
+        price_below_cloud = self._get_feature(df, "PriceBelowVisibleCloud")
 
         ###########################################################################
         # PART A
@@ -3039,11 +3135,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
 
         cloud_edge_distance = self._get_feature(df, "VisibleCloudEdgeDistance")
 
-        price_above_cloud = (cloud_edge_distance > 0)
+        price_above_cloud = self._get_feature(df, "PriceAboveVisibleCloud")
 
-        price_below_cloud = (cloud_edge_distance < 0)
+        price_below_cloud = self._get_feature(df, "PriceBelowVisibleCloud")
 
-        price_inside_cloud = (cloud_edge_distance == 0)
+        price_inside_cloud = self._get_feature(df, "PriceInsideVisibleCloud")
 
         bullish_kumo_breakout = self._get_feature(df, "KumoBullishBreakout")
 
@@ -3484,6 +3580,34 @@ class IchimokuFeatures(BaseFeatureGenerator):
             valid_range=(0.0, 1.0),
         )
 
+        bullsih_tk_cross_recency = pd.Series(
+            np.exp(-bars_since_tk_bullish.to_numpy(dtype=np.float64) / persistence_cap),
+            index=df.index,
+        )
+
+        self._add_feature(
+            df=df,
+            name="BullishTKCrossRecency",
+            values=bullsih_tk_cross_recency,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        bearish_tk_cross_recency = pd.Series(
+            np.exp(-bars_since_tk_bearish.to_numpy(dtype=np.float64) / persistence_cap),
+            index=df.index,
+        )
+
+        self._add_feature(
+            df=df,
+            name="BearishTKCrossRecency",
+            values=bearish_tk_cross_recency,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
         ###########################################################################
         # 25. Kumo Breakout Recency
         ###########################################################################
@@ -3504,6 +3628,34 @@ class IchimokuFeatures(BaseFeatureGenerator):
             valid_range=(0.0, 1.0),
         )
 
+        bullish_kumo_breakout_recency = pd.Series(
+            np.exp(-bars_since_bullish_breakout.to_numpy(dtype=np.float64) / persistence_cap),
+            index=df.index,
+        )
+
+        self._add_feature(
+            df=df,
+            name="BullishKumoBreakoutRecency",
+            values=bullish_kumo_breakout_recency,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        bearish_kumo_breakout_recency = pd.Series(
+            np.exp(-bars_since_bearish_breakout.to_numpy(dtype=np.float64) / persistence_cap),
+            index=df.index,
+        )
+
+        self._add_feature(
+            df=df,
+            name="BearishKumoBreakoutRecency",
+            values=bearish_kumo_breakout_recency,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
         ###########################################################################
         # 26. Cloud Twist Recency
         ###########################################################################
@@ -3519,6 +3671,34 @@ class IchimokuFeatures(BaseFeatureGenerator):
             df=df,
             name="CloudTwistRecency",
             values=cloud_twist_recency,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        bullish_cloud_twist_recency = pd.Series(
+            np.exp(-bars_since_bullish_twist.to_numpy(dtype=np.float64) / persistence_cap),
+            index=df.index,
+        )
+
+        self._add_feature(
+            df=df,
+            name="BullishCloudTwistRecency",
+            values=bullish_cloud_twist_recency,
+            dtype=self._config.float_dtype,
+            normalized=True,
+            valid_range=(0.0, 1.0),
+        )
+
+        bearish_cloud_twist_recency = pd.Series(
+            np.exp(-bars_since_bearish_twist.to_numpy(dtype=np.float64) / persistence_cap),
+            index=df.index,
+        )
+
+        self._add_feature(
+            df=df,
+            name="BearishCloudTwistRecency",
+            values=bearish_cloud_twist_recency,
             dtype=self._config.float_dtype,
             normalized=True,
             valid_range=(0.0, 1.0),
@@ -3681,12 +3861,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
                 # -----------------------------------------------------------------
                 "TKCloudAgreement",
                 "TKDirectionalAgreement",
-                "TKCrossMomentum",
 
                 # -----------------------------------------------------------------
                 # Price / Kumo
                 # -----------------------------------------------------------------
-                "KumoBreakoutStrength",
+                "VisibleCloudEdgeDistance",
                 "KumoBreakoutVelocity",
                 "KumoDistanceExpansion",
 
@@ -3726,9 +3905,12 @@ class IchimokuFeatures(BaseFeatureGenerator):
                 "BullishTrendMaturity",
                 "BearishTrendMaturity",
 
-                "TKCrossRecency",
-                "KumoBreakoutRecency",
-                "CloudTwistRecency",
+                "BullishTKCrossRecency",
+                "BearishTKCrossRecency",
+                "BullishKumoBreakoutRecency",
+                "BearishKumoBreakoutRecency",
+                "BullishCloudTwistRecency",
+                "BearishCloudTwistRecency",
             ],
         )
 
@@ -3768,7 +3950,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             +
             np.sign(f("ChikouConfirmationStrength"))
             +
-            np.sign(f("KumoBreakoutStrength"))
+            np.sign(f("VisibleCloudEdgeDistance"))
         ) / 5.0
 
         self._add_feature(
@@ -3795,7 +3977,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
             +
             f("ChikouConfirmationStrength")
             +
-            f("KumoBreakoutStrength")
+            f("VisibleCloudEdgeDistance")
         ) / 5.0
 
         self._add_feature(
@@ -3824,25 +4006,25 @@ class IchimokuFeatures(BaseFeatureGenerator):
         ###########################################################################
 
         agreement_strength = (
-            f("TKCloudAgreement").abs()
+            f("TKCloudAgreement")
             +
-            f("TKDirectionalAgreement").abs()
+            f("TKDirectionalAgreement")
             +
-            f("ChikouTrendAgreement").abs()
+            f("ChikouTrendAgreement")
             +
-            f("ChikouCloudAgreement").abs()
+            f("ChikouCloudAgreement")
             +
-            f("CloudRegimeAgreement").abs()
+            f("CloudRegimeAgreement")
         ) / 5.0
 
         directional_strength = (
-            f("TKSpread").abs()
+            f("TKSpread")
             +
-            f("VisibleCloudBias").abs()
+            f("VisibleCloudBias")
             +
-            f("LeadingCloudBias").abs()
+            f("LeadingCloudBias")
             +
-            f("ChikouConfirmationStrength").abs()
+            f("ChikouConfirmationStrength")
         ) / 4.0
 
         trend_confidence = (
@@ -3891,7 +4073,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         line_definition = (
             f("TKSpread").abs()
             +
-            f("TKCrossMomentum").abs()
+            f("TKSpreadSlope").abs()
         ) / 2.0
 
         structural_quality = (
@@ -4066,7 +4248,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         bullish_extension = (
-            f("KumoBreakoutStrength")
+            f("VisibleCloudEdgeDistance")
             .clip(lower=0.0)
         )
 
@@ -4113,7 +4295,7 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         bearish_extension = (
-            -f("KumoBreakoutStrength")
+            -f("VisibleCloudEdgeDistance")
             .clip(upper=0.0)
         )
 
@@ -4173,11 +4355,11 @@ class IchimokuFeatures(BaseFeatureGenerator):
         )
 
         bullish_recency = (
-            f("TKCrossRecency")
+            f("BullishTKCrossRecency")
             +
-            f("KumoBreakoutRecency")
+            f("BullishKumoBreakoutRecency")
             +
-            f("CloudTwistRecency")
+            f("BullishCloudTwistRecency")
         ) / 3.0
 
         bullish_opportunity = 4. * (
@@ -4218,7 +4400,13 @@ class IchimokuFeatures(BaseFeatureGenerator):
             .clip(upper=0.0)
         )
 
-        bearish_recency = bullish_recency
+        bearish_recency = (
+            f("BearishTKCrossRecency")
+            +
+            f("BearishKumoBreakoutRecency")
+            +
+            f("BearishCloudTwistRecency")
+        ) / 3.0
 
         bearish_opportunity = 4. * (
             bearish_structure
